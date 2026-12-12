@@ -1,0 +1,590 @@
+//! PDF 直接物件與間接物件的位元組語法。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::is_pdf_whitespace;
+use crate::{Error, Result};
+
+const MAX_TOKENS: usize = 1_000_000;
+const MAX_SYNTAX_BYTES: usize = 128 << 20;
+const MAX_STRING_BYTES: usize = 8 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObjectRef {
+    pub number: u32,
+    pub generation: u16,
+}
+
+pub(crate) type Dict = HashMap<Vec<u8>, Value>;
+
+#[derive(Debug)]
+pub(crate) enum Value {
+    Null,
+    True,
+    False,
+    Int(i64),
+    Real(f64),
+    Name(Vec<u8>),
+    Bytes(Vec<u8>),
+    Array(Vec<Value>),
+    Dict(Dict),
+    Ref(ObjectRef),
+}
+
+impl Value {
+    pub(crate) fn dict(&self) -> Result<&Dict> {
+        match self {
+            Self::Dict(dict) => Ok(dict),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    pub(crate) fn reference(&self) -> Result<ObjectRef> {
+        match self {
+            Self::Ref(id) => Ok(*id),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    pub(crate) fn int(&self) -> Result<i64> {
+        match self {
+            Self::Int(n) => Ok(*n),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    pub(crate) fn unsigned(&self) -> Result<usize> {
+        usize::try_from(self.int()?).map_err(|_| Error::Malformed)
+    }
+
+    pub(crate) fn name(&self) -> Result<&[u8]> {
+        match self {
+            Self::Name(name) => Ok(name),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> Result<&[u8]> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    pub(crate) fn array(&self) -> Result<&[Self]> {
+        match self {
+            Self::Array(items) => Ok(items),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "PDF 幾何依規格使用 f64"
+    )]
+    pub(crate) fn number(&self) -> Result<f64> {
+        match self {
+            Self::Real(n) => Ok(*n),
+            Self::Int(n) => Ok(*n as f64),
+            _ => Err(Error::Malformed),
+        }
+    }
+}
+
+pub(crate) fn required<'a>(dict: &'a Dict, key: &[u8]) -> Result<&'a Value> {
+    dict.get(key).ok_or(Error::Malformed)
+}
+
+pub(crate) fn field<'a>(dict: &'a Dict, key: &[u8]) -> Option<&'a Value> {
+    dict.get(key).filter(|value| !matches!(value, Value::Null))
+}
+
+pub(crate) fn push<T>(items: &mut Vec<T>, item: T) -> Result<()> {
+    items.try_reserve(1).map_err(|_| Error::Limit)?;
+    items.push(item);
+    Ok(())
+}
+
+pub(crate) fn cancelled(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Meter<'a> {
+    pub(crate) cancel: &'a AtomicBool,
+    bytes: usize,
+    tokens: usize,
+    depth: usize,
+}
+
+impl<'a> Meter<'a> {
+    pub(crate) fn new(cancel: &'a AtomicBool, depth: usize) -> Self {
+        Self {
+            cancel,
+            bytes: 0,
+            tokens: 0,
+            depth: depth.min(64),
+        }
+    }
+
+    fn consume(&mut self, count: usize) -> Result<()> {
+        let old = self.bytes;
+        self.bytes = old.checked_add(count).ok_or(Error::Limit)?;
+        if self.bytes > MAX_SYNTAX_BYTES {
+            return Err(Error::Limit);
+        }
+        if old / 4096 != self.bytes / 4096 {
+            cancelled(self.cancel)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Parser<'a, 'm, 'c> {
+    data: &'a [u8],
+    pub(crate) pos: usize,
+    meter: &'m mut Meter<'c>,
+}
+
+impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
+    pub(crate) fn new(data: &'a [u8], pos: usize, meter: &'m mut Meter<'c>) -> Self {
+        Self { data, pos, meter }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.data.get(self.pos).copied()
+    }
+
+    fn take(&mut self) -> Result<u8> {
+        let byte = self.peek().ok_or(Error::Malformed)?;
+        self.meter.consume(1)?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    pub(crate) fn skip(&mut self) -> Result<()> {
+        while let Some(byte) = self.peek() {
+            if is_pdf_whitespace(byte) {
+                self.take()?;
+            } else if byte == b'%' {
+                while self.peek().is_some_and(|b| !matches!(b, b'\r' | b'\n')) {
+                    self.take()?;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        self.skip()?;
+        if self.pos == self.data.len() {
+            Ok(())
+        } else {
+            Err(Error::Malformed)
+        }
+    }
+
+    fn at_keyword(&self, keyword: &[u8]) -> bool {
+        self.data.get(self.pos..).is_some_and(|rest| {
+            rest.strip_prefix(keyword)
+                .is_some_and(|after| after.first().is_none_or(|b| boundary(*b)))
+        })
+    }
+
+    pub(crate) fn keyword(&mut self, keyword: &[u8]) -> Result<bool> {
+        self.skip()?;
+        if !self.at_keyword(keyword) {
+            return Ok(false);
+        }
+        self.meter.consume(keyword.len())?;
+        self.pos += keyword.len();
+        Ok(true)
+    }
+
+    pub(crate) fn expect(&mut self, keyword: &[u8]) -> Result<()> {
+        if self.keyword(keyword)? {
+            Ok(())
+        } else {
+            Err(Error::Malformed)
+        }
+    }
+
+    pub(crate) fn word(&mut self) -> Result<&'a [u8]> {
+        self.skip()?;
+        let start = self.pos;
+        while self.peek().is_some_and(|b| !boundary(b)) {
+            self.take()?;
+        }
+        if self.pos == start {
+            return Err(Error::Malformed);
+        }
+        Ok(&self.data[start..self.pos])
+    }
+
+    pub(crate) fn unsigned(&mut self) -> Result<usize> {
+        digits(self.word()?)
+    }
+
+    pub(crate) fn indirect(&mut self) -> Result<(ObjectRef, Value, Option<usize>)> {
+        // 允許標頭前單一換行，再核對物件編號與世代。
+        match self.peek() {
+            Some(b'\r') => {
+                self.take()?;
+                self.optional_lf()?;
+            }
+            Some(b'\n') => {
+                self.take()?;
+            }
+            _ => {}
+        }
+        if !self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            return Err(Error::Malformed);
+        }
+        let id = reference(self.unsigned()?, self.unsigned()?)?;
+        self.expect(b"obj")?;
+        let value = self.value()?;
+        if self.keyword(b"stream")? {
+            value.dict()?;
+            // stream 後必須為 LF 或 CRLF。
+            if self.take()? == b'\r' && self.peek() == Some(b'\n') {
+                self.take()?;
+            } else if self.data.get(self.pos - 1) != Some(&b'\n') {
+                return Err(Error::Malformed);
+            }
+            Ok((id, value, Some(self.pos)))
+        } else {
+            self.expect(b"endobj")?;
+            Ok((id, value, None))
+        }
+    }
+
+    pub(crate) fn value(&mut self) -> Result<Value> {
+        self.nested(0)
+    }
+
+    fn nested(&mut self, depth: usize) -> Result<Value> {
+        if depth > self.meter.depth || self.meter.tokens >= MAX_TOKENS {
+            return Err(Error::Limit);
+        }
+        self.meter.tokens += 1;
+        self.skip()?;
+        match self.peek() {
+            Some(b'/') => self.name().map(Value::Name),
+            Some(b'(') => self.literal().map(Value::Bytes),
+            Some(b'<') if self.data.get(self.pos + 1) == Some(&b'<') => self.dictionary(depth),
+            Some(b'<') => self.hex_string().map(Value::Bytes),
+            Some(b'[') => self.array(depth),
+            Some(b't') if self.keyword(b"true")? => Ok(Value::True),
+            Some(b'f') if self.keyword(b"false")? => Ok(Value::False),
+            Some(b'n') if self.keyword(b"null")? => Ok(Value::Null),
+            Some(b'+' | b'-' | b'.' | b'0'..=b'9') => self.numeric(),
+            _ => Err(Error::Malformed),
+        }
+    }
+
+    fn numeric(&mut self) -> Result<Value> {
+        let word = self.word()?;
+        let text = std::str::from_utf8(word).map_err(|_| Error::Malformed)?;
+        let body = text.strip_prefix(['+', '-']).unwrap_or(text);
+        if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return Err(Error::Malformed);
+        }
+        if body.contains('.') {
+            return text
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .map(Value::Real)
+                .ok_or(Error::Malformed);
+        }
+        let integer = text.parse::<i64>().map_err(|_| Error::Malformed)?;
+        if word.iter().all(u8::is_ascii_digit) {
+            let end = self.pos;
+            self.skip()?;
+            if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                let generation = self.word()?;
+                if generation.iter().all(u8::is_ascii_digit) && self.keyword(b"R")? {
+                    return Ok(Value::Ref(reference(digits(word)?, digits(generation)?)?));
+                }
+            }
+            self.pos = end;
+        }
+        Ok(Value::Int(integer))
+    }
+
+    fn name(&mut self) -> Result<Vec<u8>> {
+        self.take()?;
+        let mut out = Vec::new();
+        while self.peek().is_some_and(|b| !boundary(b)) {
+            let byte = match self.take()? {
+                b'#' => {
+                    (hex(self.take()?).ok_or(Error::Malformed)? << 4)
+                        | hex(self.take()?).ok_or(Error::Malformed)?
+                }
+                b => b,
+            };
+            if byte == 0 {
+                return Err(Error::Malformed);
+            }
+            string_byte(&mut out, byte)?;
+        }
+        Ok(out)
+    }
+
+    fn literal(&mut self) -> Result<Vec<u8>> {
+        self.take()?;
+        let mut out = Vec::new();
+        let mut depth = 1_usize;
+        loop {
+            let byte = match self.take()? {
+                b'\\' => match self.escaped()? {
+                    Some(byte) => byte,
+                    None => continue,
+                },
+                b'(' => {
+                    depth += 1;
+                    b'('
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(out);
+                    }
+                    b')'
+                }
+                b'\r' => {
+                    self.optional_lf()?;
+                    b'\n'
+                }
+                byte => byte,
+            };
+            string_byte(&mut out, byte)?;
+        }
+    }
+
+    fn optional_lf(&mut self) -> Result<()> {
+        if self.peek() == Some(b'\n') {
+            self.take()?;
+        }
+        Ok(())
+    }
+
+    fn escaped(&mut self) -> Result<Option<u8>> {
+        let byte = match self.take()? {
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'b' => 8,
+            b'f' => 12,
+            b'\r' => {
+                self.optional_lf()?;
+                return Ok(None);
+            }
+            b'\n' => return Ok(None),
+            first @ b'0'..=b'7' => {
+                let mut byte = first - b'0';
+                for _ in 0..2 {
+                    if !matches!(self.peek(), Some(b'0'..=b'7')) {
+                        break;
+                    }
+                    byte = (byte << 3) | (self.take()? - b'0');
+                }
+                byte
+            }
+            byte => byte,
+        };
+        Ok(Some(byte))
+    }
+
+    fn hex_string(&mut self) -> Result<Vec<u8>> {
+        self.take()?;
+        let mut out = Vec::new();
+        let mut high = None;
+        loop {
+            let byte = self.take()?;
+            if byte == b'>' {
+                if let Some(high) = high {
+                    string_byte(&mut out, high << 4)?;
+                }
+                return Ok(out);
+            }
+            if is_pdf_whitespace(byte) {
+                continue;
+            }
+            let digit = hex(byte).ok_or(Error::Malformed)?;
+            if let Some(high) = high.take() {
+                string_byte(&mut out, (high << 4) | digit)?;
+            } else {
+                high = Some(digit);
+            }
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Value> {
+        self.take()?;
+        let mut items = Vec::new();
+        loop {
+            self.skip()?;
+            if self.peek() == Some(b']') {
+                self.take()?;
+                return Ok(Value::Array(items));
+            }
+            push(&mut items, self.nested(depth + 1)?)?;
+        }
+    }
+
+    fn dictionary(&mut self, depth: usize) -> Result<Value> {
+        self.take()?;
+        self.take()?;
+        let mut dict = Dict::new();
+        loop {
+            self.skip()?;
+            if self.peek() == Some(b'>') {
+                self.take()?;
+                if self.take()? != b'>' {
+                    return Err(Error::Malformed);
+                }
+                return Ok(Value::Dict(dict));
+            }
+            if self.peek() != Some(b'/') {
+                return Err(Error::Malformed);
+            }
+            let key = self.name()?;
+            let value = self.nested(depth + 1)?;
+            dict.try_reserve(1).map_err(|_| Error::Limit)?;
+            if dict.insert(key, value).is_some() {
+                return Err(Error::Malformed);
+            }
+        }
+    }
+}
+
+pub(crate) fn stream_bytes<'a>(
+    data: &'a [u8],
+    start: usize,
+    length: usize,
+    meter: &mut Meter<'_>,
+) -> Result<&'a [u8]> {
+    let end = start.checked_add(length).ok_or(Error::Malformed)?;
+    let bytes = data.get(start..end).ok_or(Error::Malformed)?;
+    // Length 已包含結尾換行的產生器也可直接接 endstream。
+    let tail = data.get(end..).ok_or(Error::Malformed)?;
+    let eol = [b"\r\n".as_slice(), b"\n", b"\r"]
+        .into_iter()
+        .find(|marker| tail.starts_with(marker))
+        .map_or(0, <[u8]>::len);
+    let mut parser = Parser::new(data, end + eol, meter);
+    if !parser.at_keyword(b"endstream") {
+        return Err(Error::Malformed);
+    }
+    parser.expect(b"endstream")?;
+    parser.expect(b"endobj")?;
+    Ok(bytes)
+}
+
+pub(crate) fn digits(text: &[u8]) -> Result<usize> {
+    if text.is_empty() || !text.iter().all(u8::is_ascii_digit) {
+        return Err(Error::Malformed);
+    }
+    text.iter()
+        .try_fold(0_usize, |n, b| {
+            n.checked_mul(10)?.checked_add(usize::from(b - b'0'))
+        })
+        .ok_or(Error::Malformed)
+}
+
+fn reference(number: usize, generation: usize) -> Result<ObjectRef> {
+    let number = u32::try_from(number).map_err(|_| Error::Malformed)?;
+    if number == 0 {
+        return Err(Error::Malformed);
+    }
+    Ok(ObjectRef {
+        number,
+        generation: u16::try_from(generation).map_err(|_| Error::Malformed)?,
+    })
+}
+
+fn boundary(byte: u8) -> bool {
+    is_pdf_whitespace(byte) || b"()<>[]{}/%".contains(&byte)
+}
+
+pub(crate) fn hex(byte: u8) -> Option<u8> {
+    u8::try_from(char::from(byte).to_digit(16)?).ok()
+}
+
+fn string_byte(out: &mut Vec<u8>, byte: u8) -> Result<()> {
+    if out.len() >= MAX_STRING_BYTES {
+        return Err(Error::Limit);
+    }
+    push(out, byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_values_preserve_name_and_byte_string_syntax() {
+        let flag = AtomicBool::new(false);
+        let mut meter = Meter::new(&flag, 64);
+        let mut parser = Parser::new(b"[% comment\r\n /Na#6de (a(b)\\r\\053\\\r\nc\r\nd\\)\\777) <61 2> true false null +36 -.5 9 1 R]", 0, &mut meter);
+        let result = parser.value().expect("應解析直接陣列");
+        let [name, literal, hex, yes, no, null, int, real, reference] =
+            result.array().expect("應取得陣列")
+        else {
+            panic!("合成陣列應有九項");
+        };
+        assert_eq!(name.name(), Ok(b"Name".as_slice()));
+        assert_eq!(literal.bytes(), Ok(b"a(b)\r+c\nd)\xff".as_slice()));
+        assert_eq!(hex.bytes(), Ok(b"a ".as_slice()));
+        assert!(matches!(yes, Value::True));
+        assert!(matches!(no, Value::False));
+        assert!(matches!(null, Value::Null));
+        assert_eq!(int.int(), Ok(36));
+        assert_eq!(real.number(), Ok(-0.5));
+        assert_eq!(
+            reference.reference(),
+            Ok(ObjectRef {
+                number: 9,
+                generation: 1
+            })
+        );
+        assert!(parser.finish().is_ok());
+    }
+
+    #[test]
+    fn invalid_tokens_and_nested_values_fail_without_recovery_scan() {
+        let flag = AtomicBool::new(false);
+        for syntax in [
+            b"/A#x9".as_slice(),
+            b"(x\\",
+            b"<1g>",
+            b"<< /A 0 /A 1 >>",
+            b"9223372036854775808",
+            b"1e3",
+            b"1..2",
+            b"1 65536 R",
+            b"0 0 R",
+        ] {
+            let mut meter = Meter::new(&flag, 64);
+            assert!(matches!(
+                Parser::new(syntax, 0, &mut meter).value(),
+                Err(Error::Malformed)
+            ));
+        }
+        let mut meter = Meter::new(&flag, 2);
+        assert!(matches!(
+            Parser::new(b"[[[0]]]", 0, &mut meter).value(),
+            Err(Error::Limit)
+        ));
+    }
+}

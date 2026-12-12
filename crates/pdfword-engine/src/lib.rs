@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub mod document;
+mod filters;
 pub mod syntax;
 
 pub const MAX_INPUT_BYTES: usize = 128 << 20;
@@ -159,11 +161,29 @@ impl Default for Limits {
 pub struct Budget {
     limits: Limits,
     used: usize,
+    encoded: usize,
 }
 impl Budget {
     pub fn new(limits: Limits) -> Self {
-        Self { limits, used: 0 }
+        Self {
+            limits,
+            used: 0,
+            encoded: 0,
+        }
     }
+    // 空輸出的濾鏡仍消耗 CPU，讀取同一編碼資料也要累計。
+    pub(crate) fn charge_encoded(&mut self, bytes: usize, cancel: &AtomicBool) -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let total = self.encoded.checked_add(bytes).ok_or(Error::Limit)?;
+        if total > 512 << 20 {
+            return Err(Error::Limit);
+        }
+        self.encoded = total;
+        Ok(())
+    }
+
     /// 為串流與文件累計扣除解碼預算。巢狀串流各自使用獨立的串流計數。
     ///
     /// # Errors

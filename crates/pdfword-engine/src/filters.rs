@@ -1,0 +1,583 @@
+//! ISO 32000-1 §7.4 的有界串流解碼。
+
+use std::borrow::Cow;
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+
+use flate2::{Decompress, FlushDecompress, Status};
+
+use crate::syntax::is_pdf_whitespace;
+use crate::syntax::object::{Dict, Value, cancelled, field, hex, push};
+use crate::{Budget, Error, Result};
+
+#[derive(Debug)]
+pub(crate) enum Filter {
+    Flate(Predictor),
+    Hex,
+    Ascii85,
+    RunLength,
+}
+
+pub(crate) fn pipeline(
+    dict: &Dict,
+    mut resolve: impl FnMut(&Value) -> Result<Option<Rc<Value>>>,
+) -> Result<Vec<Filter>> {
+    if field(dict, b"F").is_some() {
+        return Err(Error::Unsupported);
+    }
+    let filter = field(dict, b"Filter");
+    let params = field(dict, b"DecodeParms");
+    let resolved_filter = filter.map(&mut resolve).transpose()?.flatten();
+    let resolved_params = params.map(&mut resolve).transpose()?.flatten();
+    let filter = resolved_filter.as_deref().or(filter);
+    let params = resolved_params.as_deref().or(params);
+    let (filters, params) = match (filter, params) {
+        (None | Some(Value::Null), None | Some(Value::Null)) => {
+            return Ok(Vec::new());
+        }
+        (Some(filter @ Value::Name(_)), None | Some(Value::Null)) => {
+            (std::slice::from_ref(filter), &[][..])
+        }
+        (Some(filter @ Value::Name(_)), Some(params @ Value::Dict(_))) => {
+            (std::slice::from_ref(filter), std::slice::from_ref(params))
+        }
+        (Some(Value::Array(filters)), None | Some(Value::Null)) => (filters.as_slice(), &[][..]),
+        (Some(Value::Array(filters)), Some(Value::Array(params)))
+            if filters.len() == params.len() =>
+        {
+            (filters.as_slice(), params.as_slice())
+        }
+        _ => return Err(Error::Malformed),
+    };
+    if filters.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if filters.len() > 16 {
+        return Err(Error::Limit);
+    }
+    let mut pipeline = Vec::new();
+    for (index, filter) in filters.iter().enumerate() {
+        let name = resolve(filter)?;
+        let name = name.as_deref().unwrap_or(filter).name()?;
+        let params = params.get(index);
+        let resolved = params.map(&mut resolve).transpose()?.flatten();
+        let dict = match resolved.as_deref().or(params) {
+            None | Some(Value::Null) => None,
+            Some(params) => Some(params.dict()?),
+        };
+        let filter = match name {
+            b"FlateDecode" => Filter::Flate(Predictor::read(dict, &mut resolve)?),
+            b"ASCIIHexDecode" => Filter::Hex,
+            b"ASCII85Decode" => Filter::Ascii85,
+            b"RunLengthDecode" => Filter::RunLength,
+            _ => return Err(Error::Unsupported),
+        };
+        push(&mut pipeline, filter)?;
+    }
+    Ok(pipeline)
+}
+
+pub(crate) fn decode<'a>(
+    bytes: &'a [u8],
+    pipeline: &[Filter],
+    budget: &mut Budget,
+    cancel: &AtomicBool,
+) -> Result<Cow<'a, [u8]>> {
+    if pipeline.is_empty() {
+        budget.charge(&mut 0, bytes.len(), cancel)?;
+    }
+    let mut bytes = Cow::Borrowed(bytes);
+    for filter in pipeline {
+        budget.charge_encoded(bytes.len(), cancel)?;
+        let mut out = Output {
+            bytes: Vec::new(),
+            budget,
+            cancel,
+        };
+        match filter {
+            Filter::Flate(predictor) => {
+                flate(&bytes, &mut out)?;
+                predictor.restore(&mut out.bytes, cancel)?;
+            }
+            Filter::Hex => ascii_hex(&bytes, &mut out)?,
+            Filter::Ascii85 => ascii85(&bytes, &mut out)?,
+            Filter::RunLength => run_length(&bytes, &mut out)?,
+        }
+        bytes = Cow::Owned(out.bytes);
+    }
+    Ok(bytes)
+}
+
+struct Output<'a> {
+    bytes: Vec<u8>,
+    budget: &'a mut Budget,
+    cancel: &'a AtomicBool,
+}
+
+impl Output<'_> {
+    fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut used = self.bytes.len();
+        self.budget.charge(&mut used, bytes.len(), self.cancel)?;
+        // 依實際產出成長，且不因 Vec 擴容而超過單串流上限。
+        if used > self.bytes.capacity() {
+            let capacity = used
+                .max(self.bytes.capacity() * 2)
+                .min(self.budget.limits.stream);
+            self.bytes
+                .try_reserve_exact(capacity - self.bytes.len())
+                .map_err(|_| Error::Limit)?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+fn flate(input: &[u8], out: &mut Output<'_>) -> Result<()> {
+    let mut decoder = Decompress::new(true);
+    let mut block = [0; 8192];
+    let mut offset: usize = 0;
+    loop {
+        cancelled(out.cancel)?;
+        let end = offset.saturating_add(block.len()).min(input.len());
+        let before = decoder.total_out();
+        let status = decoder
+            .decompress(&input[offset..end], &mut block, FlushDecompress::None)
+            .map_err(|_| Error::Malformed)?;
+        let next = usize::try_from(decoder.total_in()).map_err(|_| Error::Malformed)?;
+        let written = usize::try_from(decoder.total_out() - before).map_err(|_| Error::Limit)?;
+        out.append(block.get(..written).ok_or(Error::Malformed)?)?;
+        if status == Status::StreamEnd {
+            return if next == input.len() {
+                Ok(())
+            } else {
+                Err(Error::Malformed)
+            };
+        }
+        if next == offset && written == 0 {
+            return Err(Error::Malformed);
+        }
+        offset = next;
+    }
+}
+
+fn only_whitespace(input: &[u8], out: &Output<'_>) -> Result<()> {
+    for chunk in input.chunks(4096) {
+        cancelled(out.cancel)?;
+        if !chunk.iter().copied().all(is_pdf_whitespace) {
+            return Err(Error::Malformed);
+        }
+    }
+    Ok(())
+}
+
+fn ascii_hex(input: &[u8], out: &mut Output<'_>) -> Result<()> {
+    let mut high = None;
+    for (index, &byte) in input.iter().enumerate() {
+        if index % 4096 == 0 {
+            cancelled(out.cancel)?;
+        }
+        if is_pdf_whitespace(byte) {
+            continue;
+        }
+        if byte == b'>' {
+            if let Some(high) = high {
+                out.append(&[high << 4])?;
+            }
+            return only_whitespace(&input[index + 1..], out);
+        }
+        let digit = hex(byte).ok_or(Error::Malformed)?;
+        if let Some(high) = high.take() {
+            out.append(&[(high << 4) | digit])?;
+        } else {
+            high = Some(digit);
+        }
+    }
+    Err(Error::Malformed)
+}
+
+fn ascii85(input: &[u8], out: &mut Output<'_>) -> Result<()> {
+    let mut number = 0_u64;
+    let mut count = 0;
+    for (index, &byte) in input.iter().enumerate() {
+        if index % 4096 == 0 {
+            cancelled(out.cancel)?;
+        }
+        match byte {
+            byte if is_pdf_whitespace(byte) => {}
+            b'z' if count == 0 => out.append(&[0; 4])?,
+            b'!'..=b'u' => {
+                number = number * 85 + u64::from(byte - b'!');
+                count += 1;
+                if count == 5 {
+                    out.append(&ascii85_word(number)?)?;
+                    (number, count) = (0, 0);
+                }
+            }
+            b'~' if input.get(index + 1) == Some(&b'>') && count != 1 => {
+                if count > 1 {
+                    for _ in count..5 {
+                        number = number * 85 + 84;
+                    }
+                    out.append(&ascii85_word(number)?[..count - 1])?;
+                }
+                return only_whitespace(&input[index + 2..], out);
+            }
+            _ => return Err(Error::Malformed),
+        }
+    }
+    Err(Error::Malformed)
+}
+
+fn ascii85_word(number: u64) -> Result<[u8; 4]> {
+    Ok(u32::try_from(number)
+        .map_err(|_| Error::Malformed)?
+        .to_be_bytes())
+}
+
+fn run_length(mut input: &[u8], out: &mut Output<'_>) -> Result<()> {
+    while let Some((&control, rest)) = input.split_first() {
+        match control {
+            0..=127 => {
+                let count = usize::from(control) + 1;
+                let (literal, remaining) = rest.split_at_checked(count).ok_or(Error::Malformed)?;
+                out.append(literal)?;
+                input = remaining;
+            }
+            128 if rest.is_empty() => return cancelled(out.cancel),
+            128 => return Err(Error::Malformed),
+            _ => {
+                let (&byte, remaining) = rest.split_first().ok_or(Error::Malformed)?;
+                let repeat = [byte; 128];
+                out.append(&repeat[..257 - usize::from(control)])?;
+                input = remaining;
+            }
+        }
+    }
+    Err(Error::Malformed)
+}
+
+#[derive(Debug)]
+pub(crate) struct Predictor {
+    mode: usize,
+    colors: usize,
+    bits: usize,
+    samples: usize,
+    row: usize,
+}
+
+impl Predictor {
+    fn read(
+        dict: Option<&Dict>,
+        resolve: &mut impl FnMut(&Value) -> Result<Option<Rc<Value>>>,
+    ) -> Result<Self> {
+        let mut get = |key, default| {
+            let Some(value) = dict.and_then(|d| field(d, key)) else {
+                return Ok(default);
+            };
+            resolve(value)?.as_deref().unwrap_or(value).unsigned()
+        };
+        let mode = get(b"Predictor".as_slice(), 1)?;
+        let colors = get(b"Colors", 1)?;
+        let bits = get(b"BitsPerComponent", 8)?;
+        let columns = get(b"Columns", 1)?;
+        if !matches!(mode, 1 | 2 | 10..=15)
+            || colors == 0
+            || columns == 0
+            || !matches!(bits, 1 | 2 | 4 | 8 | 16)
+        {
+            return Err(Error::Malformed);
+        }
+        let samples = colors.checked_mul(columns).ok_or(Error::Limit)?;
+        let row = samples.checked_mul(bits).ok_or(Error::Limit)?.div_ceil(8);
+        Ok(Self {
+            mode,
+            colors,
+            bits,
+            samples,
+            row,
+        })
+    }
+
+    fn restore(&self, bytes: &mut Vec<u8>, cancel: &AtomicBool) -> Result<()> {
+        match self.mode {
+            1 => Ok(()),
+            2 => self.tiff(bytes, cancel),
+            _ => self.png(bytes, cancel),
+        }
+    }
+
+    fn tiff(&self, bytes: &mut [u8], cancel: &AtomicBool) -> Result<()> {
+        if bytes.len() % self.row != 0 {
+            return Err(Error::Malformed);
+        }
+        let mask = (1_u16 << (self.bits - 1)) | ((1_u16 << (self.bits - 1)) - 1);
+        for row in bytes.chunks_exact_mut(self.row) {
+            cancelled(cancel)?;
+            for index in self.colors..self.samples {
+                if index % 4096 == 0 {
+                    cancelled(cancel)?;
+                }
+                let value = self
+                    .sample(row, index)
+                    .wrapping_add(self.sample(row, index - self.colors))
+                    & mask;
+                self.set_sample(row, index, value, mask);
+            }
+        }
+        Ok(())
+    }
+
+    fn sample(&self, row: &[u8], index: usize) -> u16 {
+        let bit = index * self.bits;
+        let start = bit / 8;
+        if self.bits == 16 {
+            u16::from_be_bytes([row[start], row[start + 1]])
+        } else {
+            let shift = 8 - bit % 8 - self.bits;
+            (u16::from(row[start]) >> shift) & ((1 << self.bits) - 1)
+        }
+    }
+
+    fn set_sample(&self, row: &mut [u8], index: usize, value: u16, mask: u16) {
+        let bit = index * self.bits;
+        let start = bit / 8;
+        if self.bits == 16 {
+            row[start..start + 2].copy_from_slice(&value.to_be_bytes());
+        } else {
+            let shift = 8 - bit % 8 - self.bits;
+            let mask = (mask << shift).to_le_bytes()[0];
+            row[start] = (row[start] & !mask) | (value << shift).to_le_bytes()[0];
+        }
+    }
+
+    fn png(&self, bytes: &mut Vec<u8>, cancel: &AtomicBool) -> Result<()> {
+        let stride = self.row.checked_add(1).ok_or(Error::Limit)?;
+        if bytes.len() % stride != 0 {
+            return Err(Error::Malformed);
+        }
+        let pixel = self
+            .colors
+            .checked_mul(self.bits)
+            .ok_or(Error::Limit)?
+            .div_ceil(8);
+        let rows = bytes.len() / stride;
+        for row in 0..rows {
+            cancelled(cancel)?;
+            let input = row * stride;
+            let output = row * self.row;
+            let kind = bytes[input];
+            if kind > 4 {
+                return Err(Error::Malformed);
+            }
+            for offset in 0..self.row {
+                if offset % 4096 == 0 {
+                    cancelled(cancel)?;
+                }
+                let left = if offset >= pixel {
+                    bytes[output + offset - pixel]
+                } else {
+                    0
+                };
+                let up = if row > 0 {
+                    bytes[output - self.row + offset]
+                } else {
+                    0
+                };
+                let corner = if row > 0 && offset >= pixel {
+                    bytes[output - self.row + offset - pixel]
+                } else {
+                    0
+                };
+                let prediction = match kind {
+                    0 => 0,
+                    1 => left,
+                    2 => up,
+                    3 => left.midpoint(up),
+                    _ => paeth(left, up, corner),
+                };
+                bytes[output + offset] = bytes[input + 1 + offset].wrapping_add(prediction);
+            }
+        }
+        bytes.truncate(rows * self.row);
+        Ok(())
+    }
+}
+
+fn paeth(left: u8, up: u8, corner: u8) -> u8 {
+    let a = i16::from(left);
+    let b = i16::from(up);
+    let c = i16::from(corner);
+    let pa = (b - c).abs();
+    let pb = (a - c).abs();
+    let pc = (a + b - 2 * c).abs();
+    if pa <= pb && pa <= pc {
+        left
+    } else if pb <= pc {
+        up
+    } else {
+        corner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+
+    use super::*;
+    use crate::Limits;
+    use crate::syntax::object::{Meter, Parser};
+
+    fn dict_with(syntax: &[u8], bytes: &[u8], limits: Limits) -> Result<Vec<u8>> {
+        let flag = AtomicBool::new(false);
+        let mut meter = Meter::new(&flag, limits.ref_depth);
+        let value = Parser::new(syntax, 0, &mut meter).value()?;
+        let pipeline = pipeline(value.dict()?, |_| Ok(None))?;
+        decode(bytes, &pipeline, &mut Budget::new(limits), &flag).map(Cow::into_owned)
+    }
+
+    fn deflate(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(bytes).expect("可壓縮合成資料");
+        encoder.finish().expect("可結束壓縮")
+    }
+
+    #[test]
+    fn aligned_filter_pipeline_keeps_declared_order_and_counts_each_stage() {
+        let syntax = b"<< /Filter [/ASCIIHexDecode /FlateDecode] /DecodeParms [null << /Predictor 2 /Columns 3 >>] >>";
+        let compressed = deflate(&[10, 5, 250]);
+        let mut hex = Vec::new();
+        for byte in &compressed {
+            write!(hex, "{byte:02x}").expect("可寫入合成資料");
+        }
+        hex.push(b'>');
+        let limits = Limits {
+            expanded: compressed.len() + 3,
+            ..Limits::default()
+        };
+        assert_eq!(dict_with(syntax, &hex, limits), Ok(vec![10, 15, 9]));
+        let short = Limits {
+            expanded: limits.expanded - 1,
+            ..limits
+        };
+        assert_eq!(dict_with(syntax, &hex, short), Err(Error::Limit));
+        let misaligned = b"<< /Filter [/ASCIIHexDecode /FlateDecode] /DecodeParms [null] >>";
+        assert_eq!(dict_with(misaligned, &hex, limits), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn ascii_hex_handles_whitespace_and_odd_nibble_and_requires_marker() {
+        let syntax = b"<< /Filter /ASCIIHexDecode >>";
+        let limits = Limits::default();
+        assert_eq!(
+            dict_with(syntax, b" 6\t1 f  >\r", limits),
+            Ok(vec![b'a', 0xf0])
+        );
+        for invalid in [&b"6"[..], &b"G0>"[..], &b"61>x"[..]] {
+            assert_eq!(dict_with(syntax, invalid, limits), Err(Error::Malformed));
+        }
+    }
+
+    #[test]
+    fn ascii85_handles_full_and_partial_groups_and_checks_overflow() {
+        let syntax = b"<< /Filter /ASCII85Decode >>";
+        let limits = Limits::default();
+        assert_eq!(
+            dict_with(syntax, b"z 87cURDZ~>\n", limits),
+            Ok(b"\0\0\0\0Hello".to_vec())
+        );
+        for invalid in [&b"u~>"[..], &b"uuuuu~>"[..], &b"!z~>"[..], &b"z~"[..]] {
+            assert_eq!(dict_with(syntax, invalid, limits), Err(Error::Malformed));
+        }
+    }
+
+    #[test]
+    fn run_length_verifies_end_marker_payload_and_repeat_limit() {
+        let syntax = b"<< /Filter /RunLengthDecode >>";
+        let mut expected = vec![b'R'; 128];
+        expected.extend_from_slice(b"abcRR");
+        assert_eq!(
+            dict_with(
+                syntax,
+                &[129, b'R', 2, b'a', b'b', b'c', 255, b'R', 128],
+                Limits::default()
+            ),
+            Ok(expected)
+        );
+        for invalid in [&[2, 1, 128][..], &[255][..], &[128, 128][..]] {
+            assert_eq!(
+                dict_with(syntax, invalid, Limits::default()),
+                Err(Error::Malformed)
+            );
+        }
+    }
+
+    #[test]
+    fn png_predictors_use_prior_reconstructed_bytes_and_reject_bad_rows() {
+        let syntax = b"<< /Filter /FlateDecode /DecodeParms << /Predictor 15 /Columns 3 >> >>";
+        let encoded = deflate(&[
+            0, 10, 20, 30, 1, 8, 3, 4, 2, 2, 3, 4, 3, 5, 8, 5, 4, 1, 2, 3,
+        ]);
+        assert_eq!(
+            dict_with(syntax, &encoded, Limits::default()),
+            Ok(vec![
+                10, 20, 30, 8, 11, 15, 10, 14, 19, 10, 20, 24, 11, 22, 27,
+            ])
+        );
+        for invalid in [&[5, 0, 0, 0][..], &[0, 0][..]] {
+            assert_eq!(
+                dict_with(syntax, &deflate(invalid), Limits::default()),
+                Err(Error::Malformed)
+            );
+        }
+    }
+
+    #[test]
+    fn tiff_predictor_handles_packed_and_sixteen_bit_components() {
+        let packed = b"<< /Filter /FlateDecode /DecodeParms << /Predictor 2 /BitsPerComponent 2 /Columns 4 >> >>";
+        let rgb = b"<< /Filter /FlateDecode /DecodeParms << /Predictor 2 /BitsPerComponent 16 /Colors 2 /Columns 2 >> >>";
+        assert_eq!(
+            dict_with(packed, &deflate(&[0x55]), Limits::default()),
+            Ok(vec![0x6c])
+        );
+        assert_eq!(
+            dict_with(
+                rgb,
+                &deflate(&[255, 255, 1, 0, 0, 2, 255, 255]),
+                Limits::default()
+            ),
+            Ok(vec![255, 255, 1, 0, 0, 1, 0, 255])
+        );
+        let bad_bits =
+            b"<< /Filter /FlateDecode /DecodeParms << /Predictor 2 /BitsPerComponent 3 >> >>";
+        assert_eq!(
+            dict_with(bad_bits, &deflate(&[]), Limits::default()),
+            Err(Error::Malformed)
+        );
+        let big_row = b"<< /Filter /FlateDecode /DecodeParms << /Predictor 2 /Colors 65536 /Columns 9223372036854775807 >> >>";
+        assert_eq!(
+            dict_with(big_row, &deflate(&[]), Limits::default()),
+            Err(Error::Limit)
+        );
+    }
+
+    #[test]
+    fn flate_rejects_bad_checksum_and_trailing_bytes() {
+        let syntax = b"<< /Filter /FlateDecode >>";
+        let mut payload = deflate(b"q Q");
+        payload.push(0);
+        assert_eq!(
+            dict_with(syntax, &payload, Limits::default()),
+            Err(Error::Malformed)
+        );
+        payload.pop();
+        let last = payload.last_mut().expect("zlib 尾端含校驗值");
+        *last ^= 1;
+        assert_eq!(
+            dict_with(syntax, &payload, Limits::default()),
+            Err(Error::Malformed)
+        );
+    }
+}

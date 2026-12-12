@@ -1,0 +1,572 @@
+#![forbid(unsafe_code)]
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use pdfword_engine::document::{PdfDocument, Stage};
+use pdfword_engine::{Error, Limits, Rotation};
+
+const CATALOG: &[u8] = b"<< /Type /Catalog /Pages 2 0 R >>";
+const PAGES: &[u8] = b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [10 20 110 220] >>";
+const PAGE: &[u8] = b"<< /Type /Page /Parent 2 0 R >>";
+
+struct Pdf {
+    bytes: Vec<u8>,
+}
+
+impl Pdf {
+    fn new() -> Self {
+        Self {
+            bytes: b"%PDF-1.7\n".to_vec(),
+        }
+    }
+
+    fn append(&mut self, data: &[u8]) -> usize {
+        let at = self.bytes.len();
+        self.bytes.extend_from_slice(data);
+        at
+    }
+
+    fn object(&mut self, id: u32, generation: u16, value: &[u8]) -> usize {
+        let at = self.append(format!("{id} {generation} obj\n").as_bytes());
+        self.append(value);
+        self.append(b"\nendobj\n");
+        at
+    }
+
+    fn stream(&mut self, id: u32, dict: &str, bytes: &[u8]) -> usize {
+        let at = self.append(format!("{id} 0 obj\n<< {dict} >>\nstream\n").as_bytes());
+        self.append(bytes);
+        self.append(b"\nendstream\nendobj\n");
+        at
+    }
+
+    fn table(&mut self, entries: &[(u32, usize, u16, char)], trailer: &str) -> usize {
+        let at = self.append(b"xref\n");
+        let mut section = String::new();
+        if entries.is_empty() {
+            section.push_str("0 0\n");
+        }
+        for (id, value, generation, kind) in entries {
+            write!(section, "{id} 1\n{value:010} {generation:05} {kind} \n").expect("可寫入字串");
+        }
+        write!(section, "trailer\n<< {trailer} >>\n").expect("可寫入字串");
+        self.append(section.as_bytes());
+        self.eof(at);
+        at
+    }
+
+    fn eof(&mut self, at: usize) {
+        self.append(format!("startxref\n{at}\n%%EOF\n").as_bytes());
+    }
+
+    fn pages(&mut self, catalog: &[u8], pages: &[u8], page: &[u8]) -> Vec<(u32, usize, u16, char)> {
+        vec![
+            (0, 0, 65535, 'f'),
+            (1, self.object(1, 0, catalog), 0, 'n'),
+            (2, self.object(2, 0, pages), 0, 'n'),
+            (3, self.object(3, 0, page), 0, 'n'),
+        ]
+    }
+}
+
+fn compress(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(bytes).expect("可壓縮合成資料");
+    encoder.finish().expect("可結束壓縮")
+}
+
+fn classic(catalog: &[u8], pages: &[u8], page: &[u8]) -> Pdf {
+    let mut pdf = Pdf::new();
+    let entries = pdf.pages(catalog, pages, page);
+    pdf.table(&entries, "/Size 4 /Root 1 0 R");
+    pdf
+}
+
+#[test]
+fn classic_inherits_geometry_and_shared_resources_and_preserves_content_order() {
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(
+        b"<<% Catalog\n/Ty#70e /Cat#61log /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 2 /MediaBox 7 0 R /CropBox [15 25 105 200] /Rotate -90 /Resources 6 0 R /UserUnit 9 >>",
+        b"<< /Type /Page /Parent 2 0 R /UserUnit 2.0 /Contents 9 0 R >>",
+    );
+    entries.extend([
+        (4, pdf.stream(4, "/Length 10 0 R", b"q\n1 0 0 1 2"), 0, 'n'),
+        (5, pdf.stream(5, "/Length 7", b" 3 cm Q"), 0, 'n'),
+        (6, pdf.object(6, 0, b"<< /ProcSet [/PDF] >>"), 0, 'n'),
+        (7, pdf.object(7, 0, b"[110 220 10 20]"), 0, 'n'),
+        (8, pdf.object(8, 0, PAGE), 0, 'n'),
+        (9, pdf.object(9, 0, b"[4 0 R 5 0 R 5 0 R]"), 0, 'n'),
+        (10, pdf.object(10, 0, b"11"), 0, 'n'),
+    ]);
+    pdf.table(&entries, "/Size 11 /Root 1 0 R");
+    let flag = AtomicBool::new(false);
+    let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("應解析頁樹");
+    assert_eq!(doc.pages().len(), 2);
+    let page = &doc.pages()[0];
+    assert_eq!(page.media_box, [10., 20., 110., 220.]);
+    assert_eq!(page.crop_box, [15., 25., 105., 200.]);
+    assert_eq!(page.geometry.visible, page.crop_box);
+    assert!((page.geometry.unit - 2.0).abs() < f64::EPSILON);
+    assert_eq!(page.geometry.rotation, Rotation::R270);
+    assert_eq!(page.resource_count(), 1);
+    assert_eq!(doc.pages()[1].resource_count(), 1);
+    assert!((doc.pages()[1].geometry.unit - 1.0).abs() < f64::EPSILON);
+    let mut logical_content = Vec::new();
+    doc.visit_page_contents(0, |part| logical_content.extend_from_slice(part))
+        .expect("應依陣列順序解碼");
+    assert_eq!(logical_content, b"q\n1 0 0 1 2 3 cm Q 3 cm Q");
+    assert_eq!(
+        doc.visit_page_contents(2, |_| {})
+            .expect_err("頁碼無效")
+            .code,
+        Error::PageIndex
+    );
+    flag.store(true, Ordering::Relaxed);
+    assert_eq!(
+        doc.visit_page_contents(1, |_| {}).expect_err("已取消").code,
+        Error::Cancelled
+    );
+}
+
+fn xref_row(kind: u8, second: usize, third: u16) -> [u8; 7] {
+    let second = u32::try_from(second)
+        .expect("位移可用四個位元組表示")
+        .to_be_bytes();
+    let third = third.to_be_bytes();
+    [
+        kind, second[0], second[1], second[2], second[3], third[0], third[1],
+    ]
+}
+
+#[derive(Clone, Copy)]
+enum XrefLayout {
+    Stream,
+    Hybrid,
+}
+
+fn compressed_page(layout: XrefLayout, index: u16) -> Pdf {
+    let mut pdf = Pdf::new();
+    let old = pdf.pages(
+        CATALOG,
+        PAGES,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [] >>",
+    );
+    let prev = matches!(layout, XrefLayout::Hybrid).then(|| pdf.table(&old, "/Size 4 /Root 1 0 R"));
+    let compressed = compress(b"3 0 << /Type /Page /Parent 2 0 R >>");
+    let storage = pdf.stream(
+        4,
+        &format!(
+            "/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode /Length {}",
+            compressed.len()
+        ),
+        &compressed,
+    );
+    let at = pdf.bytes.len();
+    let rows = [
+        xref_row(1, old[1].1, 0),
+        xref_row(1, old[2].1, 0),
+        xref_row(2, 4, index),
+        xref_row(1, storage, 0),
+        xref_row(1, at, 0),
+    ]
+    .concat();
+    let encoded = compress(&rows);
+    pdf.stream(5, &format!("/Type /XRef /W [1 4 2] /Index [1 5] /Size 6 /Root 1 0 R /Filter /FlateDecode /Length {}", encoded.len()), &encoded);
+    if let Some(prev) = prev {
+        pdf.table(
+            &[(3, 0, 1, 'f')],
+            &format!("/Size 6 /Root 1 0 R /Prev {prev} /XRefStm {at}"),
+        );
+    } else {
+        pdf.eof(at);
+    }
+    pdf
+}
+
+#[test]
+fn standalone_xref_and_hybrid_take_compressed_page_from_effective_revision() {
+    let flag = AtomicBool::new(false);
+    for layout in [XrefLayout::Stream, XrefLayout::Hybrid] {
+        let pdf = compressed_page(layout, 0);
+        let doc = PdfDocument::open(&pdf.bytes, Limits::default(), &flag)
+            .expect("應從 ObjStm 讀取有效頁面");
+        assert_eq!(doc.pages().len(), 1);
+        assert_eq!(doc.pages()[0].object.number, 3);
+    }
+}
+
+#[test]
+fn xref_defaults_to_direct_type_and_zero_generation() {
+    let mut pdf = Pdf::new();
+    let entries = pdf.pages(CATALOG, PAGES, PAGE);
+    let at = pdf.bytes.len();
+    let mut bytes = Vec::new();
+    for offset in [entries[1].1, entries[2].1, entries[3].1, at] {
+        bytes.extend_from_slice(
+            &u16::try_from(offset)
+                .expect("合成位移可用兩個位元組表示")
+                .to_be_bytes(),
+        );
+    }
+    pdf.stream(
+        4,
+        "/Type /XRef /W [0 2 0] /Index [1 4] /Size 5 /Root 1 0 R /Length 8",
+        &bytes,
+    );
+    pdf.eof(at);
+    let flag = AtomicBool::new(false);
+    let doc = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("應採欄寬預設值");
+    assert_eq!(doc.pages().len(), 1);
+}
+
+#[test]
+fn later_free_entry_does_not_resurrect_old_page() {
+    let mut pdf = compressed_page(XrefLayout::Hybrid, 0);
+    let flag = AtomicBool::new(false);
+    let prev = pdfword_engine::syntax::inspect(&pdf.bytes, Limits::default(), &flag)
+        .expect("有舊修訂")
+        .startxref;
+    pdf.table(
+        &[(3, 0, 1, 'f')],
+        &format!("/Size 6 /Root 1 0 R /Prev {prev}"),
+    );
+    let error = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("頁面已釋放");
+    assert_eq!(error.stage, Stage::PageTree);
+    assert_eq!(error.code, Error::Malformed);
+    assert_eq!(error.object.expect("錯誤含物件").number, 3);
+}
+
+#[test]
+fn incremental_replacement_respects_generations() {
+    let mut pdf = classic(CATALOG, PAGES, PAGE);
+    let flag = AtomicBool::new(false);
+    let prev = pdfword_engine::syntax::inspect(&pdf.bytes, Limits::default(), &flag)
+        .expect("有舊修訂")
+        .startxref;
+    let pages = pdf.object(
+        2,
+        0,
+        b"<< /Type /Pages /Kids [3 1 R] /Count 1 /MediaBox [1 2 3 4] >>",
+    );
+    let page = pdf.object(3, 1, PAGE);
+    let next = pdf.table(
+        &[(2, pages, 0, 'n'), (3, page, 1, 'n')],
+        &format!("/Size 4 /Root 1 0 R /Prev {prev}"),
+    );
+    let doc = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("應使用新世代");
+    assert_eq!(doc.pages()[0].object.generation, 1);
+    assert_eq!(doc.pages()[0].media_box, [1., 2., 3., 4.]);
+    let old_pages = pdf.object(2, 0, PAGES);
+    pdf.table(
+        &[(2, old_pages, 0, 'n')],
+        &format!("/Size 4 /Root 1 0 R /Prev {next}"),
+    );
+    assert_eq!(
+        PdfDocument::open(&pdf.bytes, Limits::default(), &flag)
+            .expect_err("不得讀取過期世代")
+            .code,
+        Error::Malformed
+    );
+}
+
+#[test]
+fn rejects_bad_object_stream_index_and_generation() {
+    let flag = AtomicBool::new(false);
+    let wrong_index = compressed_page(XrefLayout::Stream, 1);
+    let error = PdfDocument::open(&wrong_index.bytes, Limits::default(), &flag)
+        .expect_err("索引超出 ObjStm");
+    assert_eq!(error.code, Error::Malformed);
+    let mut wrong_gen = compressed_page(XrefLayout::Stream, 0);
+    let prev = pdfword_engine::syntax::inspect(&wrong_gen.bytes, Limits::default(), &flag)
+        .expect("有舊修訂")
+        .startxref;
+    let pages = wrong_gen.object(
+        2,
+        0,
+        b"<< /Type /Pages /Kids [3 1 R] /Count 1 /MediaBox [1 2 3 4] >>",
+    );
+    wrong_gen.table(&[(2, pages, 0, 'n')], &format!("/Size 6 /Prev {prev}"));
+    assert_eq!(
+        PdfDocument::open(&wrong_gen.bytes, Limits::default(), &flag)
+            .expect_err("壓縮物件世代必須為零")
+            .code,
+        Error::Malformed
+    );
+}
+
+#[test]
+fn rejects_xref_cycle_and_excessive_row_count() {
+    let flag = AtomicBool::new(false);
+    let mut pdf = Pdf::new();
+    let here = pdf.bytes.len();
+    pdf.table(&[], &format!("/Size 2 /Root 1 0 R /Prev {here}"));
+    let error = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("Prev 自我參照");
+    assert_eq!((error.stage, error.code), (Stage::Xref, Error::Malformed));
+    let mut pdf = Pdf::new();
+    let here = pdf.append(b"xref\n0 1000001\ntrailer\n<< /Size 1000001 /Root 1 0 R >>\n");
+    pdf.eof(here);
+    assert_eq!(
+        PdfDocument::open(&pdf.bytes, Limits::default(), &flag)
+            .expect_err("表項超限")
+            .code,
+        Error::Limit
+    );
+}
+
+#[test]
+fn rejects_invalid_xref_stream_sizes_and_truncation() {
+    let flag = AtomicBool::new(false);
+    for (dict, bytes) in [
+        ("/W [1 4] /Size 2 /Index [1 1] /Length 0", &b""[..]),
+        ("/W [0 2 0] /Size 2 /Index [1 2] /Length 0", &b""[..]),
+        ("/W [0 2 0] /Size 2 /Index [1 1] /Length 1", &b"\0"[..]),
+        ("/W [1 4 2] /Size 2 /Index [1 1] /Length 10", &b""[..]),
+    ] {
+        let mut pdf = Pdf::new();
+        let here = pdf.stream(1, &format!("/Type /XRef /Root 1 0 R {dict}"), bytes);
+        pdf.eof(here);
+        let error =
+            PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("交叉引用串流無效");
+        assert_eq!((error.stage, error.code), (Stage::Xref, Error::Malformed));
+    }
+}
+
+#[test]
+fn rejects_page_cycles_wrong_counts_and_page_limit() {
+    let flag = AtomicBool::new(false);
+    for pages in [
+        &b"<< /Type /Pages /Kids [2 0 R] /Count 1 >>"[..],
+        &b"<< /Type /Pages /Kids [3 0 R 3 0 R] /Count 2 /MediaBox [0 0 1 1] >>"[..],
+        &b"<< /Type /Pages /Kids [3 0 R] /Count 2 /MediaBox [0 0 1 1] >>"[..],
+    ] {
+        let pdf = classic(CATALOG, pages, PAGE);
+        let error = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("頁樹無效");
+        assert_eq!(
+            (error.stage, error.code),
+            (Stage::PageTree, Error::Malformed)
+        );
+    }
+    let limits = Limits {
+        pages: 0,
+        ..Limits::default()
+    };
+    let pdf = classic(CATALOG, PAGES, PAGE);
+    let error = PdfDocument::open(&pdf.bytes, limits, &flag).expect_err("超過頁數上限");
+    assert_eq!(error.code, Error::Limit);
+}
+
+#[test]
+fn rejects_empty_visible_intersection_and_encrypted_pdf() {
+    let flag = AtomicBool::new(false);
+    let pdf = classic(
+        CATALOG,
+        PAGES,
+        b"<< /Type /Page /Parent 2 0 R /CropBox [300 400 500 600] >>",
+    );
+    assert_eq!(
+        PdfDocument::open(&pdf.bytes, Limits::default(), &flag)
+            .expect_err("頁框無交集")
+            .code,
+        Error::InvalidGeometry
+    );
+    let mut pdf = Pdf::new();
+    let entries = pdf.pages(CATALOG, PAGES, PAGE);
+    pdf.table(&entries, "/Size 4 /Root 1 0 R /Encrypt 9 0 R");
+    assert_eq!(
+        PdfDocument::open(&pdf.bytes, Limits::default(), &flag)
+            .expect_err("加密時先回報 Password")
+            .code,
+        Error::Password
+    );
+}
+
+fn content_pdf(dict: &str, data: &[u8], length_value: Option<&[u8]>) -> Pdf {
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(
+        CATALOG,
+        PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Contents [4 0 R] >>",
+    );
+    entries.push((4, pdf.stream(4, dict, data), 0, 'n'));
+    if let Some(length) = length_value {
+        entries.push((5, pdf.object(5, 0, length), 0, 'n'));
+    }
+    pdf.table(&entries, "/Size 6 /Root 1 0 R");
+    pdf
+}
+
+#[test]
+fn rejects_indirect_length_cycle_and_truncated_payload() {
+    let flag = AtomicBool::new(false);
+    for length in [
+        &b"5 0 R"[..],
+        &b"4 0 R"[..],
+        &b"99999"[..],
+        &b"-1"[..],
+        &b"2"[..],
+    ] {
+        let pdf = content_pdf("/Length 5 0 R", b"q Q", Some(length));
+        let mut doc =
+            PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("頁樹本身有效");
+        let error = doc.visit_page_contents(0, |_| {}).expect_err("Length 無效");
+        assert_eq!(
+            (error.stage, error.code),
+            (Stage::Contents, Error::Malformed)
+        );
+        assert_eq!(error.object.expect("錯誤含物件").number, 4);
+    }
+}
+
+#[test]
+fn rejects_unsupported_filters_and_corrupt_flate_and_applies_limits() {
+    let flag = AtomicBool::new(false);
+    let payload = compress(&vec![0; 20_000]);
+    let cases = [
+        (
+            "/DCTDecode",
+            payload.as_slice(),
+            Limits::default(),
+            Error::Unsupported,
+        ),
+        (
+            "/FlateDecode",
+            &payload[..payload.len() - 1],
+            Limits::default(),
+            Error::Malformed,
+        ),
+        (
+            "/FlateDecode",
+            payload.as_slice(),
+            Limits {
+                stream: 8192,
+                ..Limits::default()
+            },
+            Error::Limit,
+        ),
+        (
+            "/FlateDecode",
+            payload.as_slice(),
+            Limits {
+                expanded: 19999,
+                ..Limits::default()
+            },
+            Error::Limit,
+        ),
+    ];
+    for (filter, bytes, limits, expected) in cases {
+        let pdf = content_pdf(
+            &format!("/Filter {filter} /Length {}", bytes.len()),
+            bytes,
+            None,
+        );
+        let mut doc = PdfDocument::open(&pdf.bytes, limits, &flag).expect("頁樹本身有效");
+        let error = doc.visit_page_contents(0, |_| {}).expect_err("串流應失敗");
+        assert_eq!((error.stage, error.code), (Stage::Contents, expected));
+    }
+}
+
+#[test]
+fn leading_line_end_and_empty_hybrid_table_keep_object_identity_checks() {
+    let flag = AtomicBool::new(false);
+    let mut pdf = Pdf::new();
+    let catalog_separator = pdf.append(b"\r\n");
+    pdf.object(1, 0, CATALOG);
+    let pages = pdf.object(2, 0, PAGES);
+    let page = pdf.object(3, 0, PAGE);
+    let at = pdf.bytes.len();
+    let rows = xref_row(1, page, 0);
+    pdf.stream(
+        4,
+        "/Type /XRef /W [1 4 2] /Index [3 1] /Size 4 /Length 7",
+        &rows,
+    );
+    let base = pdf.table(
+        &[(1, catalog_separator, 0, 'n'), (2, pages, 0, 'n')],
+        "/Root 1 0 R /Size 5",
+    );
+    let trailer = format!("/Size 5 /Root 1 0 R /Prev {base} /XRefStm {at}");
+    let prev = pdf.table(&[], &trailer);
+    let doc =
+        PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("應合併空主表及補充串流");
+    assert_eq!(doc.pages().len(), 1);
+    pdf.table(&[(1, page, 0, 'n')], &format!("/Size 5 /Prev {prev}"));
+    let error =
+        PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("位移指向其他物件");
+    assert_eq!(
+        (error.stage, error.code),
+        (Stage::PageTree, Error::Malformed)
+    );
+}
+
+#[test]
+fn rejects_object_stream_with_inconsistent_first_or_count() {
+    let flag = AtomicBool::new(false);
+    for (first, count) in [(0, 1), (5, 1), (4, 2), (4, 1_000_001)] {
+        let mut pdf = Pdf::new();
+        let entries = pdf.pages(CATALOG, PAGES, PAGE);
+        let value = b"3 0 << /Type /Page /Parent 2 0 R >>";
+        let stream = pdf.stream(
+            4,
+            &format!(
+                "/Type /ObjStm /N {count} /First {first} /Length {}",
+                value.len()
+            ),
+            value,
+        );
+        let at = pdf.bytes.len();
+        let rows = [xref_row(2, 4, 0), xref_row(1, stream, 0)].concat();
+        pdf.stream(
+            5,
+            "/Type /XRef /W [1 4 2] /Index [3 2] /Size 6 /Length 14",
+            &rows,
+        );
+        pdf.table(&entries, &format!("/Size 6 /Root 1 0 R /XRefStm {at}"));
+        let error = PdfDocument::open(&pdf.bytes, Limits::default(), &flag)
+            .expect_err("ObjStm 標頭錯誤或超限");
+        let expected = if count > 1_000_000 {
+            Error::Limit
+        } else {
+            Error::Malformed
+        };
+        assert_eq!((error.stage, error.code), (Stage::PageTree, expected));
+    }
+}
+
+#[test]
+fn follows_indirect_filter_and_parameter_values() {
+    let flag = AtomicBool::new(false);
+    let payload = compress(&[3, 4]);
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(
+        CATALOG,
+        PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Contents [4 0 R] >>",
+    );
+    let stream = pdf.stream(
+        4,
+        &format!("/Filter 5 0 R /DecodeParms 6 0 R /Length {}", payload.len()),
+        &payload,
+    );
+    entries.extend([
+        (4, stream, 0, 'n'),
+        (5, pdf.object(5, 0, b"[/FlateDecode]"), 0, 'n'),
+        (
+            6,
+            pdf.object(6, 0, b"[<< /Predictor 2 /Columns 7 0 R >>]"),
+            0,
+            'n',
+        ),
+        (7, pdf.object(7, 0, b"2"), 0, 'n'),
+    ]);
+    pdf.table(&entries, "/Size 8 /Root 1 0 R");
+    let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("應解析頁樹");
+    let mut decoded = Vec::new();
+    doc.visit_page_contents(0, |part| decoded.extend_from_slice(part))
+        .expect("應解析間接濾鏡參數");
+    assert_eq!(decoded, [3, 7]);
+}

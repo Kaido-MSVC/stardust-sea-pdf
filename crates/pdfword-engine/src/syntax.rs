@@ -5,6 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{Limits, MAX_INPUT_BYTES};
 
+pub(crate) mod object;
+pub(crate) mod resolver;
+pub(crate) mod xref;
+
+pub use object::ObjectRef;
+
 /// 標頭版本與最後一筆 `startxref` 宣告的位移。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStructure {
@@ -122,7 +128,7 @@ fn trim_pdf_whitespace_end(input: &[u8]) -> &[u8] {
     &input[..end]
 }
 
-fn is_pdf_whitespace(byte: u8) -> bool {
+pub(crate) fn is_pdf_whitespace(byte: u8) -> bool {
     matches!(byte, b'\0' | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
 }
 

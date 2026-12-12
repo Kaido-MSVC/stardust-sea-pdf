@@ -1,4 +1,5 @@
 //! 自研引擎的命令列探查入口。
+#![forbid(unsafe_code)]
 
 use std::env;
 use std::fs::File;
@@ -6,7 +7,8 @@ use std::io::{self, Read};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
-use pdfword_engine::{Limits, MAX_INPUT_BYTES, syntax};
+use pdfword_engine::document::PdfDocument;
+use pdfword_engine::{Limits, MAX_INPUT_BYTES};
 
 const USAGE: &str = "用法：pdfword-cli --inspect <PDF 路徑>";
 
@@ -33,13 +35,23 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    match syntax::inspect(&input, Limits::default(), &AtomicBool::new(false)) {
-        Ok(structure) => {
+    let cancel = AtomicBool::new(false);
+    match PdfDocument::open(&input, Limits::default(), &cancel) {
+        Ok(mut document) => {
+            let count = document.pages().len();
+            for index in 0..count {
+                if let Err(error) = document.visit_page_contents(index, |_| {}) {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            let structure = document.structure();
             let [major, minor] = structure.version;
             println!(
                 "PDF {major}.{minor}，startxref 位移 {}",
                 structure.startxref
             );
+            println!("頁數 {count}");
             ExitCode::SUCCESS
         }
         Err(error) => {
