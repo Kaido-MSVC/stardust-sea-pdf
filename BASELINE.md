@@ -75,3 +75,93 @@ cargo build --workspace
 - 以 PDF 結構與屬性可達性為驗收範圍。對頁面內容提供順序片段，保留呼叫端跨片段共用同一讀取狀態的入口。資源字典的子物件、內容運算子及文字的語意留待後續階段。
 - 加密檔回傳 Password。外部檔案串流及未支援的必要濾鏡回傳 Unsupported。對已讀取的物件驗證長度和索引，採嚴格模式處理畸形結構。
 - Cloudflare Security Audit Skill 的 Full Audit Mode、`quick` profile 已完成四項唯讀來源盤點。官方 coverage 與 findings 驗證器在 Windows Node.js 缺少檔案安全開啟旗標，均離開 1。實際漏洞挖掘 0 輪，最終覆蓋檢查 0 次，稽核未完成。其結果不計入開發測試或安全通過證據。詳見 `C:\Users\max00\security-audit-skill\stardust-sea-pdf\run-1\REPORT.md`。
+
+## P1 Quick 稽核阻塞複查（2026-12-12）
+
+| 查核 | 實際結果 |
+|---|---|
+| 本機 Node.js 26.15.0／Windows | `O_NOFOLLOW`、`O_NONBLOCK` 仍未定義。 |
+| 固定版官方 `validate-coverage-ledger.cjs` | `PASS: 8 coverage units valid`，離開碼 0。8 筆資料皆為前次延後單元，涵蓋狀態未變。 |
+| 固定版官方 `validate-findings.cjs` | `PASS: 0 findings valid`，離開碼 0。輸入是前次空清單，本次沒有新增漏洞判定。 |
+| Linux Node.js 相容性 | 上游公開工作 `148655760773` 實際使用 Ubuntu 26.04.1、Node.js 22，兩支驗證器皆通過符號連結與 FIFO 測試。本專案未啟動 Runner。 [上游測試紀錄](https://github.com/cloudflare/security-audit-skill/actions/runs/48402506571/job/148655760773) |
+| 本專案稽核沙箱 | 未驗證。標準 Hosted Runner 的 VM 隔離未涵蓋下列程序層控制。 |
+| P1 Quick 補驗收 | 未完成。挖掘 0 輪、最終覆蓋檢查 0 次，P1 維持 NO-GO。 |
+
+重驗使用 Cloudflare 原始提交 `b76cf16b6b6b9d386f37ca15dbc8b4d292c9a7f6` 的兩支驗證器、相同提交的 schema 與攻擊類別文件。官方新版在 Windows 缺少兩個旗標時，會檢查 `lstat` 和 `fstat` 指向同一個一般檔案。此路徑由上游實作。兩支驗證器的 SHA-256 分別為 `9c6390e1c181878000ffac890c9e8f58454e965db37014b70ab3e33f5a8792e3` 及 `496e1b027ad79821be7f8c331b594a443955e930e2b151f70625f092dc0396df`。 [Cloudflare 官方版本](https://github.com/cloudflare/security-audit-skill/tree/b76cf16b6b6b9d386f37ca15dbc8b4d292c9a7f6/skills/security-audit)
+
+私人 Ubuntu Runner 預檢可採用隔絕外網的網路名稱空間、清空後依允許清單建立的環境、唯讀掛載，以及唯一可寫且有總容量上限的 scratch。需以系統機制驗證 CPU、記憶體、程序數、單檔大小、磁碟總用量和執行時間。移轉證據須等程序群組終止，由可信任父程序以目錄描述元逐層拒絕符號連結，非阻塞開啟並檢查一般檔案及硬連結數，套用單檔與累計大小限制後獨占建立目的檔。預檢應以無專案資料的合成測例證實這些控制。Hosted Runner 預設可連外且工作帳號可免密碼使用 `sudo`，外層 VM 本身無法提供上述程序層證據。 [Cloudflare 官方隔離規則](https://github.com/cloudflare/security-audit-skill/blob/b76cf16b6b6b9d386f37ca15dbc8b4d292c9a7f6/skills/security-audit/SKILL.md#universal-execution-safety) [GitHub Runner 規格](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+
+本次未執行專案程式、Cargo 建置或六份 PDF 的驗收回歸。技術驗收仍沿用前次的實測紀錄。
+
+## GitHub Actions Ubuntu 隔離預檢（2026-12-12）
+
+**預檢 PASS。** 成功工作用標準 `ubuntu-24.04`，映像版本 `20261129.29.1`，Ubuntu 24.04.5 LTS、systemd 255、Node.js 22.23.5。提交為 `19bf99a4a4d2ca011b7bfde4ad46f0c38feaec6b`，工作 ID `150608674002`，實際執行 10 秒。倉庫可見性為 `PRIVATE`，遠端樹查核只有 workflow、啟動腳本、隔離腳本、通用測例與可信任父程序的證據移轉腳本。使用者確認付費預算 $0、阻擋付費用量與額度通知均已啟用。 [成功工作日誌](https://github.com/Kaido-MSVC/ubuntu-isolation-preflight-08aa20c/actions/runs/48966910891/job/150608674002)
+
+| 預檢項目 | 實際證據 |
+|---|---|
+| 官方驗證器 | Cloudflare 固定提交的兩支驗證器及 schema SHA-256 均符合。Linux Node.js 的 `O_NOFOLLOW=131072`、`O_NONBLOCK=2048`。兩支驗證器接受一般合成 JSON，並在逾時門檻前以離開碼 1 拒絕符號連結和 FIFO。 |
+| 網路與程序權限 | 沙箱網路名稱空間與 Runner 不同，無外部路由，連線測例回報 `ENETUNREACH`。程序在獨立 PID 名稱空間內以 UID/GID 65534 執行，無有效 capabilities，啟用禁止取得更多程序權限的 `NoNewPrivs`。 |
+| 環境與掛載 | 用 `env -i` 建立七個明列變數，核對完整集合；`HOME`、暫存及快取皆在 scratch。根目錄、來源、工具鏈及 `/proc` 均為唯讀。寫入根目錄、來源及工具鏈遭拒，scratch 可寫。 |
+| 資源限額 | 核對核心 cgroup 值 `cpu.max=50000 100000`、`memory.max=100663296`、`memory.swap.max=0`、`pids.max=18`。程序 CPU 時間上限 6 秒，單檔上限 256 KiB。嘗試多寫一個位元組回傳 `EFBIG`，超過工作數限制時執行緒建立失敗，4 MiB scratch 寫滿回傳 `ENOSPC`。另一測例在 3 秒由 systemd 逾時終止，程序群組查無存活工作。 |
+| 證據移轉 | 父程序在沙箱啟動前開啟並保留來源及目的目錄描述元，沙箱關閉後才依允許清單移轉。合法合成檔的內容相符，重複目的檔、來源／目的父目錄符號連結、檔案符號連結、FIFO、硬連結、目錄、路徑跳脫、未列入允許清單、單檔超額及累計超額全數遭拒。 |
+
+首次執行已啟動 Runner 且官方驗證器通過，但 Python 啟動時自動設定 `LC_CTYPE`，環境集合檢查因此中止。將 `LC_ALL=C.UTF-8` 加入允許清單與預期集合後重新提交，第二次完整通過。 [第一次執行紀錄](https://github.com/Kaido-MSVC/ubuntu-isolation-preflight-08aa20c/actions/runs/48966835370)
+
+預檢只使用通用合成資料。正式 P1 稽核尚未執行漏洞挖掘、候選驗證或最終覆蓋檢查，整體維持 NO-GO。P1 原始碼、真實 PDF 與既有稽核紀錄均留在本機。
+
+## 正式 Quick Runner 離線回歸（2026-12-12）
+
+- 在授權後將 `02845ec` 的 P1 最小來源及合成測例移至私人 `p1-quick-audit` 分支。六個鎖定套件由既有快取匯出，上傳前逐檔比對 Cargo 校驗值。真實稅務 PDF、憑證及其他專案資料未進入試跑。
+- 第一輪在沙箱內啟動 Cargo，停在 `cc` 解析。第二輪使用唯讀掛載的 `/usr/bin/gcc`，在 Rust 1.100.1 Linux x64 執行 `cargo test --workspace --offline --locked`，通過 19 項單元及 15 項合成整合測試。工作耗時 32 秒，scratch 建置輸出 71 MiB。來源、工具鏈及套件皆維持唯讀，沙箱無外部路由。 [離線回歸證據](https://github.com/Kaido-MSVC/ubuntu-isolation-preflight-08aa20c/actions/runs/48968971208/job/150615177038)
+- 正式 Quick 整體未完成。固定提交的原版帳本驗證器接受 9 筆規劃單元。獨立審查者的唯讀委派自我檢查尚未執行，漏洞挖掘及最終覆蓋檢查均為 0 次。Linux 離線回歸與前次 Windows 實檔結果各自保留其驗證範圍。 [官方審查者權限要求](https://github.com/cloudflare/security-audit-skill/blob/b76cf16b6b6b9d386f37ca15dbc8b4d292c9a7f6/skills/security-audit/DELEGATION.md)
+
+## 防禦性程式碼審查（2026-12-12）
+
+### 範圍與定位
+
+這是主工作階段對 P1 的一般防禦性靜態審查，加上本機合成回歸測試，範圍包括 `crates/pdfword-engine/src` 全部模組、`src/bin/pdfword-cli.rs` 及鎖定的相依套件。引擎與 CLI 原始碼和 `02845ec` 相同，run-2 帳本的稽核標的仍然有效。本次只新增測試，未修改引擎程式。
+
+審查在可寫入的工作區進行，沒有經過固定版 Cloudflare 技能要求的唯讀委派，也沒有使用該技能的挖掘、獨立驗證或覆蓋檢查流程。因此**不計入正式 Quick 稽核**，run-2 的 9 筆覆蓋單元仍為 `deferred`，挖掘 0 輪、最終覆蓋檢查 0 次。
+
+### 結果分類
+
+| 分類 | 數量 | 內容 |
+|---|---:|---|
+| `confirmed` | 0 | 未發現可實際利用的漏洞。 |
+| `needs_validation` | 0 | 唯一的動態疑點（合併遞迴的堆疊深度）已以測試排除。 |
+| `rejected` | 8 | 見下表。 |
+| `hardening` | 3 | 見下方清單，不計入漏洞數。 |
+
+| 排除的候選 | 位置 | 判定依據 |
+|---|---|---|
+| 頁樹、參照解析與語法巢狀疊加造成堆疊溢位 | `document.rs` `walk`、`resolver.rs` `resolve`／`load_stream`、`object.rs` `nested` | 三者分別限制在 64 層。新測試在 1 MiB 堆疊的執行緒上執行 Debug 組建，頁樹 63 層、32 層 ObjStm 長度鏈及 60 層陣列可成功解析。長度鏈 33 層或頁樹 64 層時回傳 `Limit`，沒有溢位。 |
+| ObjStm 長度循環、互相解碼 | `resolver.rs` `compressed` | 解碼中的串流記錄在 `decoding` 堆疊，再次進入時回傳 `Malformed`。新測試涵蓋長度存放於自身 ObjStm 的情況。 |
+| 預測器索引越界或位移溢位 | `filters.rs` `Predictor` | 位深限 1、2、4、8、16，列寬以 `checked_mul` 計算。TIFF 只處理完整列。PNG 原地重建時，寫入位置一定落在尚未讀取的輸入之前。 |
+| ASCII85 整數溢位 | `filters.rs` `ascii85` | 五個字元的最大值為 85⁵−1，在 `u64` 範圍內，再以 `u32::try_from` 拒絕超出範圍的群組。 |
+| 解壓縮炸彈 | `filters.rs` `flate`、`Output::append` | 以 8 KiB 分塊解壓，每段先扣預算再配置。單串流 64 MiB，文件解碼輸出與編碼輸入各累計 512 MiB，Vec 擴容也不超過單串流上限。既有測例已驗證。 |
+| 交叉引用表項與修訂鏈放大 | `xref.rs` | 所有修訂共用 100 萬筆表項配額，修訂最多 1,024 個，位移重複時拒絕。串流資料長度必須等於列數乘以列寬。 |
+| 雜湊碰撞造成阻斷服務 | `object.rs`、`xref.rs`、`resolver.rs` | 使用標準函式庫的隨機種子雜湊。 |
+| 第三方相依漏洞 | `Cargo.lock` | `cargo audit --no-fetch --stale --deny warnings` 使用本機 RustSec 資料庫（`9af89d8`，2026-12-11），載入 1,641 筆通報，8 個套件 0 筆，離開碼 0。miniz_oxide 0.9.1 宣告 `forbid(unsafe_code)`。unsafe 只出現在 simd-adler32 0.3.10 的 SIMD 校驗，執行期偵測 CPU 功能，以非對齊載入讀取 `chunks_exact` 區塊。 |
+
+另外檢查了輸入驗證、算術及錯誤處理：非測試程式的切片索引都有前置長度證明，數值轉換使用 `try_from` 或 checked 運算，配置前都先呼叫 `try_reserve`。錯誤訊息只包含階段、代碼、頁碼、物件編號及位移，不輸出文件內容。CLI 讀取最多 128 MiB 加 1 位元組，只接受一般檔案。
+
+### 強化建議
+
+1. **預測器的 CPU 成本與輸出量成正比。** 1 位元樣本在 64 MiB 串流最多約 5.4 億次逐樣本運算，文件總量受 512 MiB 解碼預算限制。每 4,096 個樣本檢查一次取消。進入 P2 前應量測 Release 耗時，再決定是否加入整位元組快速路徑。
+2. **尚未建立模糊測試。** 本機沒有安裝 `cargo-fuzz`，本次未安裝。建議日後針對 `PdfDocument::open` 及濾鏡建立模糊測試目標，先徵求同意再安裝工具。
+3. **規格 §05 的「同時存活受管緩衝區 256 MiB」尚未以單一計數實作。** 依目前結構推算，上限是 ObjStm 快取 64 MiB 加單次解碼的輸入及輸出各 64 MiB，不含 128 MiB 輸入本身與已解析物件。P2 加入重放及圖片緩衝前應改用統一計數。
+
+功能面觀察（不屬於安全問題）：多頁共用的內容串流每次讀取都會重新扣除解碼預算，大量頁面共用大型內容時可能誤判為 `Limit`。數字後方的間接參照前瞻會重複計入語法位元組。兩項都會提早失敗，不會放寬上限，留待 P2 調整。
+
+### 本次測試
+
+| 檢查 | 實際結果 |
+|---|---|
+| 新增整合測例 | `combined_recursion_limits_fit_in_one_mebibyte_stack`、`object_stream_length_stored_in_itself_fails_without_recursion`、`rejects_filter_chain_longer_than_limit` |
+| `cargo test --workspace --offline --locked` | Rust 1.100.1：19 項單元及 18 項整合測試全部通過，共 37 項。 |
+| `cargo +1.85.0 test --workspace --locked --offline` | 37 項全部通過。 |
+| `cargo clippy --workspace --offline --locked --all-targets --all-features -- -D warnings` | 通過 |
+| `cargo fmt --all --check` | 通過 |
+| `.\scripts\verify-p1.ps1` | 六份實檔 SHA-256 相符，頁數 1、2、2、1、3、1，共 10 頁，離開碼均為 0。只在本機讀取。CLI 執行檔仍是 652,288 位元組，SHA-256 `a9e022703d79ecd1b30ce4cf7ba95f7fda038917db8ec5ef76b911ef0bc1a10e`。 |
+
+本次沒有使用 GitHub Actions 或其他付費資源，沒有上傳原始碼、實檔或稽核資料，也沒有修改 `D:\projects\pdfword`。

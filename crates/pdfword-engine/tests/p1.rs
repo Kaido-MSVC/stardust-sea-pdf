@@ -537,6 +537,137 @@ fn rejects_object_stream_with_inconsistent_first_or_count() {
     }
 }
 
+/// 頁樹深度 `tree_depth`，頁面位於 `streams` 層 `ObjStm` 長度鏈的最內層，最後一層字典含 `nesting` 層陣列。
+fn deep_recursion_pdf(tree_depth: u32, streams: u32, nesting: usize) -> Vec<u8> {
+    let mut pdf = Pdf::new();
+    let page = tree_depth + 2;
+    let stream_id = |i: u32| page + i;
+    let length_id = |i: u32| page + streams + i;
+    let xref_id = page + 2 * streams;
+    let mut offsets = vec![(1, pdf.object(1, 0, CATALOG))];
+    for node in 2..page {
+        let kid = node + 1;
+        let parent = if node == 2 {
+            "/MediaBox [0 0 10 10]".to_owned()
+        } else {
+            format!("/Parent {} 0 R", node - 1)
+        };
+        let dict = format!("<< /Type /Pages /Kids [{kid} 0 R] /Count 1 {parent} >>");
+        offsets.push((node, pdf.object(node, 0, dict.as_bytes())));
+    }
+    let mut contents = vec![format!(
+        "{page} 0 << /Type /Page /Parent {} 0 R >>",
+        page - 1
+    )];
+    for i in 1..streams {
+        let previous = contents.last().expect("至少一層").len();
+        contents.push(format!("{} 0 {previous}", length_id(i)));
+    }
+    let deep = format!("{}0{}", "[".repeat(nesting), "]".repeat(nesting));
+    for i in 1..=streams {
+        let content = &contents[usize::try_from(i - 1).expect("層數很小")];
+        let header = content.find(' ').expect("含物件編號") + 3;
+        let length = if i == streams {
+            format!("{} /Deep {deep}", content.len())
+        } else {
+            format!("{} 0 R", length_id(i))
+        };
+        let dict = format!("/Type /ObjStm /N 1 /First {header} /Length {length}");
+        offsets.push((
+            stream_id(i),
+            pdf.stream(stream_id(i), &dict, content.as_bytes()),
+        ));
+    }
+    let at = pdf.bytes.len();
+    offsets.push((xref_id, at));
+    let mut rows = Vec::new();
+    for id in 1..=xref_id {
+        let row = if id == page {
+            xref_row(2, usize::try_from(stream_id(1)).expect("編號很小"), 0)
+        } else if id > page + streams && id < xref_id {
+            let container = stream_id(id - page - streams + 1);
+            xref_row(2, usize::try_from(container).expect("編號很小"), 0)
+        } else {
+            let offset = offsets
+                .iter()
+                .find(|(number, _)| *number == id)
+                .expect("直接物件有位移")
+                .1;
+            xref_row(1, offset, 0)
+        };
+        rows.extend_from_slice(&row);
+    }
+    let dict = format!(
+        "/Type /XRef /W [1 4 2] /Index [1 {xref_id}] /Size {} /Root 1 0 R /Length {}",
+        xref_id + 1,
+        rows.len()
+    );
+    pdf.stream(xref_id, &dict, &rows);
+    pdf.eof(at);
+    pdf.bytes
+}
+
+/// Windows 主執行緒預設 1 MiB 堆疊；三種遞迴同時達上限時仍須以錯誤結束。
+fn open_on_small_stack(bytes: Vec<u8>) -> Result<usize, Error> {
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            let flag = AtomicBool::new(false);
+            PdfDocument::open(&bytes, Limits::default(), &flag)
+                .map(|doc| doc.pages().len())
+                .map_err(|error| error.code)
+        })
+        .expect("可建立測試執行緒")
+        .join()
+        .expect("解析不得溢位堆疊或 panic")
+}
+
+#[test]
+fn combined_recursion_limits_fit_in_one_mebibyte_stack() {
+    assert_eq!(open_on_small_stack(deep_recursion_pdf(63, 32, 60)), Ok(1));
+    assert_eq!(
+        open_on_small_stack(deep_recursion_pdf(63, 33, 60)),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        open_on_small_stack(deep_recursion_pdf(64, 1, 0)),
+        Err(Error::Limit)
+    );
+}
+
+#[test]
+fn object_stream_length_stored_in_itself_fails_without_recursion() {
+    let mut pdf = Pdf::new();
+    let entries = pdf.pages(CATALOG, PAGES, PAGE);
+    let value = b"3 0 5 31 << /Type /Page /Parent 2 0 R >> 59";
+    let stream = pdf.stream(4, "/Type /ObjStm /N 2 /First 9 /Length 5 0 R", value);
+    let at = pdf.bytes.len();
+    let rows = [xref_row(2, 4, 0), xref_row(1, stream, 0), xref_row(2, 4, 1)].concat();
+    pdf.stream(
+        6,
+        "/Type /XRef /W [1 4 2] /Index [3 3] /Size 7 /Length 21",
+        &rows,
+    );
+    pdf.table(&entries, &format!("/Size 7 /Root 1 0 R /XRefStm {at}"));
+    let flag = AtomicBool::new(false);
+    let error =
+        PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("ObjStm 長度循環");
+    assert_eq!(
+        (error.stage, error.code),
+        (Stage::PageTree, Error::Malformed)
+    );
+}
+
+#[test]
+fn rejects_filter_chain_longer_than_limit() {
+    let flag = AtomicBool::new(false);
+    let filters = "/ASCIIHexDecode ".repeat(17);
+    let pdf = content_pdf(&format!("/Filter [{filters}] /Length 1"), b">", None);
+    let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("頁樹本身有效");
+    let error = doc.visit_page_contents(0, |_| {}).expect_err("濾鏡過多");
+    assert_eq!((error.stage, error.code), (Stage::Contents, Error::Limit));
+}
+
 #[test]
 fn follows_indirect_filter_and_parameter_values() {
     let flag = AtomicBool::new(false);

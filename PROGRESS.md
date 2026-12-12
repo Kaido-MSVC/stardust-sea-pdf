@@ -4,7 +4,15 @@
 
 ## P1 最終判定
 
-**NO-GO。P1 技術實作與規格 §07 的本機驗收已通過。依本次指定的完整稽核流程，官方驗證器尚有平台阻擋，整體驗收維持 NO-GO。** 開發停在 P1。實檔、兩套工具鏈及品質檢查的具體結果見 [BASELINE.md](BASELINE.md)。
+**P1 整體維持 NO-GO。** 技術驗收、Ubuntu Runner 隔離與離線合成回歸都已通過。2026-12-12 的防禦性程式碼審查未發現已確認漏洞，並新增 3 項回歸測例，37 項測試在 Rust 1.100.1 與 1.85.0 都通過，六份實檔仍為 10 頁。
+
+NO-GO 的具體原因是正式 Quick 稽核尚未完成：
+
+1. 固定版 Cloudflare 技能要求的唯讀委派自我檢查尚未執行。
+2. 漏洞挖掘 0 輪，run-2 的 9 筆覆蓋單元均為 `deferred`。
+3. 最終覆蓋檢查 0 次，也沒有候選漏洞的獨立驗證紀錄。
+
+本次審查在可寫入的工作區進行，不符合官方審查者的權限要求，**不能代替上述任何一項**。歷次技術驗收見 [BASELINE.md](BASELINE.md)。
 
 ## 已完成
 
@@ -16,7 +24,7 @@
 | FIL-01 | `filters.rs` 依 Filter 順序對應 DecodeParms，支援 Flate、TIFF 與 PNG 預測器、ASCIIHex、ASCII85 及 RunLength。檢查 zlib 結尾、校驗值、預測器列配置與解碼預算。 |
 | DOC-01 | `document.rs` 走訪 Catalog／Pages／Kids，核對 Parent 和 Count，解析繼承的 MediaBox、CropBox、Rotate、Resources 與頁面 UserUnit。提供逐頁、有序的 Contents 片段，供單一內容讀取狀態消費。 |
 | CLI 與契約 | `src/bin/pdfword-cli.rs` 沿用 `--inspect <PDF 路徑>`、版本與 startxref 首行及離開碼，新增頁數第二行。保留舊 `syntax::inspect` API。錯誤附階段和代碼，在可取得時附頁碼、物件及位移。 |
-| 驗收 | `tests/p1.rs` 含 15 項合成整合測例。詞法與濾鏡新增 9 項單元測試。原有 10 項均通過，總計 34 項。六份基準實檔共 10 頁均符合。 |
+| 驗收 | `tests/p1.rs` 含 18 項合成整合測例，其中 3 項由 2026-12-12 防禦性審查新增。詞法與濾鏡新增 9 項單元測試。原有 10 項均通過，總計 37 項。Runner 離線回歸是在新增前執行的 34 項。六份基準實檔共 10 頁均符合。 |
 
 ## 規格釐清與限制
 
@@ -30,6 +38,44 @@
 
 Cloudflare Security Audit Skill 的 Full Audit Mode 採 `quick`，範圍為 P1 CLI、引擎及相依，來源提交 `02845ec`。完成四項唯讀來源盤點。兩支官方驗證器均回報 `OS no-follow and nonblocking input protection is unavailable`，離開碼均為 1。Windows Node.js 缺少 `O_NOFOLLOW` 和 `O_NONBLOCK`，覆蓋帳本驗證前不得開始挖掘。8 項規劃覆蓋單元延後，漏洞挖掘 0 輪，最終覆蓋檢查 0 次。沒有已確認漏洞紀錄，也沒有已完成的漏洞驗證。稽核動態驗證所需的 OS 隔離亦未證實。稽核資料在 `C:\Users\max00\security-audit-skill\stardust-sea-pdf\run-1`。
 
+### 上一輪阻塞查核
+
+- 固定 Cloudflare 上游 `b76cf16b6b6b9d386f37ca15dbc8b4d292c9a7f6`。新版原版驗證器已內建 Windows 一般檔案與開啟前後識別檢查。本機用 Node.js 26.15.0 重驗，前次 8 筆延後單元及空 findings 均以離開碼 0 通過結構驗證。前次稽核報告仍保存原結果。 [Cloudflare 官方版本](https://github.com/cloudflare/security-audit-skill/tree/b76cf16b6b6b9d386f37ca15dbc8b4d292c9a7f6/skills/security-audit)
+- Linux Node.js 對應核心的 `O_NOFOLLOW` 與 `O_NONBLOCK`。同一上游提交的公開 Actions 紀錄已在 Ubuntu 26.04、Node.js 22 通過兩支驗證器的符號連結及 FIFO 測試，提供執行相容性證據。 [上游測試紀錄](https://github.com/cloudflare/security-audit-skill/actions/runs/48402506571/job/148655760773)
+- 標準 GitHub Hosted Ubuntu VM 預設可連外，工作帳號可免密碼使用 `sudo`。目前沒有專用 Runner 上的沙箱證據。可評估使用固定的 `ubuntu-24.04` 建立內層 OS 隔離，逐項實測網路、乾淨環境、唯讀來源及工具鏈、scratch 寫入、程序限額和證據移轉。 [GitHub Runner 規格](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) [Cloudflare 隔離規則](https://github.com/cloudflare/security-audit-skill/blob/b76cf16b6b6b9d386f37ca15dbc8b4d292c9a7f6/skills/security-audit/SKILL.md#universal-execution-safety)
+- 工作區無 Git 遠端。尚待私人預檢授權及免費額度確認。只讀的 GitHub 用量查詢回傳 404，實際剩餘額度及超額支出阻擋設定未證實。本次未啟動 Runner，未將 P1 資料上傳。漏洞挖掘、候選驗證及最終覆蓋檢查皆未執行。 [GitHub Actions 計費說明](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+
+### 專用私人 Ubuntu Runner 預檢
+
+2026-12-12 預檢 **PASS**。使用者已確認 GitHub Actions 付費預算為 $0、`Usage blocked` 與 `Included usage alerts` 均已啟用。專用倉庫驗證為 `PRIVATE`，只含五份通用合成測例及預檢檔案。成功的標準 `ubuntu-24.04` 工作耗時 10 秒。Runner 上的 Cloudflare 原版驗證器、安全隔離與證據移轉測例全數通過。未修改預算設定、未上傳 P1 原始碼、稽核資料或真實 PDF。 [私人 Runner 成功紀錄](https://github.com/Kaido-MSVC/ubuntu-isolation-preflight-08aa20c/actions/runs/48966910891)
+
+此環境可作為正式 Quick 的動態驗證候選。正式執行仍需確認 P1 資料移轉與代理程式委派的授權，以及離線可用的工具鏈與依賴如何唯讀掛載。預檢未執行 P1 程式、漏洞挖掘、候選驗證或最終覆蓋檢查。
+
+### 正式 Quick 稽核進度（2026-12-12）
+
+| 項目 | 目前狀態 |
+|---|---|
+| 範圍與資料移轉 | 依本次授權，從提交 `02845ec` 取出 P1 引擎、CLI、合成測例、Cargo 設定及鎖定檔，推送至既有私人倉庫的 `p1-quick-audit` 分支。六個既有快取的供應套件共 159 個檔案、968,223 位元組，Git 暫存內容已逐檔比對 Cargo 校驗值。真實稅務 PDF、個人資料、憑證與其他專案未移轉。 |
+| 官方驗證器與隔離 | 標準 `ubuntu-24.04` 重新通過固定提交 `b76cf16b6b6b9d386f37ca15dbc8b4d292c9a7f6` 的原版驗證器檢查與通用隔離測例。正式試跑另確認 P1 來源、工具鏈與依賴均唯讀，沙箱無外部路由。 |
+| 正式試跑資源 | 核心實測為 150% CPU 配額、768 MiB 記憶體、交換空間停用、64 個工作上限。已配置 512 MiB scratch、128 MiB 單檔上限及 120 秒執行上限。 |
+| 離線回歸建置 | 第一輪回報 `linker cc not found`。第二輪在允許清單明確指定唯讀掛載內的 `/usr/bin/gcc`，實際在 Rust 1.100.1 Linux x64 執行 `cargo test --workspace --offline --locked`，19 項單元及 15 項整合測試全數通過。工作耗時 32 秒，scratch 的建置輸出 71 MiB。 |
+| Quick 正式查核 | 本機 9 筆規劃覆蓋單元已通過原版帳本驗證。原生子代理程式繼承了當前工作區的寫入權限，固定版官方技能排除以此方式做正式審查。兩次檔案來源盤點委派另被平台的資安自動審查阻擋。尚未執行漏洞挖掘、候選獨立驗證或最終覆蓋檢查。 |
+
+[第一次正式 Runner 紀錄](https://github.com/Kaido-MSVC/ubuntu-isolation-preflight-08aa20c/actions/runs/48968221569/job/150612808284) [第二次正式 Runner 紀錄](https://github.com/Kaido-MSVC/ubuntu-isolation-preflight-08aa20c/actions/runs/48968971208/job/150615177038) [官方審查者權限要求](https://github.com/cloudflare/security-audit-skill/blob/b76cf16b6b6b9d386f37ca15dbc8b4d292c9a7f6/skills/security-audit/DELEGATION.md)
+
+### 防禦性程式碼審查（2026-12-12）
+
+| 項目 | 結果 |
+|---|---|
+| 範圍 | 引擎全部模組、CLI 與鎖定相依。原始碼和 run-2 標的 `02845ec` 相同。 |
+| 分類 | `confirmed` 0、`needs_validation` 0、`rejected` 8、`hardening` 3。 |
+| 修正 | 未發現需要修改引擎的安全問題，沒有修改產品程式碼。 |
+| 新增測試 | 1 MiB 堆疊下三種遞迴同時達到上限、ObjStm 長度自我循環、濾鏡鏈超過 16 個。 |
+| 相依套件 | 本機 RustSec 資料庫（2026-12-11）的 `cargo audit` 回報 0 筆。 |
+| 未完成 | 模糊測試（未安裝 `cargo-fuzz`）、預測器 Release 耗時量測、統一的受管緩衝區計數。 |
+
+詳細依據見 [BASELINE.md](BASELINE.md) 的「防禦性程式碼審查」。
+
 ## 接續位置
 
-先在可執行官方驗證器且符合稽核隔離要求的環境完成 Quick 的一輪挖掘與一次最終覆蓋檢查，依證據重新判定 GO／NO-GO。P1 核准後，從 `PdfDocument::visit_page_contents` 逐頁接入 OPS-01，在第一份空白書表上驗證跨 Contents 的圖形狀態，再接續 TXT-01、基本表格線、表單與相容 DOCX。
+現有 Codex CLI 已登入。下一步是依官方程序使唯讀委派機制通過自我檢查，再執行 Quick 的一輪挖掘、一次最終覆蓋檢查及必要的候選獨立驗證。P1 核准後，從 `PdfDocument::visit_page_contents` 逐頁接入 OPS-01。
