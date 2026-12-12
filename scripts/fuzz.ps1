@@ -1,0 +1,42 @@
+﻿param(
+    [Parameter(Mandatory)]
+    [ValidateSet('open_document', 'decode_stream')]
+    [string]$Target,
+
+    [int]$Seconds = 300,
+
+    [string]$AsanDir
+)
+
+# Windows MSVC 不在 cargo-fuzz 官方支援範圍，需要 VS 隨附的 ASan 執行環境。
+# 只修改本程序的 PATH，不變更使用者或系統設定。
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+if (-not $AsanDir) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $vs = & $vswhere -latest -property installationPath
+    $dll = Get-ChildItem -LiteralPath (Join-Path $vs 'VC\Tools\MSVC') -Directory |
+        Sort-Object Name -Descending |
+        ForEach-Object { Join-Path $_.FullName 'bin\Hostx64\x64\clang_rt.asan_dynamic-x86_64.dll' } |
+        Where-Object { Test-Path -LiteralPath $_ } |
+        Select-Object -First 1
+    if (-not $dll) {
+        throw '找不到 clang_rt.asan_dynamic-x86_64.dll，請以 -AsanDir 指定'
+    }
+    $AsanDir = Split-Path -Parent $dll
+}
+$env:PATH = "$AsanDir;$env:PATH"
+
+Push-Location $root
+try {
+    $corpus = Join-Path 'fuzz/corpus' $Target
+    New-Item -ItemType Directory -Force $corpus | Out-Null
+    & cargo +nightly fuzz run --target-dir target/fuzz $Target $corpus (Join-Path 'fuzz/seeds' $Target) -- `
+        '-dict=fuzz/pdf.dict' "-max_total_time=$Seconds" -rss_limit_mb=2048 -timeout=10 -print_final_stats=1
+    if ($LASTEXITCODE -ne 0) {
+        throw "模糊測試回報問題，離開碼 $LASTEXITCODE；重現檔在 fuzz/artifacts/$Target"
+    }
+}
+finally {
+    Pop-Location
+}

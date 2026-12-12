@@ -148,7 +148,7 @@ cargo build --workspace
 ### 強化建議
 
 1. **預測器的 CPU 成本與輸出量成正比。** 1 位元樣本在 64 MiB 串流最多約 5.4 億次逐樣本運算，文件總量受 512 MiB 解碼預算限制。每 4,096 個樣本檢查一次取消。進入 P2 前應量測 Release 耗時，再決定是否加入整位元組快速路徑。
-2. **尚未建立模糊測試。** 本機沒有安裝 `cargo-fuzz`，本次未安裝。建議日後針對 `PdfDocument::open` 及濾鏡建立模糊測試目標，先徵求同意再安裝工具。
+2. **尚未建立模糊測試。** 建議針對 `PdfDocument::open` 及濾鏡建立模糊測試目標。（更正：原紀錄寫「本機沒有安裝 `cargo-fuzz`」，依據是當時 `cargo fuzz --version` 回報找不到指令。同日稍後複查，`~/.cargo/bin` 已有 cargo-fuzz 0.13.2，原紀錄不再成立。模糊測試已在「P1 模糊測試配置」一節建立。）
 3. **規格 §05 的「同時存活受管緩衝區 256 MiB」尚未以單一計數實作。** 依目前結構推算，上限是 ObjStm 快取 64 MiB 加單次解碼的輸入及輸出各 64 MiB，不含 128 MiB 輸入本身與已解析物件。P2 加入重放及圖片緩衝前應改用統一計數。
 
 功能面觀察（不屬於安全問題）：多頁共用的內容串流每次讀取都會重新扣除解碼預算，大量頁面共用大型內容時可能誤判為 `Limit`。數字後方的間接參照前瞻會重複計入語法位元組。兩項都會提早失敗，不會放寬上限，留待 P2 調整。
@@ -246,3 +246,44 @@ cargo build --workspace
 - 相依套件：鎖定檔沒有變更，前次 `cargo audit` 的結果仍然適用。
 
 以上是一般審查的重新確認，不構成正式 Quick 稽核。
+
+## P1 模糊測試配置（2026-12-12）
+
+### Windows MSVC 支援情況
+
+cargo-fuzz 0.13.2 的官方 README 寫明 libFuzzer 需要 LLVM sanitizer 支援，只支援類 Unix 系統，不支援 Windows。 [cargo-fuzz 0.13.2 README](https://github.com/rust-fuzz/cargo-fuzz/blob/0.13.2/README.md)
+
+本機實測結果是**可以在非官方支援路徑上建置及執行**：
+
+| 項目 | 實際結果 |
+|---|---|
+| 工具 | cargo-fuzz 0.13.2（`~/.cargo/bin`）、rustc／cargo 1.102.0-nightly（2026-12-11）。沒有安裝或更新任何工具鏈或元件，預設工具鏈仍是 stable 1.100.1，專案沒有 `rust-toolchain` 檔。 |
+| 建置 | `cargo +nightly fuzz build --target-dir target/fuzz` 預設啟用 AddressSanitizer，14 秒完成。libFuzzer 由 libfuzzer-sys 0.4.13 以 MSVC 編譯。 |
+| ASan 執行環境 | 需要 VS 隨附的 `clang_rt.asan_dynamic-x86_64.dll`。沒加入路徑時，執行檔以 `0xC0000135`（找不到 DLL）結束，證明 ASan 確實有連結。輔助腳本只在本程序的 PATH 前面加上 VS MSVC 14.52.37025 的 `bin\Hostx64\x64`，不修改使用者或系統 PATH。 |
+| 限制 | 這不是官方支援的平台，工具鏈或 VS 更新後可能失效。Windows 結果只能當作開發期的回歸工具。 |
+
+因為 Windows 可以執行，本次沒有使用私人 Ubuntu Runner。評估如下：Linux 是官方支援平台，適合日後交叉驗證。但現有沙箱只唯讀掛載 stable 1.100.1 與六個鎖定套件，而且沒有外部網路。若要改跑模糊測試，需要另外唯讀提供 nightly 工具鏈、libfuzzer-sys／cc／arbitrary 等 fuzz 專用套件，以及 C++ 編譯器，也需要推送新提交的授權。這些都沒有執行。
+
+### 配置
+
+| 檔案 | 內容 |
+|---|---|
+| `fuzz/Cargo.toml` | 獨立 workspace 的 `pdfword-engine-fuzz`，只依賴 `libfuzzer-sys 0.4.13` 與本地引擎。產品的 `Cargo.toml`、`Cargo.lock` 及執行期相依都沒有變更。`fuzz/Cargo.lock` 由本機快取離線產生，其中 flate2 1.1.10、miniz_oxide 0.9.1 等共用套件版本和產品一致。 |
+| `fuzz_targets/open_document.rs` | 任意位元組交給 `PdfDocument::open`，再逐頁讀取內容串流，並斷言存活的受管緩衝區不超過上限。 |
+| `fuzz_targets/decode_stream.rs` | 前兩個位元組選擇濾鏡組合及預測器參數（預測器 2、10–15，位深 1–16，色彩 1–4，欄數 1–32），其餘資料包成固定有效 PDF 的內容串流。斷言讀取後受管緩衝區全部歸還。 |
+| `fuzz/seeds/` | 合成種子：`open_document` 有傳統表、增量更新、交叉引用串流加 ObjStm 三份，都能用 CLI 完整解析。`decode_stream` 有 6 份。不含真實 PDF。 |
+| `fuzz/pdf.dict` | 55 個 PDF 語法詞彙。 |
+| `scripts/fuzz.ps1` | 自動找到 ASan DLL，以種子、字典、10 秒逾時與 2 GiB RSS 上限執行指定目標。 |
+
+兩個目標都把單串流上限縮小為 1 MiB、文件解碼累計 8 MiB、受管緩衝區 16 MiB，讓每次執行維持在毫秒級，走的仍是同一段上限判斷程式。建置輸出放在既有的 `target/fuzz`（117 MiB）。nightly 加上 sanitizer 的產物無法和 stable 快取共用，放在同一個 `target` 底下，`cargo clean` 就能一併清除。`fuzz/corpus` 與 `fuzz/artifacts` 不納入 Git。
+
+### 本機執行結果
+
+各執行 300 秒，使用種子、字典、`-timeout=10`、`-rss_limit_mb=2048`：
+
+| 目標 | 執行次數 | 每秒 | 覆蓋（開始→結束） | 特徵 | 語料 | 峰值 RSS | 當掉、逾時、記憶體超限 |
+|---|---:|---:|---|---:|---:|---:|---:|
+| `open_document` | 2,650,818 | 8,806 | 1,527 → 2,628 | 7,127 | 1,294 筆 | 533 MiB | 0 |
+| `decode_stream` | 357,474 | 1,187 | 1,270 → 1,688 | 3,877 | 716 筆 | 419 MiB | 0 |
+
+`fuzz/artifacts` 沒有任何重現檔。`decode_stream` 的輸入長度上限在 5 分鐘內只成長到 584 位元組，大型預測器串流的探索仍然有限。這是短時間的開發期模糊測試，不代表正式 Quick 稽核，也不能證明沒有漏洞。

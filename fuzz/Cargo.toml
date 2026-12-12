@@ -1,0 +1,30 @@
+[package]
+name = "pdfword-engine-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# 獨立 workspace：模糊測試相依不進入產品的 Cargo.lock。
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+pdfword-engine = { path = "../crates/pdfword-engine" }
+
+[[bin]]
+name = "open_document"
+path = "fuzz_targets/open_document.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_stream"
+path = "fuzz_targets/decode_stream.rs"
+test = false
+doc = false
+bench = false

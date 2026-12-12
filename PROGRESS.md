@@ -75,7 +75,7 @@ Cloudflare Security Audit Skill 的 Full Audit Mode 採 `quick`，範圍為 P1 C
 | 修正 | 未發現需要修改引擎的安全問題，沒有修改產品程式碼。 |
 | 新增測試 | 1 MiB 堆疊下三種遞迴同時達到上限、ObjStm 長度自我循環、濾鏡鏈超過 16 個。 |
 | 相依套件 | 本機 RustSec 資料庫（2026-12-11）的 `cargo audit` 回報 0 筆。 |
-| 後續狀態 | 受管緩衝區計數與預測器 Release 量測已在同日補強完成，見下節。模糊測試仍未建立（未安裝 `cargo-fuzz`）。 |
+| 後續狀態 | 受管緩衝區計數、預測器 Release 量測與模糊測試配置都已在同日補強完成，見下節。（更正：先前寫「未安裝 `cargo-fuzz`」，是依當時查詢找不到指令。複查後確認本機已有 cargo-fuzz 0.13.2。） |
 
 詳細依據見 [BASELINE.md](BASELINE.md) 的「防禦性程式碼審查」。
 
@@ -90,6 +90,15 @@ Cloudflare Security Audit Skill 的 Full Audit Mode 採 `quick`，範圍為 P1 C
 | 安全證據 | 產品程式碼已變更，run-2 標的過期。前次審查的 8 項排除結論已在新程式碼上重新確認，但不是正式稽核。 |
 
 詳細資料見 [BASELINE.md](BASELINE.md) 的「P1 受管緩衝區補強」。
+
+### P1 模糊測試配置（2026-12-12）
+
+| 項目 | 結果 |
+|---|---|
+| Windows MSVC | 官方 README 標示不支援 Windows。本機用 nightly 1.102.0 加 VS 的 ASan 執行環境實測，建置及執行都成功，屬於非官方支援路徑。 |
+| 配置 | `fuzz/` 是獨立 workspace，有 `open_document`、`decode_stream` 兩個目標，加上合成種子、PDF 詞彙字典及 `scripts/fuzz.ps1`。產品相依與 `Cargo.lock` 不變，預設工具鏈仍是 stable，MSRV 仍是 1.85。 |
+| 結果 | 各跑 5 分鐘，共約 300 萬次執行，沒有當掉、逾時或記憶體超限。 |
+| Ubuntu Runner | 本次不需要使用。日後若要在官方支援平台交叉驗證，需要唯讀提供 nightly、fuzz 專用套件與 C++ 編譯器，並取得推送授權。 |
 
 ## 接續位置
 
