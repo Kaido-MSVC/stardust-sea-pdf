@@ -1,30 +1,35 @@
 # Stardust Sea PDF 開發進度
 
-更新日期 2026-12-12。依 [pdfword 2.0 純 Rust PDF 引擎開發規格](pdfword-Rust-Spec.md) 推進。目前已建立工作區與測試基準，P1 實作進到 `startxref` 定位。
+更新日期 2026-12-12。Rust 2024 workspace 在 Windows x64 MSVC 開發，預設 Rust 1.100.1，宣告 MSRV 1.85。保留既有 BeautifulRust 共用 lints、`clippy.toml` 與自有程式碼的 `forbid(unsafe_code)`。
+
+## P1 最終判定
+
+**NO-GO。P1 技術實作與規格 §07 的本機驗收已通過。依本次指定的完整稽核流程，官方驗證器尚有平台阻擋，整體驗收維持 NO-GO。** 開發停在 P1。實檔、兩套工具鏈及品質檢查的具體結果見 [BASELINE.md](BASELINE.md)。
 
 ## 已完成
 
-- 在本專案建立 Git 儲存庫與 Rust 2024 Cargo workspace。根套件 `pdfword` 提供 CLI，`crates/pdfword-engine` 收納引擎契約與解析程式。兩個套件共用 BeautifulRust 應用程式版 Clippy lints，工作區保留官方範本的 `clippy.toml`。
-- 移入引擎契約與既有測試，涵蓋頁面座標轉換、Unicode 純量索引及解碼預算。引擎自有程式碼使用 `#![forbid(unsafe_code)]`，目前無第三方相依。
-- 實作 `pdfword-cli --inspect <PDF 路徑>`，讀取 PDF 標頭版本與最後一筆 `startxref` 位移。入口檢查輸入上限、取消旗標、標頭與結尾格式及位移範圍。CLI 的實檔讀取設有 128 MiB 上限。
-- 核對本機 v1.0.0 參考封裝、標籤與六份輸入的 SHA-256。參考版本與新 CLI 的實檔探查結果收錄於 [BASELINE.md](BASELINE.md)。本輪開發只涉及 `D:\projects\Stardust Sea PDF`。
-
-## 實際驗證
-
-| 項目 | 結果 |
+| 規格 | 實作及模組 |
 |---|---|
-| 環境 | Rust 1.100.1、Windows x64 MSVC。工作區宣告最低 Rust 版本為 1.85，本輪尚未使用該版本編譯。 |
-| 專案檢查 | `cargo fmt --all --check`、嚴格 Clippy、CLI 建置、Cargo 文件建置與 `zhtw-guard` 通過。 |
-| 單元測試 | 引擎實際執行 10 項，全部通過。涵蓋座標、字碼索引、預算、增量更新的最後一筆位移、截斷、無效位移、取消與超限。 |
-| 六份稅務 PDF | 新 CLI 實跑 6/6，另行核對六個回報位移均指向傳統 `xref` 關鍵字。基準清單中的 10 頁來自 v1.0.0 紀錄，新引擎頁數尚待驗證。 |
-| CLI 錯誤行為 | 無效標頭回傳離開碼 1，缺少參數回傳離開碼 2。 |
+| SYN-01 | `syntax/object.rs` 解析註解、名稱跳脫、原始位元組字串、數字、布林、null、陣列、字典與間接參照。檢查間接物件標頭及 Length。 |
+| SYN-02 | `syntax/xref.rs` 處理傳統表、XRef 串流的 W／Index／Size、同修訂補充串流及 Prev。從新到舊合併，釋放及未定義項目遮蔽舊記錄。 |
+| SYN-03 | `syntax/resolver.rs` 延遲讀取有效物件，核對編號、世代、ObjStm 的 N／First 及索引，分別追蹤解析中、解碼中及已完成的物件。 |
+| FIL-01 | `filters.rs` 依 Filter 順序對應 DecodeParms，支援 Flate、TIFF 與 PNG 預測器、ASCIIHex、ASCII85 及 RunLength。檢查 zlib 結尾、校驗值、預測器列配置與解碼預算。 |
+| DOC-01 | `document.rs` 走訪 Catalog／Pages／Kids，核對 Parent 和 Count，解析繼承的 MediaBox、CropBox、Rotate、Resources 與頁面 UserUnit。提供逐頁、有序的 Contents 片段，供單一內容讀取狀態消費。 |
+| CLI 與契約 | `src/bin/pdfword-cli.rs` 沿用 `--inspect <PDF 路徑>`、版本與 startxref 首行及離開碼，新增頁數第二行。保留舊 `syntax::inspect` API。錯誤附階段和代碼，在可取得時附頁碼、物件及位移。 |
+| 驗收 | `tests/p1.rs` 含 15 項合成整合測例。詞法與濾鏡新增 9 項單元測試。原有 10 項均通過，總計 34 項。六份基準實檔共 10 頁均符合。 |
 
-## 里程碑與接續順序
+## 規格釐清與限制
 
-| 階段 | 目前進度 | 尚待完成 |
-|---|---|---|
-| P0 基準 | 工作區、引擎套件、參考版本識別與輸入清單已建立。 | 參考 CLI 實跑與缺 DLL 驗證、雙路 CI、每頁診斷、內容摘要及正式應用轉接。 |
-| P1 讀取 | 已完成標頭與最後一筆交叉引用位移定位。 | 先用合成 PDF 驗證傳統交叉引用表到頁樹的最小流程，再補交叉引用串流、混合參照、修訂鏈、物件串流與濾鏡。完成後核對六份文件各自的頁數，以及循環、截斷與超限處理。 |
-| P2 表單 | 待 P1 讀取驗收。 | 先建立一份空白書表的文字、表格線與相容 DOCX 輸出，再按規格驗收六份文件的 10 頁。 |
+- 兩份房屋稅 PDF 的混合修訂主表含 `0 0`，補充串流的物件編號等於該串流的 Size，且仍落在主表的 Size 內。混合表支援這種配置，獨立串流仍按其 Size 驗證。兩份遺產稅 PDF 的物件索引指向標頭前的換行。接受單一 LF、CR 或 CRLF，仍需核對緊接的物件編號與世代。
+- DOC-01 的 Contents 陣列在本階段已完成連續供應、順序與濾鏡驗證。依同一規格的 OPS-01，運算子、跨串流圖形狀態的實際執行及 Form 留在 P2。現有 Engine／Document／Page 轉換契約保留，P1 結構入口為 `PdfDocument`。
+- 預設來源 128 MiB、最多 4,096 頁以及參照深度 64。交叉引用表項、語法值與頁面內容參照各最多 100 萬筆，最多走訪 1,024 個交叉引用表或串流。檢查長度、算術與解碼區塊取消。ObjStm 的解碼快取最多 64 MiB，濾鏡單段輸出最多 64 MiB，累計最多 512 MiB。編碼資料也以 512 MiB 累計計量，涵蓋可能沒有輸出的處理工作。這些上限分別管理特定資源，程序工作集尚未量測。
+- 診斷已提供階段、錯誤碼與可取得的頁面、物件和位移。完整 Diagnostic 欄位及 GUI 映射依 P4 整合。規格 §07 把雙路 CI 列在 P0，現階段無獨立 P1 CI 條件。P0 的參考 CLI 缺 DLL 路徑、雙路 CI、每頁診斷與內容摘要維持待辦。
+- 新增唯一直接第三方依賴 `flate2 =1.1.10`，僅啟用 Rust 後端，支援分塊 zlib 解壓與結尾檢查。傳遞依賴由 Cargo.lock 固定。以 `cargo tree` 的 features 和 normal,build 檢視、`cargo metadata --locked`、本機套件來源與建置輸出核對。無 Cargo `links`。唯一傳遞 build.rs 來自 crc32fast，查詢 Rust 版本並輸出 cfg，無原生連結指令。檢視 flate2 的原生後端 feature 條件及依賴 SIMD 使用的 CPU feature 分派。未執行傳遞套件全面記憶體安全稽核。著作權與授權條文見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
-開發暫停在上述進度。P3 圖形、P4 整合與 P5 正式切換依規格排在表單驗收之後。
+## 指定的 Quick 稽核
+
+Cloudflare Security Audit Skill 的 Full Audit Mode 採 `quick`，範圍為 P1 CLI、引擎及相依，來源提交 `02845ec`。完成四項唯讀來源盤點。兩支官方驗證器均回報 `OS no-follow and nonblocking input protection is unavailable`，離開碼均為 1。Windows Node.js 缺少 `O_NOFOLLOW` 和 `O_NONBLOCK`，覆蓋帳本驗證前不得開始挖掘。8 項規劃覆蓋單元延後，漏洞挖掘 0 輪，最終覆蓋檢查 0 次。沒有已確認漏洞紀錄，也沒有已完成的漏洞驗證。稽核動態驗證所需的 OS 隔離亦未證實。稽核資料在 `C:\Users\max00\security-audit-skill\stardust-sea-pdf\run-1`。
+
+## 接續位置
+
+先在可執行官方驗證器且符合稽核隔離要求的環境完成 Quick 的一輪挖掘與一次最終覆蓋檢查，依證據重新判定 GO／NO-GO。P1 核准後，從 `PdfDocument::visit_page_contents` 逐頁接入 OPS-01，在第一份空白書表上驗證跨 Contents 的圖形狀態，再接續 TXT-01、基本表格線、表單與相容 DOCX。
