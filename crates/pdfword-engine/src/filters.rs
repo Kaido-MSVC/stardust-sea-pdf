@@ -1,11 +1,12 @@
 //! ISO 32000-1 §7.4 的有界串流解碼。
 
-use std::borrow::Cow;
+use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use flate2::{Decompress, FlushDecompress, Status};
 
+use crate::buffers::{BufferPool, ManagedVec};
 use crate::syntax::is_pdf_whitespace;
 use crate::syntax::object::{Dict, Value, cancelled, field, hex, push};
 use crate::{Budget, Error, Result};
@@ -77,20 +78,49 @@ pub(crate) fn pipeline(
     Ok(pipeline)
 }
 
+/// 解碼結果。未經濾鏡時借用來源，否則持有計入受管預算的緩衝區。
+#[derive(Debug)]
+pub(crate) enum Decoded<'a> {
+    Borrowed(&'a [u8]),
+    Owned(ManagedVec<u8>),
+}
+
+impl Decoded<'_> {
+    /// 計入受管預算的位元組數；借用來源時為 0。
+    pub(crate) fn charged(&self) -> usize {
+        match self {
+            Self::Borrowed(_) => 0,
+            Self::Owned(bytes) => bytes.charged(),
+        }
+    }
+}
+
+impl Deref for Decoded<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
 pub(crate) fn decode<'a>(
     bytes: &'a [u8],
     pipeline: &[Filter],
     budget: &mut Budget,
+    pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
-) -> Result<Cow<'a, [u8]>> {
+) -> Result<Decoded<'a>> {
     if pipeline.is_empty() {
         budget.charge(&mut 0, bytes.len(), cancel)?;
     }
-    let mut bytes = Cow::Borrowed(bytes);
+    let mut bytes = Decoded::Borrowed(bytes);
     for filter in pipeline {
         budget.charge_encoded(bytes.len(), cancel)?;
         let mut out = Output {
-            bytes: Vec::new(),
+            bytes: ManagedVec::new(pool),
             budget,
             cancel,
         };
@@ -103,13 +133,14 @@ pub(crate) fn decode<'a>(
             Filter::Ascii85 => ascii85(&bytes, &mut out)?,
             Filter::RunLength => run_length(&bytes, &mut out)?,
         }
-        bytes = Cow::Owned(out.bytes);
+        // 前一階段的輸入在此釋放並歸還受管預算。
+        bytes = Decoded::Owned(out.bytes);
     }
     Ok(bytes)
 }
 
 struct Output<'a> {
-    bytes: Vec<u8>,
+    bytes: ManagedVec<u8>,
     budget: &'a mut Budget,
     cancel: &'a AtomicBool,
 }
@@ -118,17 +149,14 @@ impl Output<'_> {
     fn append(&mut self, bytes: &[u8]) -> Result<()> {
         let mut used = self.bytes.len();
         self.budget.charge(&mut used, bytes.len(), self.cancel)?;
-        // 依實際產出成長，且不因 Vec 擴容而超過單串流上限。
-        if used > self.bytes.capacity() {
-            let capacity = used
-                .max(self.bytes.capacity() * 2)
-                .min(self.budget.limits.stream);
-            self.bytes
-                .try_reserve_exact(capacity - self.bytes.len())
-                .map_err(|_| Error::Limit)?;
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(())
+        // 依實際產出倍增，不超過單串流上限；受管預算不足時改用剛好的容量。
+        let preferred = self
+            .bytes
+            .capacity()
+            .saturating_mul(2)
+            .min(self.budget.limits.stream);
+        self.bytes.grow_to(used, preferred)?;
+        self.bytes.extend_from_slice(bytes)
     }
 }
 
@@ -298,7 +326,7 @@ impl Predictor {
         })
     }
 
-    fn restore(&self, bytes: &mut Vec<u8>, cancel: &AtomicBool) -> Result<()> {
+    fn restore(&self, bytes: &mut ManagedVec<u8>, cancel: &AtomicBool) -> Result<()> {
         match self.mode {
             1 => Ok(()),
             2 => self.tiff(bytes, cancel),
@@ -350,7 +378,7 @@ impl Predictor {
         }
     }
 
-    fn png(&self, bytes: &mut Vec<u8>, cancel: &AtomicBool) -> Result<()> {
+    fn png(&self, bytes: &mut ManagedVec<u8>, cancel: &AtomicBool) -> Result<()> {
         let stride = self.row.checked_add(1).ok_or(Error::Limit)?;
         if bytes.len() % stride != 0 {
             return Err(Error::Malformed);
@@ -435,7 +463,15 @@ mod tests {
         let mut meter = Meter::new(&flag, limits.ref_depth);
         let value = Parser::new(syntax, 0, &mut meter).value()?;
         let pipeline = pipeline(value.dict()?, |_| Ok(None))?;
-        decode(bytes, &pipeline, &mut Budget::new(limits), &flag).map(Cow::into_owned)
+        let pool = BufferPool::new(limits.buffers);
+        let decoded =
+            decode(bytes, &pipeline, &mut Budget::new(limits), &pool, &flag).map(|d| d.to_vec());
+        assert_released(&pool);
+        decoded
+    }
+
+    fn assert_released(pool: &BufferPool) {
+        assert_eq!(pool.usage().live, 0, "成功或失敗後都應歸還受管預算");
     }
 
     fn deflate(bytes: &[u8]) -> Vec<u8> {

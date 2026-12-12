@@ -1,10 +1,12 @@
 //! 傳統交叉引用表、串流及修訂鏈。
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::object::{
     Dict, Meter, ObjectRef, Parser, Value, cancelled, digits, field, required, stream_bytes,
 };
+use crate::buffers::BufferPool;
 use crate::{Budget, Error, Result, filters};
 
 pub(crate) const MAX_ENTRIES: usize = 1_000_000;
@@ -35,6 +37,7 @@ impl Xref {
         start: usize,
         meter: &mut Meter<'_>,
         budget: &mut Budget,
+        pool: &Rc<BufferPool>,
     ) -> Result<Self> {
         let mut entries = HashMap::new();
         let mut root = None;
@@ -49,7 +52,7 @@ impl Xref {
                 parser.expect(b"xref")?;
                 classic(&mut parser, data.len(), &mut remaining)?
             } else {
-                stream(data, offset, meter, budget, &mut remaining, None)?
+                stream(data, offset, meter, budget, pool, &mut remaining, None)?
             };
             let trailer = section.trailer.dict()?;
             check_file_id(trailer)?;
@@ -68,6 +71,7 @@ impl Xref {
                     offset,
                     meter,
                     budget,
+                    pool,
                     &mut remaining,
                     Some(size(trailer)?),
                 )?;
@@ -147,6 +151,7 @@ fn stream(
     offset: usize,
     meter: &mut Meter<'_>,
     budget: &mut Budget,
+    pool: &Rc<BufferPool>,
     remaining: &mut usize,
     main_size: Option<u64>,
 ) -> Result<Section> {
@@ -192,12 +197,12 @@ fn stream(
             Ok(None)
         }
     })?;
-    let bytes = filters::decode(raw, &pipeline, budget, meter.cancel)?;
+    let bytes = filters::decode(raw, &pipeline, budget, pool, meter.cancel)?;
     if bytes.len() != count.checked_mul(row).ok_or(Error::Limit)? {
         return Err(Error::Malformed);
     }
     let mut entries = HashMap::new();
-    let mut cursor = bytes.as_ref();
+    let mut cursor: &[u8] = &bytes;
     let mut processed = 0_usize;
     for pair in index.chunks_exact(2) {
         let first = pair[0].unsigned()?;

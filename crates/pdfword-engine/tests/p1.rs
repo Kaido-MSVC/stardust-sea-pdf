@@ -668,6 +668,93 @@ fn rejects_filter_chain_longer_than_limit() {
     assert_eq!((error.stage, error.code), (Stage::Contents, Error::Limit));
 }
 
+/// `ASCIIHex` 解出 8,257 位元組的 `RunLength` 資料，再展開為 8,192 位元組。
+fn two_stage_content() -> Pdf {
+    let mut encoded = Vec::new();
+    for block in 0..64_u8 {
+        encoded.push(127);
+        encoded.extend(std::iter::repeat_n(block, 128));
+    }
+    encoded.push(128);
+    let mut hex = String::new();
+    for byte in &encoded {
+        write!(hex, "{byte:02x}").expect("可寫入字串");
+    }
+    hex.push('>');
+    content_pdf(
+        &format!(
+            "/Filter [/ASCIIHexDecode /RunLengthDecode] /Length {}",
+            hex.len()
+        ),
+        hex.as_bytes(),
+        None,
+    )
+}
+
+#[test]
+fn decoded_content_buffers_are_returned_after_each_visit() {
+    let flag = AtomicBool::new(false);
+    let pdf = two_stage_content();
+    let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("頁樹本身有效");
+    assert_eq!(doc.buffer_usage().live, 0);
+    for _ in 0..2 {
+        let mut length = 0;
+        doc.visit_page_contents(0, |part| {
+            length += part.len();
+        })
+        .expect("兩階段解碼成功");
+        assert_eq!(length, 8192);
+        assert_eq!(doc.buffer_usage().live, 0, "內容交付後應歸還");
+    }
+    let usage = doc.buffer_usage();
+    assert!(
+        usage.peak >= 8257 + 8192,
+        "兩個階段同時存活時都要計入：{usage:?}"
+    );
+    assert_eq!(usage.limit, pdfword_engine::MAX_MANAGED_BYTES);
+}
+
+#[test]
+fn managed_buffer_limit_fails_cleanly_and_keeps_document_usable() {
+    let flag = AtomicBool::new(false);
+    let pdf = two_stage_content();
+    let limits = Limits {
+        buffers: 12_000,
+        ..Limits::default()
+    };
+    let mut doc = PdfDocument::open(&pdf.bytes, limits, &flag).expect("頁樹本身有效");
+    for _ in 0..2 {
+        let error = doc
+            .visit_page_contents(0, |_| {})
+            .expect_err("單一階段可容納，兩階段合計超額");
+        assert_eq!((error.stage, error.code), (Stage::Contents, Error::Limit));
+        assert_eq!(doc.buffer_usage().live, 0, "錯誤路徑也要歸還");
+    }
+    let roomy = Limits {
+        buffers: 64 << 10,
+        ..Limits::default()
+    };
+    let mut doc = PdfDocument::open(&pdf.bytes, roomy, &flag).expect("頁樹本身有效");
+    doc.visit_page_contents(0, |_| {}).expect("預算足夠時成功");
+}
+
+#[test]
+fn object_stream_cache_stays_charged_and_xref_stream_decode_is_counted() {
+    let flag = AtomicBool::new(false);
+    let pdf = compressed_page(XrefLayout::Stream, 0);
+    let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("應讀取 ObjStm");
+    let cached = doc.buffer_usage().live;
+    assert!(cached > 0, "ObjStm 快取應持續計入");
+    doc.visit_page_contents(0, |_| {}).expect("頁面沒有內容");
+    assert_eq!(doc.buffer_usage().live, cached);
+    let tight = Limits {
+        buffers: 16,
+        ..Limits::default()
+    };
+    let error = PdfDocument::open(&pdf.bytes, tight, &flag).expect_err("交叉引用串流解碼超額");
+    assert_eq!((error.stage, error.code), (Stage::Xref, Error::Limit));
+}
+
 #[test]
 fn follows_indirect_filter_and_parameter_values() {
     let flag = AtomicBool::new(false);

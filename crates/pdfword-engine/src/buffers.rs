@@ -1,0 +1,278 @@
+//! 規格 §05 的文件內受管緩衝區計數。
+//!
+//! 每份文件共用一個 [`BufferPool`]。[`ManagedVec`] 依實際容量先扣除預算再配置，
+//! 釋放時由 `Drop` 歸還，因此錯誤路徑與提前返回也會正確歸還。
+
+use std::cell::Cell;
+use std::mem;
+use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
+
+use crate::{Error, Result};
+
+/// 同時存活的受管緩衝區上限。涵蓋解碼、暫存及快取，不代表整個程序的記憶體上限。
+pub const MAX_MANAGED_BYTES: usize = 256 << 20;
+
+/// 受管緩衝區目前用量、峰值及上限，單位為位元組。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferUsage {
+    pub live: usize,
+    pub peak: usize,
+    pub limit: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct BufferPool {
+    limit: usize,
+    live: Cell<usize>,
+    peak: Cell<usize>,
+}
+
+impl BufferPool {
+    pub(crate) fn new(limit: usize) -> Rc<Self> {
+        Rc::new(Self {
+            limit: limit.min(MAX_MANAGED_BYTES),
+            live: Cell::new(0),
+            peak: Cell::new(0),
+        })
+    }
+
+    pub(crate) fn usage(&self) -> BufferUsage {
+        BufferUsage {
+            live: self.live.get(),
+            peak: self.peak.get(),
+            limit: self.limit,
+        }
+    }
+
+    /// 超出上限時不變更計數。
+    fn acquire(&self, bytes: usize) -> Result<()> {
+        let total = self.live.get().checked_add(bytes).ok_or(Error::Limit)?;
+        if total > self.limit {
+            return Err(Error::Limit);
+        }
+        self.set_live(total);
+        Ok(())
+    }
+
+    /// 記錄已經配置的記憶體。超出上限時仍保留計數，由持有者釋放時歸還。
+    fn record(&self, bytes: usize) -> Result<()> {
+        let total = self.live.get().saturating_add(bytes);
+        self.set_live(total);
+        if total > self.limit {
+            Err(Error::Limit)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        let live = self.live.get();
+        debug_assert!(bytes <= live, "歸還 {bytes} 位元組超過現有 {live} 位元組");
+        self.live.set(live.saturating_sub(bytes));
+    }
+
+    fn set_live(&self, total: usize) {
+        self.live.set(total);
+        self.peak.set(self.peak.get().max(total));
+    }
+}
+
+/// 依容量計入 [`BufferPool`] 的 `Vec`。不會縮減容量，因此計數只在成長及釋放時變動。
+#[derive(Debug)]
+pub(crate) struct ManagedVec<T> {
+    items: Vec<T>,
+    charged: usize,
+    pool: Rc<BufferPool>,
+}
+
+impl<T> ManagedVec<T> {
+    pub(crate) fn new(pool: &Rc<BufferPool>) -> Self {
+        Self {
+            items: Vec::new(),
+            charged: 0,
+            pool: Rc::clone(pool),
+        }
+    }
+
+    /// 已計入預算的位元組數，等於目前容量所占的位元組。
+    pub(crate) fn charged(&self) -> usize {
+        self.charged
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
+
+    /// 容量不足時先嘗試 `preferred`，超出預算再退回剛好的 `needed`。
+    pub(crate) fn grow_to(&mut self, needed: usize, preferred: usize) -> Result<()> {
+        if needed <= self.items.capacity() {
+            return Ok(());
+        }
+        self.reserve_total(preferred.max(needed))
+            .or_else(|_| self.reserve_total(needed))
+    }
+
+    /// 確保容量至少為 `capacity` 個元素。先扣預算再配置，配置失敗時歸還。
+    pub(crate) fn reserve_total(&mut self, capacity: usize) -> Result<()> {
+        if capacity <= self.items.capacity() {
+            return Ok(());
+        }
+        let bytes = bytes_for::<T>(capacity)?;
+        let additional = bytes.saturating_sub(self.charged);
+        self.pool.acquire(additional)?;
+        if self
+            .items
+            .try_reserve_exact(capacity - self.items.len())
+            .is_err()
+        {
+            self.pool.release(additional);
+            return Err(Error::Limit);
+        }
+        self.charged += additional;
+        // 配置器可能給出比要求更多的容量，超出部分也要計入。
+        let actual = bytes_for::<T>(self.items.capacity())?;
+        let surplus = actual.saturating_sub(self.charged);
+        self.charged += surplus;
+        self.pool.record(surplus)
+    }
+
+    pub(crate) fn push(&mut self, item: T) -> Result<()> {
+        let needed = self.items.len().checked_add(1).ok_or(Error::Limit)?;
+        let doubled = self.items.capacity().saturating_mul(2).max(4);
+        self.grow_to(needed, doubled)?;
+        self.items.push(item);
+        Ok(())
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.items.truncate(len);
+    }
+}
+
+impl<T: Clone> ManagedVec<T> {
+    pub(crate) fn extend_from_slice(&mut self, items: &[T]) -> Result<()> {
+        let needed = self
+            .items
+            .len()
+            .checked_add(items.len())
+            .ok_or(Error::Limit)?;
+        self.reserve_total(needed)?;
+        self.items.extend_from_slice(items);
+        Ok(())
+    }
+}
+
+impl<T> Deref for ManagedVec<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.items
+    }
+}
+
+impl<T> DerefMut for ManagedVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.items
+    }
+}
+
+impl<T> Drop for ManagedVec<T> {
+    fn drop(&mut self) {
+        self.pool.release(self.charged);
+    }
+}
+
+fn bytes_for<T>(count: usize) -> Result<usize> {
+    count.checked_mul(mem::size_of::<T>()).ok_or(Error::Limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserve_charges_capacity_and_drop_returns_it() {
+        let pool = BufferPool::new(1024);
+        let mut bytes = ManagedVec::<u8>::new(&pool);
+        bytes.reserve_total(100).expect("預算足夠");
+        assert_eq!(bytes.charged(), pool.usage().live);
+        assert!(pool.usage().live >= 100, "容量應計入預算");
+        bytes.extend_from_slice(&[7; 100]).expect("容量已足夠");
+        assert_eq!(&bytes[..2], [7, 7]);
+        drop(bytes);
+        let usage = pool.usage();
+        assert_eq!((usage.live, usage.limit), (0, 1024));
+        assert!(usage.peak >= 100, "峰值保留最高用量");
+    }
+
+    #[test]
+    fn element_size_is_counted_and_truncate_keeps_capacity_charge() {
+        let pool = BufferPool::new(1024);
+        let mut slots = ManagedVec::<(u32, usize)>::new(&pool);
+        for index in 0..10 {
+            slots.push((index, 0)).expect("預算足夠");
+        }
+        let charged = slots.charged();
+        assert!(
+            charged >= 10 * mem::size_of::<(u32, usize)>(),
+            "依元素大小計算"
+        );
+        slots.truncate(1);
+        assert_eq!((slots.len(), slots.charged()), (1, charged));
+        assert_eq!(pool.usage().live, charged);
+    }
+
+    #[test]
+    fn exceeding_limit_fails_without_changing_live_bytes() {
+        let pool = BufferPool::new(64);
+        let mut first = ManagedVec::<u8>::new(&pool);
+        first.reserve_total(48).expect("預算足夠");
+        let live = pool.usage().live;
+        let mut second = ManagedVec::<u8>::new(&pool);
+        assert_eq!(second.reserve_total(32), Err(Error::Limit));
+        assert_eq!((pool.usage().live, second.charged()), (live, 0));
+        drop(first);
+        second.reserve_total(32).expect("前一個緩衝區已歸還");
+        assert_eq!(pool.usage().live, second.charged());
+    }
+
+    #[test]
+    fn growth_falls_back_to_exact_capacity_near_limit() {
+        let pool = BufferPool::new(10);
+        let mut bytes = ManagedVec::<u8>::new(&pool);
+        bytes.extend_from_slice(&[1; 6]).expect("預算足夠");
+        for _ in 0..4 {
+            bytes.push(2).expect("倍增超額時改用剛好的容量");
+        }
+        assert_eq!(bytes.len(), 10);
+        assert_eq!(bytes.push(3), Err(Error::Limit));
+        assert_eq!(bytes.len(), 10);
+        assert_eq!(pool.usage().live, bytes.charged());
+    }
+
+    #[test]
+    fn overflowing_requests_and_hard_limit_are_rejected() {
+        let pool = BufferPool::new(usize::MAX);
+        assert_eq!(pool.usage().limit, MAX_MANAGED_BYTES);
+        let mut wide = ManagedVec::<u64>::new(&pool);
+        assert_eq!(wide.reserve_total(usize::MAX), Err(Error::Limit));
+        let mut bytes = ManagedVec::<u8>::new(&pool);
+        assert_eq!(
+            bytes.reserve_total(MAX_MANAGED_BYTES + 1),
+            Err(Error::Limit)
+        );
+        assert_eq!(pool.usage().live, 0);
+        assert_eq!(pool.usage().peak, 0);
+    }
+
+    #[test]
+    fn recorded_surplus_over_limit_is_reported_and_returned_on_release() {
+        let pool = BufferPool::new(8);
+        assert_eq!(pool.record(12), Err(Error::Limit));
+        assert_eq!(pool.usage().live, 12);
+        pool.release(12);
+        assert_eq!(pool.usage().live, 0);
+        assert_eq!(pool.usage().peak, 12);
+    }
+}

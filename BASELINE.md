@@ -165,3 +165,84 @@ cargo build --workspace
 | `.\scripts\verify-p1.ps1` | 六份實檔 SHA-256 相符，頁數 1、2、2、1、3、1，共 10 頁，離開碼均為 0。只在本機讀取。CLI 執行檔仍是 652,288 位元組，SHA-256 `a9e022703d79ecd1b30ce4cf7ba95f7fda038917db8ec5ef76b911ef0bc1a10e`。 |
 
 本次沒有使用 GitHub Actions 或其他付費資源，沒有上傳原始碼、實檔或稽核資料，也沒有修改 `D:\projects\pdfword`。
+
+## P1 受管緩衝區補強（2026-12-12）
+
+依規格 §05 加入每份文件共用、上限 256 MiB 的受管緩衝區計數。原有的單串流 64 MiB、文件解碼輸出 512 MiB、編碼輸入 512 MiB 與 ObjStm 快取 64 MiB 上限都保留，新計數只是額外加上的一層上限。本次沒有新增相依，`Cargo.lock` 未變更，也沒有實作 P2 的圖形、文字或 Form。
+
+### 實作
+
+| 項目 | 內容 |
+|---|---|
+| 計數單位 | `buffers.rs` 的 `BufferPool` 記錄目前用量、峰值與上限。`ManagedVec<T>` 依實際容量乘以元素大小計數，先扣預算再配置。配置失敗時歸還，配置器多給的容量也補記。 |
+| 歸還 | `ManagedVec` 在 `Drop` 時歸還全部計數，所以成功、錯誤、取消及提前返回都會歸還。容量不會縮小，截斷後仍依容量計數。 |
+| 成長策略 | 先嘗試倍增，但不超過單串流上限。倍增超出受管預算時，退回剛好足夠的容量。 |
+| 公開介面 | `Limits.buffers` 預設為 `MAX_MANAGED_BYTES`（256 MiB），較大的值會被限縮為 256 MiB。`PdfDocument::buffer_usage()` 回傳 `BufferUsage { live, peak, limit }`。`Limits` 新增欄位後，未使用 `..Limits::default()` 的結構常值需要補上這個欄位。 |
+| 錯誤 | 超額回傳既有的 `Error::Limit`，沿用原本的階段與物件資訊。 |
+
+| 計入的緩衝區 | 生命週期 |
+|---|---|
+| 每個濾鏡階段的輸出 | 下一階段執行時，前一階段的輸入與本階段輸出同時計入，前一階段的輸入在換手後歸還。 |
+| 交叉引用串流的解碼結果 | 表項解析完成後歸還。 |
+| 內容串流的解碼結果 | 交給 `visit_page_contents` 的回呼後歸還。 |
+| ObjStm 解碼位元組與位置索引 | 存在文件快取中，文件釋放時歸還。 |
+
+沒有計入的項目都已經有其他上限：呼叫端持有的輸入（128 MiB）、交叉引用表項索引（100 萬筆）、已解析的物件值（語法 128 MiB、100 萬個語彙單元）、ObjStm 編號去重用的暫存集合（100 萬筆）、Flate 的 8 KiB 堆疊區塊，以及 flate2 解壓器的內部狀態。依目前結構推算，受管用量最多約為 ObjStm 快取 64 MiB、位置索引約 16 MiB，加上單次解碼的輸入和輸出各 64 MiB，總計低於 256 MiB。因此預設值不會改變 P1 的成功或失敗結果，主要作用是 P2 加入重放及圖片緩衝前的統一上限。
+
+### 新增測試
+
+| 層級 | 測試 | 驗證內容 |
+|---|---|---|
+| 單元 | `reserve_charges_capacity_and_drop_returns_it` | 依容量扣除、釋放歸零、保留峰值。 |
+| 單元 | `element_size_is_counted_and_truncate_keeps_capacity_charge` | 依元素大小計數，截斷不歸還容量。 |
+| 單元 | `exceeding_limit_fails_without_changing_live_bytes` | 多個緩衝區共用上限，超額時計數不變，前一個釋放後可再配置。 |
+| 單元 | `growth_falls_back_to_exact_capacity_near_limit` | 接近上限時退回剛好的容量，滿額後回傳 `Limit` 且內容不變。 |
+| 單元 | `overflowing_requests_and_hard_limit_are_rejected` | 位元組數溢位、超過 256 MiB 硬上限都在配置前拒絕。 |
+| 單元 | `recorded_surplus_over_limit_is_reported_and_returned_on_release` | 已配置的超額容量回報錯誤，釋放後歸還。 |
+| 整合 | `decoded_content_buffers_are_returned_after_each_visit` | 兩階段濾鏡峰值至少 8,257 加 8,192 位元組，每次讀取後用量歸零。 |
+| 整合 | `managed_buffer_limit_fails_cleanly_and_keeps_document_usable` | 上限 12,000 位元組時，單一階段可容納、兩階段合計超額，連續兩次回傳 `Contents`／`Limit` 並歸零。上限 64 KiB 時成功。 |
+| 整合 | `object_stream_cache_stays_charged_and_xref_stream_decode_is_counted` | ObjStm 快取在讀取內容後仍計入。上限 16 位元組時，交叉引用串流解碼在 `Xref` 階段回傳 `Limit`。 |
+
+既有的濾鏡單元測試也改為在每次解碼後檢查受管用量歸零，成功與失敗的情況都會檢查。
+
+### 預測器 Release 耗時
+
+`cargo run --release --offline --locked -p pdfword-engine --example predictor_timing`。量測程式只呼叫公開 API，對每個情境建立一份合成 PDF，內容串流是 FlateDecode 加 DecodeParms。資料是固定種子的雜訊，以 `Compression::fast` 壓縮。七輪交錯執行，計時只包含 `visit_page_contents`，不含開檔與壓縮。環境為 Intel Core i5-8600K 3.60 GHz、16 GB 記憶體、Windows x64、Rust 1.100.1 預設 Release 設定（工作區沒有自訂 profile）。電源計畫因權限無法查詢。
+
+| 情境 | DecodeParms | 解壓輸出（位元組） | 中位數 ms | 最小 ms | 最大 ms | MiB/s |
+|---|---|---:|---:|---:|---:|---:|
+| Flate 無預測器 | `/Predictor 1` | 67,108,864 | 204.4 | 196.7 | 211.8 | 313 |
+| TIFF 1 位元 | `/Predictor 2 /BitsPerComponent 1 /Columns 65536` | 67,108,864 | 1,902.4 | 1,896.8 | 2,070.0 | 34 |
+| TIFF 8 位元 | `/Predictor 2 /BitsPerComponent 8 /Columns 8192` | 67,108,864 | 425.8 | 406.6 | 493.4 | 150 |
+| TIFF 16 位元 | `/Predictor 2 /BitsPerComponent 16 /Columns 4096` | 67,108,864 | 298.3 | 288.2 | 308.1 | 215 |
+| PNG Up 8 位元 | `/Predictor 15 /Columns 8192` | 65,544,000 | 376.4 | 367.6 | 390.6 | 166 |
+| PNG Paeth 8 位元 | `/Predictor 15 /Columns 8192` | 65,544,000 | 614.4 | 594.1 | 723.1 | 102 |
+
+扣除 Flate 本身約 0.2 秒後，TIFF 1 位元的預測器還原約占 1.7 秒，是最差的情境。文件解碼輸出累計上限 512 MiB，同一份文件最多約 8 個這種串流，推算約 15 秒，期間每 4,096 個樣本檢查一次取消。這次只做量測，沒有修改預測器。是否加入整位元組快速路徑，留待 P2 依實際表單與圖片需求決定。
+
+### 驗收
+
+| 檢查 | 實際結果 |
+|---|---|
+| `cargo test --workspace --offline --locked` | Rust 1.100.1：25 項單元及 21 項整合測試，共 46 項全部通過。原有 37 項都在其中，沒有回歸。 |
+| `cargo +1.85.0 check --workspace --all-targets --locked --offline` | 通過 |
+| `cargo +1.85.0 test --workspace --locked --offline` | 46 項全部通過 |
+| `cargo fmt --all --check` | 通過 |
+| `cargo clippy --workspace --offline --locked --all-targets --all-features -- -D warnings` | 通過，包含量測範例 |
+| `cargo build --workspace --offline --locked` | 通過 |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --offline --locked` | 通過 |
+| `.\scripts\verify-p1.ps1` | 六份實檔 SHA-256 相符，頁數 1、2、2、1、3、1，共 10 頁，離開碼均為 0。新的 `target/debug/pdfword-cli.exe` 為 660,480 位元組，SHA-256 `295b0e128a6ebac008a9bb22664d0fa18c869c774fcfdd9074bda298714a8151`。 |
+| `zhtw-guard check --strictness default --fail-on warning` | 本次修改的文件、原始碼、測試及範例通過 |
+
+### 先前安全證據的有效性
+
+本次修改了範圍內的產品程式碼（`filters.rs`、`resolver.rs`、`xref.rs`、`document.rs`、`lib.rs`，新增 `buffers.rs`），所以 run-2 帳本的稽核標的 `02845ec` 已經不是目前程式碼。正式 Quick 開始前，必須把來源提交更新為本次提交並重建覆蓋單元。前次 Runner 的離線回歸也只代表舊程式碼。
+
+前次防禦性審查的 8 項排除結論重新確認如下：
+
+- 堆疊深度、ObjStm 循環及濾鏡數量上限：回歸測試在新程式碼上仍然通過。
+- 解壓縮炸彈：Vec 成長邏輯改由受管緩衝區處理，已重新檢視。新程式碼沒有 unsafe，位元組數使用 checked 乘法，扣除先於配置，單串流 64 MiB 上限仍限制倍增上限，既有超額測例仍然通過。
+- 交叉引用、雜湊碰撞及預測器邊界：只有參數傳遞改變，判定依據不受影響。
+- 相依套件：鎖定檔沒有變更，前次 `cargo audit` 的結果仍然適用。
+
+以上是一般審查的重新確認，不構成正式 Quick 稽核。

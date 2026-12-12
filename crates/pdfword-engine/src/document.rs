@@ -9,7 +9,7 @@ use crate::syntax::object::{Dict, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
 use crate::syntax::xref::MAX_ENTRIES;
 use crate::syntax::{self, FileStructure, ObjectRef, StructureError};
-use crate::{Error, Geometry, Limits, Result, Rotation};
+use crate::{BufferUsage, Error, Geometry, Limits, Result, Rotation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -165,6 +165,11 @@ impl<'a> PdfDocument<'a> {
 
     pub fn pages(&self) -> &[PageSpec] {
         &self.pages
+    }
+
+    /// 本文件受管緩衝區的目前用量、峰值與上限。開檔後仍存活的部分是 `ObjStm` 快取。
+    pub fn buffer_usage(&self) -> BufferUsage {
+        self.resolver.buffer_usage()
     }
 
     /// 依序交付同一頁的解碼內容片段。呼叫者可用同一個讀取狀態消費所有片段。

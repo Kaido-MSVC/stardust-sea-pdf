@@ -1,6 +1,5 @@
 //! 有效物件定位、間接長度及物件串流。
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -9,6 +8,8 @@ use super::object::{
     Dict, Meter, ObjectRef, Parser, Value, cancelled, push, required, stream_bytes,
 };
 use super::xref::{Entry, MAX_ENTRIES, Xref};
+use crate::buffers::{BufferPool, BufferUsage, ManagedVec};
+use crate::filters::Decoded;
 use crate::{Budget, Error, Limits, Result, filters};
 
 const MAX_CACHED_STREAM_BYTES: usize = 64 << 20;
@@ -27,8 +28,8 @@ impl Object<'_> {
 
 #[derive(Debug)]
 struct ObjectStream<'a> {
-    bytes: Cow<'a, [u8]>,
-    slots: Vec<(u32, usize)>,
+    bytes: Decoded<'a>,
+    slots: ManagedVec<(u32, usize)>,
 }
 
 #[derive(Debug)]
@@ -37,6 +38,7 @@ pub(crate) struct Resolver<'a> {
     xref: Xref,
     meter: Meter<'a>,
     budget: Budget,
+    pool: Rc<BufferPool>,
     active: Vec<ObjectRef>,
     decoding: Vec<u32>,
     objects: HashMap<ObjectRef, Object<'a>>,
@@ -58,12 +60,14 @@ impl<'a> Resolver<'a> {
         limits.expanded = limits.expanded.min(512 << 20);
         let mut meter = Meter::new(cancel, depth);
         let mut budget = Budget::new(limits);
-        let xref = Xref::read(input, start, &mut meter, &mut budget)?;
+        let pool = BufferPool::new(limits.buffers);
+        let xref = Xref::read(input, start, &mut meter, &mut budget, &pool)?;
         Ok(Self {
             input,
             xref,
             meter,
             budget,
+            pool,
             active: Vec::new(),
             decoding: Vec::new(),
             objects: HashMap::new(),
@@ -176,18 +180,14 @@ impl<'a> Resolver<'a> {
         let first = self.unsigned_field(dict, b"First")?;
         self.slots_left = self.slots_left.checked_sub(count).ok_or(Error::Limit)?;
         let bytes = self.decode(&object)?;
-        let capacity = match &bytes {
-            Cow::Borrowed(_) => 0,
-            Cow::Owned(bytes) => bytes.capacity(),
-        };
         let cached = self
             .cached_bytes
-            .checked_add(capacity)
+            .checked_add(bytes.charged())
             .ok_or(Error::Limit)?;
         if cached > MAX_CACHED_STREAM_BYTES {
             return Err(Error::Limit);
         }
-        let slots = object_slots(&bytes, count, first, &mut self.meter)?;
+        let slots = object_slots(&bytes, count, first, &mut self.meter, &self.pool)?;
         self.streams.try_reserve(1).map_err(|_| Error::Limit)?;
         self.streams.insert(number, ObjectStream { bytes, slots });
         self.cached_bytes = cached;
@@ -232,10 +232,20 @@ impl<'a> Resolver<'a> {
         Ok(Some(object.value))
     }
 
-    pub(crate) fn decode(&mut self, object: &Object<'a>) -> Result<Cow<'a, [u8]>> {
+    pub(crate) fn decode(&mut self, object: &Object<'a>) -> Result<Decoded<'a>> {
         let raw = object.raw.ok_or(Error::Malformed)?;
         let pipeline = filters::pipeline(object.value.dict()?, |value| self.direct_value(value))?;
-        filters::decode(raw, &pipeline, &mut self.budget, self.meter.cancel)
+        filters::decode(
+            raw,
+            &pipeline,
+            &mut self.budget,
+            &self.pool,
+            self.meter.cancel,
+        )
+    }
+
+    pub(crate) fn buffer_usage(&self) -> BufferUsage {
+        self.pool.usage()
     }
 
     pub(crate) fn check_cancel(&self) -> Result<()> {
@@ -260,10 +270,11 @@ fn object_slots(
     count: usize,
     first: usize,
     meter: &mut Meter<'_>,
-) -> Result<Vec<(u32, usize)>> {
+    pool: &Rc<BufferPool>,
+) -> Result<ManagedVec<(u32, usize)>> {
     let header = data.get(..first).ok_or(Error::Malformed)?;
     let mut parser = Parser::new(header, 0, meter);
-    let mut slots = Vec::new();
+    let mut slots = ManagedVec::new(pool);
     let mut ids = HashSet::new();
     for _ in 0..count {
         let id = u32::try_from(parser.unsigned()?).map_err(|_| Error::Malformed)?;
@@ -281,7 +292,7 @@ fn object_slots(
         if !ids.insert(id) {
             return Err(Error::Malformed);
         }
-        push(&mut slots, (id, start))?;
+        slots.push((id, start))?;
     }
     parser.finish()?;
     Ok(slots)

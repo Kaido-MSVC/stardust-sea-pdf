@@ -2,9 +2,12 @@
 #![forbid(unsafe_code)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod buffers;
 pub mod document;
 mod filters;
 pub mod syntax;
+
+pub use buffers::{BufferUsage, MAX_MANAGED_BYTES};
 
 pub const MAX_INPUT_BYTES: usize = 128 << 20;
 
@@ -143,6 +146,8 @@ pub struct Limits {
     pub ops_per_page: usize,
     pub form_depth: usize,
     pub ref_depth: usize,
+    /// 同時存活的受管緩衝區上限，超過 [`MAX_MANAGED_BYTES`] 時以該值為準。
+    pub buffers: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -154,6 +159,7 @@ impl Default for Limits {
             ops_per_page: 2_000_000,
             form_depth: 32,
             ref_depth: 64,
+            buffers: MAX_MANAGED_BYTES,
         }
     }
 }
