@@ -1,0 +1,327 @@
+//! 自研 PDF 引擎契約與檔案結構探查。
+#![forbid(unsafe_code)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub mod syntax;
+
+pub const MAX_INPUT_BYTES: usize = 128 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Password,
+    Cancelled,
+    Malformed,
+    Unsupported,
+    Limit,
+    Render,
+    InvalidGeometry,
+    PageIndex,
+}
+pub type Result<T> = std::result::Result<T, Error>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    Compatibility,
+    Original,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotation {
+    R0,
+    R90,
+    R180,
+    R270,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Geometry {
+    /// 套用 `UserUnit` 前的媒體框與裁切框交集。
+    pub visible: [f64; 4],
+    pub unit: f64,
+    pub rotation: Rotation,
+}
+impl Geometry {
+    /// 將 PDF 使用者座標轉為左上原點的顯示座標（pt）。
+    ///
+    /// # Errors
+    ///
+    /// 頁框、縮放或座標無效，或轉為 `f32` 時可能溢位。
+    pub fn display(self, [x, y]: [f64; 2]) -> Result<[f64; 2]> {
+        let [left, bottom, right, top] = self.visible;
+        if ![x, y, left, bottom, right, top, self.unit]
+            .into_iter()
+            .all(f64::is_finite)
+            || left >= right
+            || bottom >= top
+            || self.unit <= 0.0
+        {
+            return Err(Error::InvalidGeometry);
+        }
+        let xy = match self.rotation {
+            Rotation::R0 => [x - left, top - y],
+            Rotation::R90 => [y - bottom, x - left],
+            Rotation::R180 => [right - x, y - bottom],
+            Rotation::R270 => [top - y, right - x],
+        }
+        .map(|v| v * self.unit);
+        if xy
+            .into_iter()
+            .chain([(right - left) * self.unit, (top - bottom) * self.unit])
+            .all(|value| value.abs() <= f64::from(f32::MAX))
+        {
+            Ok(xy)
+        } else {
+            Err(Error::InvalidGeometry)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Source {
+    pub page: u32,
+    pub object: u32,
+    pub generation: u16,
+    pub invocation: u32,
+    pub op: u32,
+    pub offset: u32,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mapping {
+    ToUnicode,
+    Encoding,
+    Generated,
+    Unknown,
+}
+#[derive(Debug)]
+pub struct Cluster {
+    pub source: Option<Source>,
+    pub code: Vec<u8>,
+    pub cid: Option<u32>,
+    pub text: String,
+    pub mapping: Mapping,
+    pub advance_pt: f64,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub struct Scalar {
+    pub index: usize,
+    pub cluster: usize,
+    pub ch: char,
+}
+/// 建立連續的 Unicode 純量索引，幾何與位移保留在來源群組。
+///
+/// # Errors
+///
+/// 字碼未映射、來源不一致、超出純量上限或無法配置記憶體。
+pub fn scalar_index(groups: &[Cluster], max: usize) -> Result<Vec<Scalar>> {
+    let mut out = Vec::new();
+    for (cluster, g) in groups.iter().enumerate() {
+        if g.mapping == Mapping::Unknown || g.text.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        if !g.advance_pt.is_finite() || (g.mapping == Mapping::Generated) != g.source.is_none() {
+            return Err(Error::Malformed);
+        }
+        for ch in g.text.chars() {
+            if out.len() >= max {
+                return Err(Error::Limit);
+            }
+            out.try_reserve(1).map_err(|_| Error::Limit)?;
+            out.push(Scalar {
+                index: out.len(),
+                cluster,
+                ch,
+            });
+        }
+    }
+    Ok(out)
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub input: usize,
+    pub pages: usize,
+    pub stream: usize,
+    pub expanded: usize,
+    pub ops_per_page: usize,
+    pub form_depth: usize,
+    pub ref_depth: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            input: MAX_INPUT_BYTES,
+            pages: 4096,
+            stream: 64 << 20,
+            expanded: 512 << 20,
+            ops_per_page: 2_000_000,
+            form_depth: 32,
+            ref_depth: 64,
+        }
+    }
+}
+#[derive(Debug)]
+pub struct Budget {
+    limits: Limits,
+    used: usize,
+}
+impl Budget {
+    pub fn new(limits: Limits) -> Self {
+        Self { limits, used: 0 }
+    }
+    /// 為串流與文件累計扣除解碼預算。巢狀串流各自使用獨立的串流計數。
+    ///
+    /// # Errors
+    ///
+    /// 已取消、計數溢位或超出預算時，回傳錯誤並保留原計數。
+    pub fn charge(&mut self, stream_used: &mut usize, n: usize, cancel: &AtomicBool) -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let s = stream_used.checked_add(n).ok_or(Error::Limit)?;
+        let d = self.used.checked_add(n).ok_or(Error::Limit)?;
+        if s > self.limits.stream || d > self.limits.expanded {
+            return Err(Error::Limit);
+        }
+        *stream_used = s;
+        self.used = d;
+        Ok(())
+    }
+}
+pub trait Engine {
+    type Doc<'a>: Document
+    where
+        Self: 'a;
+    /// # Errors
+    ///
+    /// 無法讀取文件，或已取消。
+    fn open<'a>(
+        &'a self,
+        input: &'a [u8],
+        limits: Limits,
+        cancel: &AtomicBool,
+    ) -> Result<Self::Doc<'a>>;
+}
+pub trait Document {
+    type Page: Page;
+    fn page_count(&self) -> usize;
+    /// # Errors
+    ///
+    /// 頁面索引無效、無法讀取頁面，或已取消。
+    fn read(&mut self, index: usize, request: Request, cancel: &AtomicBool) -> Result<Self::Page>;
+}
+pub trait Page {
+    type Scene;
+    type Raster;
+    fn scene(&self) -> &Self::Scene;
+    /// # Errors
+    ///
+    /// 無法重放頁面、超出預算或已取消。
+    fn render(&self, width_px: u32, cancel: &AtomicBool) -> Result<Self::Raster>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn geom(rotation: Rotation) -> Geometry {
+        Geometry {
+            visible: [10., 20., 110., 220.],
+            rotation,
+            unit: 2.,
+        }
+    }
+    #[test]
+    fn rotations() {
+        use Rotation::*;
+        for (r, p) in [
+            (R0, [20., 340.]),
+            (R90, [60., 20.]),
+            (R180, [180., 60.]),
+            (R270, [340., 180.]),
+        ] {
+            assert_eq!(geom(r).display([20., 50.]), Ok(p));
+        }
+    }
+    #[test]
+    fn invalid() {
+        let mut geometry = geom(Rotation::R0);
+        assert_eq!(
+            geometry.display([f64::NAN, 0.]),
+            Err(Error::InvalidGeometry)
+        );
+        geometry.unit = 0.;
+        assert!(geometry.display([0., 0.]).is_err());
+        geometry.unit = f64::from(f32::MAX);
+        assert_eq!(geometry.display([10., 220.]), Err(Error::InvalidGeometry));
+    }
+    fn group() -> Cluster {
+        Cluster {
+            source: Some(Source {
+                page: 0,
+                object: 2,
+                generation: 0,
+                invocation: 0,
+                op: 1,
+                offset: 0,
+            }),
+            code: vec![1],
+            cid: Some(3),
+            text: "fi".into(),
+            mapping: Mapping::ToUnicode,
+            advance_pt: 7.,
+        }
+    }
+    #[test]
+    fn ligature() {
+        let groups = [
+            group(),
+            Cluster {
+                text: "𠀀".into(),
+                ..group()
+            },
+        ];
+        let s = scalar_index(&groups, 3).unwrap();
+        assert_eq!(
+            s.iter().map(|v| (v.index, v.cluster)).collect::<Vec<_>>(),
+            [(0, 0), (1, 0), (2, 1)]
+        );
+        assert_eq!(scalar_index(&groups, 2), Err(Error::Limit));
+    }
+    #[test]
+    fn unmapped() {
+        assert_eq!(
+            scalar_index(
+                &[Cluster {
+                    mapping: Mapping::Unknown,
+                    ..group()
+                }],
+                4
+            ),
+            Err(Error::Unsupported)
+        );
+    }
+    #[test]
+    fn nested_limits() {
+        let mut b = Budget::new(Limits {
+            stream: 4,
+            expanded: 6,
+            ..Limits::default()
+        });
+        let (mut a, mut c) = (0, 0);
+        let flag = AtomicBool::new(false);
+        assert_eq!(b.charge(&mut a, 4, &flag), Ok(()));
+        assert_eq!(b.charge(&mut a, 1, &flag), Err(Error::Limit));
+        assert_eq!(b.charge(&mut c, 2, &flag), Ok(()));
+        assert_eq!(b.charge(&mut c, 1, &flag), Err(Error::Limit));
+        assert_eq!((a, c, b.used), (4, 2, 6));
+    }
+    #[test]
+    fn cancel_and_overflow() {
+        let mut b = Budget::new(Limits::default());
+        let mut a = 1;
+        assert_eq!(
+            b.charge(&mut a, 1, &AtomicBool::new(true)),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(
+            b.charge(&mut a, usize::MAX, &AtomicBool::new(false)),
+            Err(Error::Limit)
+        );
+        assert_eq!((a, b.used), (1, 0));
+    }
+}
