@@ -1,33 +1,32 @@
 # Stardust Sea PDF 開發進度
 
-更新日期 2026-12-12。Rust 2024 workspace 在 Windows x64 MSVC 開發，預設 Rust 1.100.1，宣告 MSRV 1.85。保留既有 BeautifulRust 共用 lints、`clippy.toml` 與自有程式碼的 `forbid(unsafe_code)`。
+更新日期 2026-12-13。Rust 2024 workspace 在 Windows x64 MSVC 開發，預設 Rust 1.100.1，宣告 MSRV 1.85.0。保留既有 BeautifulRust 共用 lints、`clippy.toml` 與自有程式碼的 `forbid(unsafe_code)`。
 
-## P1 最終判定
+## 安全驗收政策與 P1 判定
 
-**P1 整體維持 NO-GO。** 最新功能提交為 `cd870b5`（2026-12-12），本日開發到此結束。
+**P1 PASS／GO（2026-12-13）。** 候選來源 `b924744` 通過 Windows x64 MSVC 與 Ubuntu Linux x64 離線回歸，每個平台均通過 46 項。六份實檔與 Rust 1.85.0 確認通過。此輪到 P1 驗收為止。
+
+2026-12-12 起，依專案所有者決策採行十項必要安全驗收。AI 平台的資安存取審查和代理程式的工作區寫入權限限制了正式 Quick 所需的唯讀委派，故 Cloudflare Quick 與 Deep 改列為選用強化措施。正式 Quick 維持未完成，既有稽核紀錄、失敗原因與隔離環境證據保留。每項門檻及其證據見 [技術規格 §07](pdfword-Rust-Spec.md) 與 [BASELINE.md](BASELINE.md)。
 
 | 項目 | 狀態 |
 |---|---|
 | P1 核心 | SYN-01／02／03、FIL-01、DOC-01 及 CLI 探查已完成。每份文件 256 MiB 的統一受管緩衝區計數已加入，原有個別上限全部保留。 |
-| 正式回歸 | Rust 1.100.1：25 項單元及 21 項整合，共 46 項通過。 |
+| 一般防禦性審查 | P1 引擎與 CLI 已完成審查，確認漏洞 0 項，受管緩衝區改動後已複查相關項目。 |
+| 第三方相依套件 | 2026-12-13 以 `cargo-audit` 0.22.2 重驗產品鎖定檔。RustSec 快照 `9af89d8`（2026-12-11），8 個套件、0 筆命中。 |
+| 輸入、邊界、整數運算 | 已審查並通過 P1 相關回歸，涵蓋循環、截斷、畸形長度及配置大小溢位。 |
+| 資源限制、記憶體與取消 | P1 上限、計數歸還及取消已有驗證。256 MiB 適用於受管緩衝區，程序整體工作集尚未量測。 |
+| Windows 品質檢查 | 格式、全目標編譯、全目標與全功能嚴格 Clippy、Release 建置及文件建置通過。 |
+| 單元與整合測試 | Windows x64 MSVC、Rust 1.100.1：25 項單元及 21 項整合，共 46 項通過。 |
 | MSRV | Rust 1.85.0 編譯及 46 項測試通過。 |
-| 真實 PDF | 六份共 10 頁，頁數、版本、startxref 與 SHA-256 全部相符。 |
+| 真實 PDF | 以 Release CLI 執行 `verify-p1.ps1`。六份頁數依序為 1、2、2、1、3、1，共 10 頁，版本、startxref 與 SHA-256 全部相符。 |
+| PDFium 執行階段相依 | Cargo 依賴與功能樹及 Windows Release CLI 的 PE 匯入表均無 PDFium。 |
+| 台灣繁體中文 | `zhtw-guard` 的現行 P1 文件及程式範圍通過。歷史 PDFium 評估報告的五處提示留存於驗收紀錄。 |
 | Release 預測器 | i5-8600K，單一 64 MiB 串流：最差的 TIFF 1 位元 1,902 ms，其餘 204–614 ms。整份文件最壞推算約 15 秒，可以取消。 |
-| 模糊測試 | cargo-fuzz 0.13.2 加 nightly 1.102.0（2026-12-11）在 Windows MSVC 實測可用。兩個目標合計 3,008,292 次執行，沒有當掉、逾時或記憶體超限。 |
+| 模糊測試與 ASan | cargo-fuzz 0.13.2 加 nightly 1.102.0（2026-12-11）在 Windows MSVC 啟用 AddressSanitizer。兩個目標合計 3,008,292 次執行，沒有當掉、逾時或記憶體超限。 |
 | Windows 限制 | 不在 cargo-fuzz 官方支援範圍，需要 VS 的 ASan DLL，且 libFuzzer 的子程序功能（如 merge）在含空白的路徑下會失敗。 |
-| 安全審查 | 一般防禦性審查 `confirmed` 0。這不是正式稽核。 |
+| 跨平台離線回歸 | Windows x64 MSVC、Ubuntu 24.04.5 LTS x64 各通過 25 項單元及 21 項整合測試，包含既有 10 項 P0 單元測試。 |
 
-以上 46 項、MSRV、實檔與預測器結果都是在 `e4fc815` 實測。`cd870b5` 沒有變更產品程式碼，所以同樣適用。
-
-NO-GO 的具體原因：
-
-1. 固定版 Cloudflare 技能要求的唯讀委派自我檢查尚未執行。
-2. 正式 Quick 漏洞挖掘 0 輪，run-2 的 9 筆覆蓋單元均為 `deferred`。
-3. 最終覆蓋檢查 0 次，也沒有候選漏洞的獨立驗證紀錄。
-4. run-2 的標的 `02845ec` 已過期，必須改以最新提交為標的重建帳本。
-5. 最新提交尚未在私人 Ubuntu Runner 完成離線回歸。Runner 只驗證過 `02845ec` 的 34 項。
-
-一般防禦性審查、重新確認及短時間模糊測試都在可寫入的工作區進行，不符合官方審查者的權限要求，**不能代替上述任何一項，也不能當成正式 Quick 通過**。歷次技術驗收見 [BASELINE.md](BASELINE.md)。
+本輪重跑 Windows 品質檢查、MSRV、真實 PDF 驗收與產品相依套件掃描，補齊候選版 Ubuntu 離線回歸。沿用 `e4fc815` 的預測器量測和 `cd870b5` 的 ASan 模糊測試，兩組證據對應的受測來源與鎖定檔經比對一致。產品程式碼維持既有實作。 [驗收紀錄](BASELINE.md)
 
 ## 已完成
 
@@ -40,7 +39,7 @@ NO-GO 的具體原因：
 | DOC-01 | `document.rs` 走訪 Catalog／Pages／Kids，核對 Parent 和 Count，解析繼承的 MediaBox、CropBox、Rotate、Resources 與頁面 UserUnit。提供逐頁、有序的 Contents 片段，供單一內容讀取狀態消費。 |
 | CLI 與契約 | `src/bin/pdfword-cli.rs` 沿用 `--inspect <PDF 路徑>`、版本與 startxref 首行及離開碼，新增頁數第二行。保留舊 `syntax::inspect` API。錯誤附階段和代碼，在可取得時附頁碼、物件及位移。 |
 | 資源管理 | `buffers.rs` 依規格 §05 實作每份文件 256 MiB 的受管緩衝區計數，涵蓋濾鏡各階段輸出、交叉引用串流、內容串流解碼結果及 ObjStm 快取。釋放時由 `Drop` 歸還。`Limits.buffers` 可調低上限，`PdfDocument::buffer_usage()` 回報用量與峰值。 |
-| 驗收 | `tests/p1.rs` 含 21 項合成整合測例，其中 3 項由防禦性審查新增、3 項由受管緩衝區補強新增。單元測試 25 項，其中 6 項測試受管緩衝區。總計 46 項。Runner 離線回歸是更早執行的 34 項。六份基準實檔共 10 頁均符合。 |
+| 驗收 | `tests/p1.rs` 含 21 項合成整合測例，其中 3 項由防禦性審查新增、3 項由受管緩衝區補強新增。單元測試 25 項，其中 6 項測試受管緩衝區。總計 46 項，兩個平台均通過。六份基準實檔共 10 頁均符合。 |
 
 ## 規格釐清與限制
 
@@ -51,7 +50,9 @@ NO-GO 的具體原因：
 - 診斷已提供階段、錯誤碼與可取得的頁面、物件和位移。完整 Diagnostic 欄位及 GUI 映射依 P4 整合。規格 §07 把雙路 CI 列在 P0，現階段無獨立 P1 CI 條件。P0 的參考 CLI 缺 DLL 路徑、雙路 CI、每頁診斷與內容摘要維持待辦。
 - 新增唯一直接第三方依賴 `flate2 =1.1.10`，僅啟用 Rust 後端，支援分塊 zlib 解壓與結尾檢查。傳遞依賴由 Cargo.lock 固定。以 `cargo tree` 的 features 和 normal,build 檢視、`cargo metadata --locked`、本機套件來源與建置輸出核對。無 Cargo `links`。唯一傳遞 build.rs 來自 crc32fast，查詢 Rust 版本並輸出 cfg，無原生連結指令。檢視 flate2 的原生後端 feature 條件及依賴 SIMD 使用的 CPU feature 分派。未執行傳遞套件全面記憶體安全稽核。著作權與授權條文見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
-## 指定的 Quick 稽核
+## 正式 Quick 稽核歷史紀錄
+
+舊政策下，P1 因唯讀委派自我檢查、漏洞挖掘、候選獨立驗證與最終覆蓋檢查未完成而維持 NO-GO。當時 Codex CLI 已登入，唯讀委派自我檢查仍未執行。run-2 的 9 筆覆蓋單元均為 `deferred`，漏洞挖掘 0 輪、最終覆蓋檢查 0 次。一般防禦性審查、複查及短時間模糊測試均在可寫入的工作區進行，正式 Quick 的狀態維持未完成。run-2 的標的是 `02845ec`，日後若選擇對新版執行正式 Quick，須更新稽核標的與覆蓋帳本。
 
 Cloudflare Security Audit Skill 的 Full Audit Mode 採 `quick`，範圍為 P1 CLI、引擎及相依，來源提交 `02845ec`。完成四項唯讀來源盤點。兩支官方驗證器均回報 `OS no-follow and nonblocking input protection is unavailable`，離開碼均為 1。Windows Node.js 缺少 `O_NOFOLLOW` 和 `O_NONBLOCK`，覆蓋帳本驗證前不得開始挖掘。8 項規劃覆蓋單元延後，漏洞挖掘 0 輪，最終覆蓋檢查 0 次。沒有已確認漏洞紀錄，也沒有已完成的漏洞驗證。稽核動態驗證所需的 OS 隔離亦未證實。稽核資料在 `C:\Users\max00\security-audit-skill\stardust-sea-pdf\run-1`。
 
@@ -129,11 +130,9 @@ D 槽實際釋放 365,907,968 位元組，Git 工作樹在清理前後都是乾�
 
 ## 接續位置
 
-### P1 放行前
+### P1 階段結束
 
-1. 依官方程序讓唯讀委派機制通過自我檢查（現有 Codex CLI 已登入）。
-2. 以最新提交為標的重建 Quick 覆蓋帳本，並在私人 Ubuntu Runner 重跑離線回歸。
-3. 執行 Quick 的一輪挖掘、一次最終覆蓋檢查，以及必要的候選獨立驗證，再依結果判定 GO／NO-GO。
+`b924744` 階段放行候選版的 Ubuntu Linux x64 離線回歸已完成。先前私人 Runner 的隔離證據與 `02845ec` 的回歸結果保留於歷史紀錄。正式 Quick 與 Deep 仍依現行規格列為選用項目。 [BASELINE.md](BASELINE.md)
 
 ### P0 遺留項目
 

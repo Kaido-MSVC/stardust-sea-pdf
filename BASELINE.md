@@ -1,5 +1,53 @@
 # pdfword 自研引擎開發基準
 
+## 安全驗收政策與 P1 重評（2026-12-12 生效）
+
+專案所有者核定採用技術規格 §07 的十項必要安全驗收。AI 平台資安存取審查阻擋了檔案盤點委派，且原生子代理程式繼承工作區寫入權限，無法完成正式 Quick 的唯讀委派。Cloudflare Quick 與 Deep 自本日起列為選用強化措施。以下各節保留當時的判定、阻塞原因及隔離證據。正式 Quick 維持未完成，先前標記 PASS 的預檢及驗證器結果各自保有原測試範圍。 [技術規格](pdfword-Rust-Spec.md)
+
+| 必要項目 | P1 狀態與既有證據 |
+|---|---|
+| 一般防禦性程式碼安全審查 | 已完成。P1 引擎、CLI 及鎖定相依的靜態審查記錄為 0 項確認漏洞。受管緩衝區改動後重新檢視相關結論，見下方防禦性審查及安全證據複查。 |
+| 第三方相依套件安全性檢查 | 2026-12-13 重新掃描產品 `Cargo.lock`，`cargo-audit` 0.22.2 使用 2026-12-11 的 RustSec 快照 `9af89d8`，載入 1,641 筆通報，8 個套件、0 筆命中。獨立模糊測試 workspace 的鎖定檔在產品掃描範圍外。 |
+| 輸入驗證、邊界檢查及整數運算安全性 | 已審查並驗證 P1 相關案例。包含循環、畸形長度、截斷、索引邊界、數值轉換與配置大小溢位。 |
+| 資源限制、記憶體管理及取消機制 | P1 範圍已驗證。包含取消、解碼配額、緩衝區超額及釋放後計數歸還。256 MiB 是受管緩衝區上限。程序整體工作集尚未量測。 |
+| 嚴格 Clippy | 2026-12-13 在 Windows x64 MSVC 對 `b924744` 的 workspace 全目標、全功能執行，`-D warnings` 通過。 |
+| 單元測試與整合測試 | 2026-12-13 在 Windows x64 MSVC 以 Rust 1.100.1 重驗，25 項單元與 21 項整合測試全部通過，包含既有 P0 測試。 |
+| MSRV 相容性 | 2026-12-13 在 Windows x64 MSVC 使用 Rust 1.85.0 重驗，全目標編譯及 46 項測試全部通過。 |
+| cargo-fuzz 與 AddressSanitizer | `cd870b5` 的模糊測試在 Windows MSVC 執行兩目標各 300 秒，共 3,008,292 次，未回報當掉、逾時或記憶體超限。Windows 環境及短跑的涵蓋限制見下方紀錄。 |
+| 真實 PDF 回歸驗收 | 2026-12-13 以 Release CLI 執行 `verify-p1.ps1`，六份共 10 頁，版本、頁數、`startxref` 及 SHA-256 均相符。 |
+| 跨平台離線回歸測試 | 2026-12-13 以鎖定相依套件，在 Windows x64 MSVC 與 Ubuntu Linux x64 對 `b924744` 分別通過 46 項。 |
+
+**P1 PASS／GO（2026-12-13）。** 階段所需的跨平台離線回歸已在候選來源 `b924744` 完成，十項必要安全驗收均具備適用證據。階段範圍為 P1 PDF 讀取與 CLI 探查。
+
+## 2026-12-13 P1 候選版驗收紀錄
+
+產品候選來源為 `b924744a178d1135531ba885d1690aa5f96b3129`。對照 `e4fc815`，產品原始碼、主 workspace 鎖定檔及實檔驗收腳本相同。對照 `cd870b5`，模糊測試來源及鎖定檔相同，沿用兩個 ASan 目標的 3,008,292 次測試紀錄。
+
+Windows x64 MSVC 使用 Rust 1.100.1 與本機套件快取。下列指令均以離開碼 0 結束。
+
+```powershell
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked --offline
+cargo test --workspace --locked --offline
+cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+cargo build --workspace --release --locked --offline
+./scripts/verify-p1.ps1 -FixtureRoot 'D:/projects/pdfword/pdf-test' -Cli './target/release/pdfword-cli.exe'
+cargo +1.85.0 check --workspace --all-targets --locked --offline
+cargo +1.85.0 test --workspace --locked --offline
+cargo doc --workspace --no-deps --locked --offline
+cargo audit --no-fetch --stale --deny warnings
+```
+
+六份實檔依規格順序讀得 `1、2、2、1、3、1` 頁。每一份皆以唯讀方式處理，離開碼為 0。Release CLI 的 SHA-256 為 `06aa18325b0ea4e4161b4cc39bc13bec8878cd3995d370c2e09f749d082eadc5`。Cargo 依賴與功能樹顯示唯一直接第三方相依為 `flate2` 1.1.10 的 `rust_backend`，Release CLI 的 PE 匯入表也無 PDFium。引擎與 CLI 皆保有 `forbid(unsafe_code)`。
+
+Ubuntu 24.04.5 LTS x64（`6.8.0-155-generic`、GCC 13.3.0）以 Rust／Cargo 1.100.1（`x86_64-unknown-linux-gnu`）執行 `cargo test --workspace --offline --locked`，25 項單元、21 項整合全部通過，離開碼為 0。兩個平台皆執行既有 10 項 P0 單元測試。先前 `02845ec` 的 34 項紀錄仍可在下方查閱。
+
+Ubuntu 採用本機 QEMU 臨時虛擬機器。候選來源封存的 15 個 Git 檔案均與提交的 blob 相符，六個第三方套件由 `cargo vendor --locked --offline` 自本機快取提供。候選封存的 SHA-256 為 `7032ac95dea3e42e5167efe6357283d2ba4295c49791de81a8300f420d147045`，與客體讀取結果相符。驗收客體僅有 loopback，來源與工具鏈在測試程序內唯讀，建置寫入有容量上限的暫存區。Ubuntu 只執行內含的合成回歸，六份真實 PDF 在 Windows 本機讀取。未上傳原始碼或實檔，未使用付費運算。 [Ubuntu 映像來源](https://cloud-images.ubuntu.com/minimal/releases/noble/release/)
+
+防禦性複查聚焦於文件與串流配額、配置失敗時的計數歸還、實檔唯讀入口，以及對照受測程式碼與鎖定檔。既有審查未有確認漏洞，這次複查未新增確認項目。256 MiB 上限適用於受管緩衝區，程序整體工作集未量測。正式 Cloudflare Full Audit `quick` 沿用下方未完成紀錄，歷史漏洞挖掘 0 輪、最終覆蓋檢查 0 次。
+
+`zhtw-guard` 0.2.0 以 `default` 模式檢查現行規格、進度、基準、Rust 原始碼和 PowerShell 腳本。規格修正三處台灣用語。對歷史 PDFium 評估報告另有四處用語及一處混合換行提示，保留原紀錄。第三方授權、建置產物及 PDF 測試素材排除。
+
 ## v1.0.0 參考版本
 
 2026-12-12 從本機 `D:\projects\pdfword` 唯讀查核。標籤 `v1.0.0` 指向 `b7f8a55b179f7f59e67211d2ffc89e226b4a373b`。參考封裝 `dist/pdfword-1.0.0-portable-x64.zip` 的 SHA-256 為 `35ff47b708dd5b53fe88a714a2804c66c524d1b3fe7660fc7583cd75f523a150`。
