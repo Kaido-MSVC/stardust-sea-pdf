@@ -150,12 +150,18 @@ impl<'a> Meter<'a> {
 pub(crate) struct Parser<'a, 'm, 'c> {
     data: &'a [u8],
     pub(crate) pos: usize,
+    scanned: usize,
     meter: &'m mut Meter<'c>,
 }
 
 impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
     pub(crate) fn new(data: &'a [u8], pos: usize, meter: &'m mut Meter<'c>) -> Self {
-        Self { data, pos, meter }
+        Self {
+            data,
+            pos,
+            scanned: pos,
+            meter,
+        }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -164,9 +170,18 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
 
     fn take(&mut self) -> Result<u8> {
         let byte = self.peek().ok_or(Error::Malformed)?;
-        self.meter.consume(1)?;
-        self.pos += 1;
+        self.advance(1)?;
         Ok(byte)
+    }
+
+    fn advance(&mut self, count: usize) -> Result<()> {
+        let end = self.pos + count;
+        if end > self.scanned {
+            self.meter.consume(end - self.scanned)?;
+            self.scanned = end;
+        }
+        self.pos = end;
+        Ok(())
     }
 
     pub(crate) fn skip(&mut self) -> Result<()> {
@@ -205,8 +220,7 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
         if !self.at_keyword(keyword) {
             return Ok(false);
         }
-        self.meter.consume(keyword.len())?;
-        self.pos += keyword.len();
+        self.advance(keyword.len())?;
         Ok(true)
     }
 
@@ -531,6 +545,27 @@ fn string_byte(out: &mut Vec<u8>, byte: u8) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_lookahead_counts_each_scanned_byte_once() {
+        let input = b"[12 % comment\n 4 5 R 20 30.5]";
+        let cancel = AtomicBool::new(false);
+        let mut meter = Meter::new(&cancel, 64);
+        let mut parser = Parser::new(input, 0, &mut meter);
+        let value = parser.value().expect("有效數字陣列");
+        let values = value.array().expect("數字與參照");
+        assert!(matches!(
+            values,
+            [
+                Value::Int(12),
+                Value::Ref(_),
+                Value::Int(20),
+                Value::Real(_)
+            ]
+        ));
+        parser.finish().expect("已讀到陣列結尾");
+        assert_eq!(meter.bytes, input.len());
+    }
 
     #[test]
     fn direct_values_preserve_name_and_byte_string_syntax() {

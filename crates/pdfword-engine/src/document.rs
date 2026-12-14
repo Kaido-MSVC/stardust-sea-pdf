@@ -1,10 +1,11 @@
 //! 從 Catalog 建立頁面索引，並依 PDF 陣列順序提供內容串流。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
+use crate::filters::Decoded;
 use crate::syntax::object::{Dict, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
 use crate::syntax::xref::MAX_ENTRIES;
@@ -83,6 +84,7 @@ pub struct PageSpec {
     pub geometry: Geometry,
     resources: Option<Resources>,
     contents: Vec<ObjectRef>,
+    contents_visited: bool,
 }
 
 impl PageSpec {
@@ -103,6 +105,14 @@ pub struct PdfDocument<'a> {
     structure: FileStructure,
     resolver: Resolver<'a>,
     pages: Vec<PageSpec>,
+    shared_contents: HashMap<ObjectRef, SharedContent<'a>>,
+    cached_content_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct SharedContent<'a> {
+    remaining: usize,
+    decoded: Option<(ObjectRef, Decoded<'a>)>,
 }
 
 impl<'a> PdfDocument<'a> {
@@ -152,10 +162,20 @@ impl<'a> PdfDocument<'a> {
         if tree.pages.is_empty() {
             return Err(tree.error(pages, Error::Malformed));
         }
+        let mut shared_contents = HashMap::<_, SharedContent<'a>>::new();
+        for &id in tree.pages.iter().flat_map(|page| &page.contents) {
+            shared_contents
+                .try_reserve(1)
+                .map_err(|_| tree.error(id, Error::Limit))?;
+            shared_contents.entry(id).or_default().remaining += 1;
+        }
+        shared_contents.retain(|_, stream| stream.remaining > 1);
         Ok(Self {
             structure,
             resolver: tree.resolver,
             pages: tree.pages,
+            shared_contents,
+            cached_content_bytes: 0,
         })
     }
 
@@ -167,7 +187,7 @@ impl<'a> PdfDocument<'a> {
         &self.pages
     }
 
-    /// 本文件受管緩衝區的目前用量、峰值與上限。開檔後仍存活的部分是 `ObjStm` 快取。
+    /// 本文件受管緩衝區的目前用量、峰值與上限，包含物件與共用內容串流快取。
     pub fn buffer_usage(&self) -> BufferUsage {
         self.resolver.buffer_usage()
     }
@@ -182,6 +202,22 @@ impl<'a> PdfDocument<'a> {
         index: usize,
         mut visit: impl FnMut(&[u8]),
     ) -> std::result::Result<(), ReadError> {
+        self.try_visit_page_contents(index, |_, _, bytes| {
+            visit(bytes);
+            Ok(())
+        })
+    }
+
+    /// 依內容順序提供實際串流物件、檔案內物件標頭位移與解碼片段。
+    ///
+    /// # Errors
+    ///
+    /// 取消、解析或回呼失敗時停止走訪，並附上頁面與可用的物件位置。
+    pub fn try_visit_page_contents(
+        &mut self,
+        index: usize,
+        mut visit: impl FnMut(ObjectRef, Option<usize>, &[u8]) -> Result<()>,
+    ) -> std::result::Result<(), ReadError> {
         let error = |code, object, offset| ReadError {
             stage: Stage::Contents,
             code,
@@ -192,18 +228,60 @@ impl<'a> PdfDocument<'a> {
         };
         let page = self
             .pages
-            .get(index)
+            .get_mut(index)
             .ok_or_else(|| error(Error::PageIndex, None, None))?;
         self.resolver
             .check_cancel()
             .map_err(|code| error(code, Some(page.object), None))?;
         for &id in &page.contents {
-            let bytes = self
+            let failure = |code, object, offset| error(code, Some(object), offset);
+            self.resolver
+                .check_cancel()
+                .map_err(|code| failure(code, id, self.resolver.offset(id)))?;
+            let shared = self.shared_contents.get_mut(&id);
+            if let Some((object, bytes)) =
+                shared.as_ref().and_then(|stream| stream.decoded.as_ref())
+            {
+                let offset = self.resolver.offset(*object);
+                visit(*object, offset, bytes).map_err(|code| failure(code, *object, offset))?;
+                continue;
+            }
+            let object = self
                 .resolver
                 .dereference(id)
-                .and_then(|object| self.resolver.decode(&object))
-                .map_err(|code| error(code, Some(id), self.resolver.offset(id)))?;
-            visit(&bytes);
+                .map_err(|code| failure(code, id, self.resolver.offset(id)))?;
+            let offset = self.resolver.offset(object.id);
+            let bytes = self
+                .resolver
+                .decode(&object)
+                .map_err(|code| failure(code, object.id, offset))?;
+            let charged = bytes.charged();
+            let cache_limit = self.resolver.buffer_usage().limit / 4;
+            if let Some(stream) =
+                shared.filter(|_| charged <= cache_limit.saturating_sub(self.cached_content_bytes))
+            {
+                self.cached_content_bytes += charged;
+                let entry = stream.decoded.insert((object.id, bytes));
+                visit(object.id, offset, &entry.1)
+                    .map_err(|code| failure(code, object.id, offset))?;
+            } else {
+                visit(object.id, offset, &bytes)
+                    .map_err(|code| failure(code, object.id, offset))?;
+            }
+        }
+        if !page.contents_visited {
+            for id in &page.contents {
+                if let Some(stream) = self.shared_contents.get_mut(id) {
+                    stream.remaining -= 1;
+                    if stream.remaining == 0 {
+                        if let Some((_, bytes)) = stream.decoded.take() {
+                            self.cached_content_bytes -= bytes.charged();
+                        }
+                        self.shared_contents.remove(id);
+                    }
+                }
+            }
+            page.contents_visited = true;
         }
         Ok(())
     }
@@ -359,6 +437,7 @@ impl PageTree<'_> {
                 geometry,
                 resources: fields.resources,
                 contents,
+                contents_visited: false,
             },
         )
     }

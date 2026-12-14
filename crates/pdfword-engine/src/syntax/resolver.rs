@@ -16,6 +16,7 @@ const MAX_CACHED_STREAM_BYTES: usize = 64 << 20;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Object<'a> {
+    pub(crate) id: ObjectRef,
     pub(crate) value: Rc<Value>,
     raw: Option<&'a [u8]>,
 }
@@ -128,6 +129,7 @@ impl<'a> Resolver<'a> {
             })
             .transpose()?;
         Ok(Object {
+            id,
             value: Rc::new(value),
             raw,
         })
@@ -156,6 +158,10 @@ impl<'a> Resolver<'a> {
         let value = parser.value()?;
         parser.finish()?;
         Ok(Object {
+            id: ObjectRef {
+                number,
+                generation: 0,
+            },
             value: Rc::new(value),
             raw: None,
         })

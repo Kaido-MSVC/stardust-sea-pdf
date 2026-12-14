@@ -4,6 +4,8 @@
 
 ## 後續 Codex 實作順序
 
+P2-1 Windows 回歸通過。49 項含既有 46 項及共用串流、前瞻計數、可失敗走訪三項新測試。兩個工具鏈均使用 `cargo test --workspace --offline --locked`（MSRV 以 `cargo +1.85.0` 執行）。`cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` 通過。P1 CLI 讀取證據以 `scripts/verify-p1.ps1` 核對六份實檔的雜湊、版本、startxref 及共 10 頁。P2-5 的 Ubuntu 及 DOCX 驗收待執行。
+
 每步各自提交，保留正常入口與既有 46 項回歸。依下列順序完成，遇到必要能力跨階段時記錄阻塞。
 
 1. **計數與入口。** 先為共用串流和失敗前瞻建立回歸，再修正計數。可對已知多次使用的內容參照保留受管解碼快取，最後一次消費後釋放。實際重新解碼仍受工作量上限約束。保留 visit_page_contents，抽出共用的可失敗走訪，提供物件識別、位移、取消和單一文件預算。以跨片段運算元、字串與 q/Q 測試。

@@ -715,6 +715,78 @@ fn decoded_content_buffers_are_returned_after_each_visit() {
 }
 
 #[test]
+fn shared_contents_are_decoded_once_and_released_after_both_pages() {
+    let flag = AtomicBool::new(false);
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(
+        CATALOG,
+        b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /MediaBox [0 0 100 100] >>",
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+    );
+    entries.extend([
+        (
+            4,
+            pdf.stream(4, "/Filter /ASCIIHexDecode /Length 5", b"7120>"),
+            0,
+            'n',
+        ),
+        (
+            5,
+            pdf.object(5, 0, b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"),
+            0,
+            'n',
+        ),
+    ]);
+    pdf.table(&entries, "/Size 6 /Root 1 0 R");
+    let limits = Limits {
+        expanded: 2,
+        ..Limits::default()
+    };
+    let mut doc = PdfDocument::open(&pdf.bytes, limits, &flag).expect("應解析頁樹");
+    for page in [1, 1, 0] {
+        doc.visit_page_contents(page, |bytes| assert_eq!(bytes, b"q "))
+            .expect("同一串流只需一次解碼配額");
+        assert_eq!(doc.buffer_usage().live > 0, page == 1);
+    }
+}
+
+#[test]
+fn fallible_contents_visitor_identifies_stream_and_stops() {
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(
+        CATALOG,
+        PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Contents [4 0 R 6 0 R] >>",
+    );
+    let stream = pdf.stream(5, "/Length 1", b"q");
+    entries.extend([
+        (4, pdf.object(4, 0, b"5 0 R"), 0, 'n'),
+        (5, stream, 0, 'n'),
+        (6, pdf.stream(6, "/Length 1", b"Q"), 0, 'n'),
+    ]);
+    pdf.table(&entries, "/Size 7 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("可開啟");
+    let mut visited = 0;
+    let failure = doc
+        .try_visit_page_contents(0, |object, offset, bytes| {
+            visited += 1;
+            assert_eq!(
+                (object.number, object.generation, offset, bytes),
+                (5, 0, Some(stream), b"q".as_slice())
+            );
+            Err(Error::Unsupported)
+        })
+        .expect_err("回呼錯誤停止走訪");
+    assert_eq!(visited, 1);
+    assert_eq!(
+        (failure.stage, failure.code, failure.offset),
+        (Stage::Contents, Error::Unsupported, Some(stream))
+    );
+    assert_eq!(failure.object.expect("含來源物件").number, 5);
+}
+
+#[test]
 fn managed_buffer_limit_fails_cleanly_and_keeps_document_usable() {
     let flag = AtomicBool::new(false);
     let pdf = two_stage_content();
