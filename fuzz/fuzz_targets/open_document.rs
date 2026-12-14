@@ -1,4 +1,4 @@
-//! 以任意位元組開啟文件，並依序讀取每一頁的內容串流。
+//! 以任意位元組開啟文件，並依序解譯每一頁的內容串流。
 #![no_main]
 
 use std::sync::atomic::AtomicBool;
@@ -13,6 +13,7 @@ fn limits() -> Limits {
         stream: 1 << 20,
         expanded: 8 << 20,
         buffers: 16 << 20,
+        ops_per_page: 4_096,
         ..Limits::default()
     }
 }
@@ -23,7 +24,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     for index in 0..doc.pages().len() {
-        if doc.visit_page_contents(index, |_| {}).is_err() {
+        if doc.read_scene(index).is_err() {
             break;
         }
     }
