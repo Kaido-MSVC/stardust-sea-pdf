@@ -152,6 +152,7 @@ pub(crate) struct Parser<'a, 'm, 'c> {
     pub(crate) pos: usize,
     scanned: usize,
     meter: &'m mut Meter<'c>,
+    references: bool,
 }
 
 impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
@@ -161,10 +162,16 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
             pos,
             scanned: pos,
             meter,
+            references: true,
         }
     }
 
-    fn peek(&self) -> Option<u8> {
+    pub(crate) fn without_references(mut self) -> Self {
+        self.references = false;
+        self
+    }
+
+    pub(crate) fn peek(&self) -> Option<u8> {
         self.data.get(self.pos).copied()
     }
 
@@ -321,7 +328,7 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
                 .ok_or(Error::Malformed);
         }
         let integer = text.parse::<i64>().map_err(|_| Error::Malformed)?;
-        if word.iter().all(u8::is_ascii_digit) {
+        if self.references && word.iter().all(u8::is_ascii_digit) {
             let end = self.pos;
             self.skip()?;
             if self.peek().is_some_and(|b| b.is_ascii_digit()) {

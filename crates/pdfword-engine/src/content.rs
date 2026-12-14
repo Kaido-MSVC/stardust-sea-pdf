@@ -1,0 +1,1098 @@
+//! 有界的頁面內容解譯。以繪製順序交付文字群組與基本路徑。
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+
+use crate::font::{Font, with_value};
+use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, cancelled, push, required};
+use crate::syntax::resolver::Resolver;
+use crate::{Cluster, Error, Geometry, Limits, Mapping, Result, Source};
+
+/// 以 PDF 欄向量慣例表示的仿射矩陣。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Matrix(pub [f64; 6]);
+
+impl Matrix {
+    const IDENTITY: Self = Self([1., 0., 0., 1., 0., 0.]);
+
+    #[expect(clippy::many_single_char_names, reason = "係數沿用 PDF 仿射矩陣記號")]
+    fn compose(self, local: Self) -> Result<Self> {
+        let [a, b, c, d, e, f] = self.0;
+        let [u, v, w, x, y, z] = local.0;
+        let matrix = [
+            a * u + c * v,
+            b * u + d * v,
+            a * w + c * x,
+            b * w + d * x,
+            a * y + c * z + e,
+            b * y + d * z + f,
+        ];
+        if matrix.iter().all(|value| value.is_finite()) {
+            Ok(Self(matrix))
+        } else {
+            Err(Error::InvalidGeometry)
+        }
+    }
+
+    /// 將局部點投影到父空間。
+    ///
+    /// # Errors
+    ///
+    /// 結果不可表示時回報座標錯誤。
+    #[expect(clippy::many_single_char_names, reason = "係數沿用 PDF 仿射矩陣記號")]
+    pub fn point(self, [x, y]: [f64; 2]) -> Result<[f64; 2]> {
+        let [a, b, c, d, e, f] = self.0;
+        let point = [a * x + c * y + e, b * x + d * y + f];
+        if point.iter().all(|value| value.is_finite()) {
+            Ok(point)
+        } else {
+            Err(Error::InvalidGeometry)
+        }
+    }
+
+    fn translate(x: f64, y: f64) -> Self {
+        Self([1., 0., 0., 1., x, y])
+    }
+}
+
+/// 已換算至來源頁面空間的路徑段。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PathSegment {
+    Move([f64; 2]),
+    Line([f64; 2]),
+    Cubic([[f64; 2]; 3]),
+    Close,
+}
+
+/// 影響填色及裁切的繞行規則。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+/// 已解譯的向量繪製事件。
+#[derive(Debug)]
+pub struct Path {
+    pub segments: Vec<PathSegment>,
+    pub stroke: Option<[f64; 3]>,
+    pub fill: Option<([f64; 3], FillRule)>,
+    pub line_width: f64,
+    pub line_cap: u8,
+    pub line_join: u8,
+    pub miter_limit: f64,
+    pub dash: Vec<f64>,
+    pub dash_phase: f64,
+    pub clip: Option<[f64; 4]>,
+}
+
+/// 一個來源字碼及其頁面空間排版證據。
+#[derive(Debug)]
+pub struct Text {
+    pub cluster: Cluster,
+    pub font: Rc<[u8]>,
+    pub transform: Matrix,
+    pub font_size: f64,
+    pub bounds: Option<[f64; 4]>,
+    pub origin: [f64; 2],
+    pub mode: u8,
+    pub fill: [f64; 3],
+    pub stroke: [f64; 3],
+    pub clip: Option<[f64; 4]>,
+}
+
+/// 依 PDF 繪製順序排列的輸出事件。
+#[derive(Debug)]
+pub enum Event {
+    Text(Text),
+    Path(Path),
+}
+
+/// 頁面座標下的文字及向量資料。
+#[derive(Debug)]
+pub struct Scene {
+    pub geometry: Geometry,
+    pub events: Vec<Event>,
+}
+
+#[derive(Clone)]
+struct TextStyle {
+    font: Option<Rc<Font>>,
+    font_name: Rc<[u8]>,
+    size: f64,
+    char_space: f64,
+    word_space: f64,
+    horizontal: f64,
+    leading: f64,
+    rise: f64,
+    rendering: u8,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            font: None,
+            font_name: Rc::from([]),
+            size: 0.,
+            char_space: 0.,
+            word_space: 0.,
+            horizontal: 1.,
+            leading: 0.,
+            rise: 0.,
+            rendering: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Graphics {
+    transform: Matrix,
+    fill: [f64; 3],
+    stroke: [f64; 3],
+    width: f64,
+    cap: u8,
+    join: u8,
+    miter: f64,
+    dash: Rc<[f64]>,
+    phase: f64,
+    text: TextStyle,
+    clip: Option<[f64; 4]>,
+}
+
+impl Default for Graphics {
+    fn default() -> Self {
+        Self {
+            transform: Matrix::IDENTITY,
+            fill: [0.; 3],
+            stroke: [0.; 3],
+            width: 1.,
+            cap: 0,
+            join: 0,
+            miter: 10.,
+            dash: Rc::from([]),
+            phase: 0.,
+            text: TextStyle::default(),
+            clip: None,
+        }
+    }
+}
+
+struct TextObject {
+    matrix: Matrix,
+    line: Matrix,
+}
+
+impl TextObject {
+    fn shift(&mut self, x: f64, y: f64) -> Result<()> {
+        self.line = self.line.compose(Matrix::translate(x, y))?;
+        self.matrix = self.line;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PathBuilder {
+    pieces: Vec<PathSegment>,
+    current: Option<[f64; 2]>,
+    first: Option<[f64; 2]>,
+    clip: Option<FillRule>,
+}
+
+impl PathBuilder {
+    fn add(&mut self, piece: PathSegment) -> Result<()> {
+        match piece {
+            PathSegment::Move(point) => {
+                self.current = Some(point);
+                self.first = Some(point);
+            }
+            PathSegment::Line(point) | PathSegment::Cubic([_, _, point]) => {
+                self.current.ok_or(Error::Malformed)?;
+                self.current = Some(point);
+            }
+            PathSegment::Close => {
+                self.current = Some(self.first.ok_or(Error::Malformed)?);
+            }
+        }
+        push(&mut self.pieces, piece)
+    }
+
+    fn rectangle(&mut self, matrix: Matrix, [x, y, w, h]: [f64; 4]) -> Result<()> {
+        let points = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        self.add(PathSegment::Move(matrix.point(points[0])?))?;
+        for point in &points[1..] {
+            self.add(PathSegment::Line(matrix.point(*point)?))?;
+        }
+        self.add(PathSegment::Close)
+    }
+
+    #[expect(clippy::float_cmp, reason = "只接受精確對齊的矩形裁切")]
+    fn clipping_rect(&self) -> Result<[f64; 4]> {
+        let [
+            PathSegment::Move(a),
+            PathSegment::Line(b),
+            PathSegment::Line(c),
+            PathSegment::Line(d),
+            rest @ ..,
+        ] = self.pieces.as_slice()
+        else {
+            return Err(Error::Unsupported);
+        };
+        if !matches!(rest, [] | [PathSegment::Close])
+            || !((a[0] == b[0] && b[1] == c[1] && c[0] == d[0] && d[1] == a[1])
+                || (a[1] == b[1] && b[0] == c[0] && c[1] == d[1] && d[0] == a[0]))
+        {
+            return Err(Error::Unsupported);
+        }
+        Ok([
+            a[0].min(c[0]),
+            a[1].min(c[1]),
+            a[0].max(c[0]),
+            a[1].max(c[1]),
+        ])
+    }
+}
+
+fn intersect(clip: Option<[f64; 4]>, rect: [f64; 4]) -> [f64; 4] {
+    match clip {
+        Some(a) => [
+            a[0].max(rect[0]),
+            a[1].max(rect[1]),
+            a[2].min(rect[2]),
+            a[3].min(rect[3]),
+        ],
+        None => rect,
+    }
+}
+
+#[derive(Default)]
+struct Frame {
+    graphics: Graphics,
+    saved: Vec<Graphics>,
+    text: Option<TextObject>,
+    path: PathBuilder,
+    marked: Vec<Option<(usize, String)>>,
+}
+
+pub(crate) struct Interpreter<'r, 'pdf> {
+    resolver: &'r mut Resolver<'pdf>,
+    cancel: &'pdf AtomicBool,
+    limits: Limits,
+    page: u32,
+    events: Vec<Event>,
+    fonts: HashMap<ObjectRef, Rc<Font>>,
+    font_bytes: usize,
+    active_forms: Vec<ObjectRef>,
+    invocations: u32,
+    ops: u32,
+    scalar_count: usize,
+    pub(crate) current: Option<(ObjectRef, usize)>,
+}
+
+type Spans = [(usize, ObjectRef)];
+
+impl<'r, 'pdf> Interpreter<'r, 'pdf> {
+    pub(crate) fn new(resolver: &'r mut Resolver<'pdf>, limits: Limits, page: u32) -> Self {
+        let cancel = resolver.cancel_flag();
+        Self {
+            resolver,
+            cancel,
+            limits,
+            page,
+            events: Vec::new(),
+            fonts: HashMap::new(),
+            font_bytes: 0,
+            active_forms: Vec::new(),
+            invocations: 0,
+            ops: 0,
+            scalar_count: 0,
+            current: None,
+        }
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        data: &[u8],
+        spans: &Spans,
+        resources: &Dict,
+        geometry: Geometry,
+    ) -> Result<Scene> {
+        let graphics = Graphics {
+            clip: Some(geometry.visible),
+            ..Graphics::default()
+        };
+        self.stream(data, spans, resources, graphics, 0)?;
+        Ok(Scene {
+            geometry,
+            events: std::mem::take(&mut self.events),
+        })
+    }
+
+    fn stream(
+        &mut self,
+        data: &[u8],
+        spans: &Spans,
+        resources: &Dict,
+        graphics: Graphics,
+        invocation: u32,
+    ) -> Result<()> {
+        let mut meter = Meter::new(self.cancel, 64);
+        let mut parser = Parser::new(data, 0, &mut meter).without_references();
+        let mut frame = Frame {
+            graphics,
+            ..Frame::default()
+        };
+        let mut args = Vec::new();
+        let mut last_operand = None;
+        loop {
+            parser.skip()?;
+            let Some(byte) = parser.peek() else {
+                break;
+            };
+            let position = parser.pos;
+            let &(start, object) = spans
+                .get(
+                    spans
+                        .partition_point(|&(start, _)| start <= position)
+                        .saturating_sub(1),
+                )
+                .ok_or(Error::Malformed)?;
+            self.current = Some((object, position - start));
+            if matches!(
+                byte,
+                b'/' | b'(' | b'<' | b'[' | b'+' | b'-' | b'.' | b'0'..=b'9'
+            ) {
+                if args.len() >= 64 {
+                    return Err(Error::Limit);
+                }
+                push(&mut args, parser.value()?)?;
+                last_operand = Some((object, position - start));
+                continue;
+            }
+            let op = parser.word()?;
+            if matches!(op, b"true" | b"false" | b"null") {
+                if args.len() >= 64 {
+                    return Err(Error::Limit);
+                }
+                push(
+                    &mut args,
+                    match op {
+                        b"true" => Value::True,
+                        b"false" => Value::False,
+                        _ => Value::Null,
+                    },
+                )?;
+                continue;
+            }
+            self.ops = self.ops.checked_add(1).ok_or(Error::Limit)?;
+            if usize::try_from(self.ops).map_err(|_| Error::Limit)?
+                > self.limits.ops_per_page.min(2_000_000)
+            {
+                return Err(Error::Limit);
+            }
+            if self.ops % 1024 == 0 {
+                cancelled(self.cancel)?;
+            }
+            let (source_object, source_offset) = if matches!(op, b"Tj" | b"TJ" | b"'" | b"\"") {
+                last_operand.ok_or(Error::Malformed)?
+            } else {
+                (object, position - start)
+            };
+            let source = Source {
+                page: self.page,
+                object: source_object.number,
+                generation: source_object.generation,
+                invocation,
+                op: self.ops,
+                offset: u32::try_from(source_offset).map_err(|_| Error::Limit)?,
+            };
+            self.apply(op, &args, resources, &mut frame, source)?;
+            args.clear();
+            last_operand = None;
+        }
+        if !args.is_empty()
+            || frame.text.is_some()
+            || !frame.saved.is_empty()
+            || !frame.marked.is_empty()
+        {
+            return Err(Error::Malformed);
+        }
+        cancelled(self.cancel)
+    }
+
+    fn event(&mut self, event: Event) -> Result<()> {
+        if self.events.len() >= 500_000 {
+            return Err(Error::Limit);
+        }
+        push(&mut self.events, event)
+    }
+
+    fn apply(
+        &mut self,
+        op: &[u8],
+        args: &[Value],
+        resources: &Dict,
+        frame: &mut Frame,
+        source: Source,
+    ) -> Result<()> {
+        match op {
+            b"q" => {
+                empty(args)?;
+                if frame.saved.len() >= 256 {
+                    return Err(Error::Limit);
+                }
+                push(&mut frame.saved, frame.graphics.clone())
+            }
+            b"Q" => {
+                empty(args)?;
+                frame.graphics = frame.saved.pop().ok_or(Error::Malformed)?;
+                Ok(())
+            }
+            b"cm" => {
+                frame.graphics.transform =
+                    frame.graphics.transform.compose(Matrix(numbers(args)?))?;
+                Ok(())
+            }
+            b"Do" => self.form(resources, only(args)?.name()?, &frame.graphics),
+            b"gs" => self.ext_state(resources, only(args)?.name()?, &mut frame.graphics),
+            b"w" | b"J" | b"j" | b"M" | b"d" | b"g" | b"G" | b"rg" | b"RG" | b"k" | b"K" => {
+                graphics_parameter(op, args, &mut frame.graphics)
+            }
+            b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" | b"W" | b"W*" => {
+                path_operator(op, args, frame)
+            }
+            b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" => {
+                self.paint(op, args, frame)
+            }
+            b"BT" | b"ET" | b"Tf" | b"Tm" | b"Td" | b"TD" | b"T*" | b"Tc" | b"Tw" | b"Tz"
+            | b"TL" | b"Ts" | b"Tr" | b"Tj" | b"TJ" | b"'" | b"\"" => {
+                self.text(op, args, resources, frame, source)
+            }
+            b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" => self.marked(op, args, frame),
+            _ => Err(Error::Unsupported),
+        }
+    }
+
+    fn paint(&mut self, op: &[u8], args: &[Value], frame: &mut Frame) -> Result<()> {
+        empty(args)?;
+        let mut path = std::mem::take(&mut frame.path);
+        let g = &mut frame.graphics;
+        if matches!(op, b"s" | b"b" | b"b*") {
+            path.add(PathSegment::Close)?;
+        }
+        let clip_update = path.clip.map(|_| path.clipping_rect()).transpose()?;
+        if op != b"n" && !path.pieces.is_empty() {
+            let stroke =
+                matches!(op, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*").then_some(g.stroke);
+            let fill = (!matches!(op, b"S" | b"s")).then_some((
+                g.fill,
+                if op.ends_with(b"*") {
+                    FillRule::EvenOdd
+                } else {
+                    FillRule::NonZero
+                },
+            ));
+            self.event(Event::Path(Path {
+                segments: path.pieces,
+                stroke,
+                fill,
+                line_width: g.width,
+                line_cap: g.cap,
+                line_join: g.join,
+                miter_limit: g.miter,
+                dash: g.dash.to_vec(),
+                dash_phase: g.phase,
+                clip: g.clip,
+            }))?;
+        }
+        if let Some(rect) = clip_update {
+            g.clip = Some(intersect(g.clip, rect));
+        }
+        Ok(())
+    }
+
+    fn form(&mut self, resources: &Dict, name: &[u8], graphics: &Graphics) -> Result<()> {
+        let id = resource(self.resolver, resources, b"XObject", name, |_, v| {
+            v.reference()
+        })?;
+        let object = self.resolver.dereference(id)?;
+        let id = object.id;
+        if self.active_forms.contains(&id) {
+            return Err(Error::Malformed);
+        }
+        if self.active_forms.len() >= self.limits.form_depth.min(32) {
+            return Err(Error::Limit);
+        }
+        let dict = object.value.dict()?;
+        if required(dict, b"Subtype")?.name()? != b"Form" || dict.contains_key(b"Group".as_slice())
+        {
+            return Err(Error::Unsupported);
+        }
+        let mut graphics = graphics.clone();
+        if let Some(value) = dict.get(b"Matrix".as_slice()) {
+            graphics.transform = graphics
+                .transform
+                .compose(Matrix(numbers(value.array()?)?))?;
+        }
+        let [l, b, r, t] = numbers(required(dict, b"BBox")?.array()?)?;
+        let mut rectangle = PathBuilder::default();
+        rectangle.rectangle(graphics.transform, [l, b, r - l, t - b])?;
+        graphics.clip = Some(intersect(graphics.clip, rectangle.clipping_rect()?));
+        let value = dict.get(b"Resources".as_slice());
+        let direct = value
+            .map(|v| self.resolver.direct_value(v))
+            .transpose()?
+            .flatten();
+        let local = direct
+            .as_deref()
+            .or(value)
+            .map(Value::dict)
+            .transpose()?
+            .unwrap_or(resources);
+        let data = self.resolver.decode(&object)?;
+        self.invocations = self.invocations.checked_add(1).ok_or(Error::Limit)?;
+        push(&mut self.active_forms, id)?;
+        let done = self.stream(&data, &[(0, id)], local, graphics, self.invocations);
+        self.active_forms.pop();
+        done
+    }
+
+    #[expect(clippy::float_cmp, reason = "透明度需精確等於完全不透明")]
+    fn ext_state(&mut self, resources: &Dict, name: &[u8], graphics: &mut Graphics) -> Result<()> {
+        resource(
+            self.resolver,
+            resources,
+            b"ExtGState",
+            name,
+            |resolver, value| {
+                with_value(resolver, value, |_, value| {
+                    for (key, val) in value.dict()? {
+                        match key.as_slice() {
+                            b"Type" | b"SA" | b"AIS" | b"TK" => {}
+                            b"ca" | b"CA" if val.number()? == 1. => {}
+                            b"BM" if matches!(val.name()?, b"Normal" | b"Compatible") => {}
+                            b"SMask" if val.name()? == b"None" => {}
+                            b"LW" => graphics.width = nonnegative(val.number()?)?,
+                            b"LC" => graphics.cap = enum_int(val, 2)?,
+                            b"LJ" => graphics.join = enum_int(val, 2)?,
+                            b"ML" => graphics.miter = nonnegative(val.number()?)?,
+                            b"D" => set_dash(val.array()?, graphics)?,
+                            _ => return Err(Error::Unsupported),
+                        }
+                    }
+                    Ok(())
+                })
+            },
+        )
+    }
+}
+
+fn resource<T>(
+    resolver: &mut Resolver<'_>,
+    resources: &Dict,
+    group: &[u8],
+    name: &[u8],
+    apply: impl FnOnce(&mut Resolver<'_>, &Value) -> Result<T>,
+) -> Result<T> {
+    with_value(resolver, required(resources, group)?, |resolver, value| {
+        apply(resolver, required(value.dict()?, name)?)
+    })
+}
+
+fn empty(args: &[Value]) -> Result<()> {
+    if args.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Malformed)
+    }
+}
+fn only(args: &[Value]) -> Result<&Value> {
+    if let [value] = args {
+        Ok(value)
+    } else {
+        Err(Error::Malformed)
+    }
+}
+
+fn numbers<const N: usize>(args: &[Value]) -> Result<[f64; N]> {
+    if args.len() != N {
+        return Err(Error::Malformed);
+    }
+    let mut output = [0.; N];
+    for (output, value) in output.iter_mut().zip(args) {
+        *output = value.number()?;
+    }
+    Ok(output)
+}
+
+fn nonnegative(value: f64) -> Result<f64> {
+    if value >= 0. {
+        Ok(value)
+    } else {
+        Err(Error::Malformed)
+    }
+}
+
+fn enum_int(value: &Value, max: u8) -> Result<u8> {
+    let n = u8::try_from(value.int()?).map_err(|_| Error::Malformed)?;
+    if n <= max {
+        Ok(n)
+    } else {
+        Err(Error::Malformed)
+    }
+}
+
+fn set_dash(args: &[Value], graphics: &mut Graphics) -> Result<()> {
+    let [dash, phase] = args else {
+        return Err(Error::Malformed);
+    };
+    let mut result = Vec::new();
+    let numbers = dash.array()?;
+    if numbers.len() > 256 {
+        return Err(Error::Limit);
+    }
+    for n in numbers {
+        push(&mut result, nonnegative(n.number()?)?)?;
+    }
+    if !result.is_empty() && result.iter().all(|&n| n == 0.) {
+        return Err(Error::Malformed);
+    }
+    graphics.dash = Rc::from(result);
+    graphics.phase = nonnegative(phase.number()?)?;
+    Ok(())
+}
+
+fn graphics_parameter(op: &[u8], args: &[Value], graphics: &mut Graphics) -> Result<()> {
+    let color = match op {
+        b"w" => {
+            graphics.width = nonnegative(only(args)?.number()?)?;
+            return Ok(());
+        }
+        b"J" => {
+            graphics.cap = enum_int(only(args)?, 2)?;
+            return Ok(());
+        }
+        b"j" => {
+            graphics.join = enum_int(only(args)?, 2)?;
+            return Ok(());
+        }
+        b"M" => {
+            graphics.miter = nonnegative(only(args)?.number()?)?;
+            return Ok(());
+        }
+        b"d" => return set_dash(args, graphics),
+        b"g" | b"G" => [only(args)?.number()?; 3],
+        b"rg" | b"RG" => numbers(args)?,
+        b"k" | b"K" => {
+            let [c, m, y, k] = numbers(args)?;
+            [c, m, y].map(|ink| 1. - (ink.clamp(0., 1.) + k.clamp(0., 1.)).min(1.))
+        }
+        _ => return Err(Error::Unsupported),
+    }
+    .map(|component| component.clamp(0., 1.));
+    if op[0].is_ascii_uppercase() {
+        graphics.stroke = color;
+    } else {
+        graphics.fill = color;
+    }
+    Ok(())
+}
+
+#[expect(clippy::many_single_char_names, reason = "參數對應 PDF 曲線控制點")]
+fn path_operator(op: &[u8], args: &[Value], frame: &mut Frame) -> Result<()> {
+    let matrix = frame.graphics.transform;
+    let path = &mut frame.path;
+    let piece = match op {
+        b"m" => PathSegment::Move(matrix.point(numbers(args)?)?),
+        b"l" => PathSegment::Line(matrix.point(numbers(args)?)?),
+        b"c" => {
+            let [x, y, u, v, s, t] = numbers(args)?;
+            PathSegment::Cubic([
+                matrix.point([x, y])?,
+                matrix.point([u, v])?,
+                matrix.point([s, t])?,
+            ])
+        }
+        b"v" => {
+            let [u, v, s, t] = numbers(args)?;
+            PathSegment::Cubic([
+                path.current.ok_or(Error::Malformed)?,
+                matrix.point([u, v])?,
+                matrix.point([s, t])?,
+            ])
+        }
+        b"y" => {
+            let [x, y, s, t] = numbers(args)?;
+            let last = matrix.point([s, t])?;
+            PathSegment::Cubic([matrix.point([x, y])?, last, last])
+        }
+        b"h" => {
+            empty(args)?;
+            PathSegment::Close
+        }
+        b"re" => return path.rectangle(matrix, numbers(args)?),
+        b"W" | b"W*" => {
+            empty(args)?;
+            path.clip = Some(if op == b"W" {
+                FillRule::NonZero
+            } else {
+                FillRule::EvenOdd
+            });
+            return Ok(());
+        }
+        _ => return Err(Error::Unsupported),
+    };
+    path.add(piece)
+}
+
+impl Interpreter<'_, '_> {
+    fn marked(&mut self, op: &[u8], args: &[Value], frame: &mut Frame) -> Result<()> {
+        let replacement = match (op, args) {
+            (b"EMC", []) => {
+                if let Some((first, replacement)) = frame.marked.pop().ok_or(Error::Malformed)? {
+                    self.replace_text(first, replacement)?;
+                }
+                return Ok(());
+            }
+            (b"BMC" | b"MP", [Value::Name(_)]) => None,
+            (b"BDC" | b"DP", [Value::Name(_), Value::Dict(dict)]) => dict
+                .get(b"ActualText".as_slice())
+                .map(|value| Ok((self.events.len(), actual_text(value.bytes()?)?)))
+                .transpose()?,
+            (b"BDC" | b"DP", [Value::Name(_), Value::Name(_)]) => return Err(Error::Unsupported),
+            _ => return Err(Error::Malformed),
+        };
+        if matches!(op, b"BMC" | b"BDC") {
+            if frame.marked.len() >= 256 {
+                return Err(Error::Limit);
+            }
+            push(&mut frame.marked, replacement)?;
+        }
+        Ok(())
+    }
+
+    fn replace_text(&mut self, first: usize, replacement: String) -> Result<()> {
+        self.scalar_count = self
+            .scalar_count
+            .checked_add(replacement.chars().count())
+            .filter(|&count| count <= 1_000_000)
+            .ok_or(Error::Limit)?;
+        let after = self.events.get_mut(first..).ok_or(Error::Malformed)?;
+        let mut text = after.iter_mut().filter_map(|event| match event {
+            Event::Text(text) => Some(text),
+            Event::Path(_) => None,
+        });
+        let Some(original) = text.next() else {
+            return if replacement.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::Unsupported)
+            };
+        };
+        original.cluster.text = replacement;
+        original.cluster.mapping = Mapping::ActualText;
+        for continuation in text {
+            original.cluster.advance_pt += continuation.cluster.advance_pt;
+            original
+                .cluster
+                .code
+                .try_reserve(continuation.cluster.code.len())
+                .map_err(|_| Error::Limit)?;
+            original
+                .cluster
+                .code
+                .extend_from_slice(&continuation.cluster.code);
+            if let Some(b) = continuation.bounds {
+                original.bounds = Some(original.bounds.map_or(b, |a| {
+                    [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ]
+                }));
+            }
+            continuation.cluster.text.clear();
+            continuation.cluster.mapping = Mapping::ActualText;
+        }
+        if !original.cluster.advance_pt.is_finite() {
+            return Err(Error::InvalidGeometry);
+        }
+        let mut written = first;
+        for index in first..self.events.len() {
+            if !matches!(&self.events[index], Event::Text(t) if t.cluster.mapping == Mapping::ActualText && t.cluster.text.is_empty())
+            {
+                self.events.swap(written, index);
+                written += 1;
+            }
+        }
+        self.events.truncate(written);
+        Ok(())
+    }
+}
+
+fn actual_text(bytes: &[u8]) -> Result<String> {
+    if bytes.len() > 4096 {
+        return Err(Error::Limit);
+    }
+    if let Some(bytes) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        if bytes.len() % 2 != 0 {
+            return Err(Error::Malformed);
+        }
+        let mut text = String::new();
+        text.try_reserve(bytes.len() * 2)
+            .map_err(|_| Error::Limit)?;
+        for ch in char::decode_utf16(
+            bytes
+                .chunks_exact(2)
+                .map(|p| u16::from_be_bytes([p[0], p[1]])),
+        ) {
+            text.push(ch.map_err(|_| Error::Malformed)?);
+        }
+        Ok(text)
+    } else if bytes.is_ascii() {
+        String::from_utf8(bytes.to_vec()).map_err(|_| Error::Malformed)
+    } else {
+        Err(Error::Unsupported)
+    }
+}
+
+impl Interpreter<'_, '_> {
+    fn text(
+        &mut self,
+        op: &[u8],
+        args: &[Value],
+        resources: &Dict,
+        frame: &mut Frame,
+        source: Source,
+    ) -> Result<()> {
+        let style = &mut frame.graphics.text;
+        match op {
+            b"BT" => {
+                empty(args)?;
+                if frame.text.is_some() {
+                    return Err(Error::Malformed);
+                }
+                frame.text = Some(TextObject {
+                    matrix: Matrix::IDENTITY,
+                    line: Matrix::IDENTITY,
+                });
+            }
+            b"ET" => {
+                empty(args)?;
+                frame.text.take().ok_or(Error::Malformed)?;
+            }
+            b"Tf" => {
+                let [font, size] = args else {
+                    return Err(Error::Malformed);
+                };
+                let fonts = &mut self.fonts;
+                let bytes = &mut self.font_bytes;
+                let font = resource(
+                    self.resolver,
+                    resources,
+                    b"Font",
+                    font.name()?,
+                    |resolver, value| Self::font(resolver, fonts, bytes, value),
+                )?;
+                style.font_name = Rc::from(font.name.as_slice());
+                style.font = Some(font);
+                style.size = size.number()?;
+            }
+            b"Tc" => style.char_space = only(args)?.number()?,
+            b"Tw" => style.word_space = only(args)?.number()?,
+            b"Tz" => style.horizontal = only(args)?.number()? / 100.,
+            b"TL" => style.leading = only(args)?.number()?,
+            b"Ts" => style.rise = only(args)?.number()?,
+            b"Tr" => {
+                style.rendering = enum_int(only(args)?, 7)?;
+                if style.rendering >= 4 {
+                    return Err(Error::Unsupported);
+                }
+            }
+            _ => {
+                let text = frame.text.as_mut().ok_or(Error::Malformed)?;
+                match op {
+                    b"Tm" => {
+                        let matrix = Matrix(numbers(args)?);
+                        text.matrix = matrix;
+                        text.line = matrix;
+                    }
+                    b"Td" | b"TD" => {
+                        let [x, y] = numbers(args)?;
+                        if op == b"TD" {
+                            style.leading = -y;
+                        }
+                        text.shift(x, y)?;
+                    }
+                    b"T*" => {
+                        empty(args)?;
+                        text.shift(0., -style.leading)?;
+                    }
+                    b"Tj" => self.show(only(args)?.bytes()?, &frame.graphics, text, source)?,
+                    b"TJ" => {
+                        self.show_array(only(args)?.array()?, &frame.graphics, text, source)?;
+                    }
+                    b"'" => {
+                        text.shift(0., -style.leading)?;
+                        self.show(only(args)?.bytes()?, &frame.graphics, text, source)?;
+                    }
+                    b"\"" => {
+                        let [word, character, string] = args else {
+                            return Err(Error::Malformed);
+                        };
+                        style.word_space = word.number()?;
+                        style.char_space = character.number()?;
+                        text.shift(0., -style.leading)?;
+                        self.show(string.bytes()?, &frame.graphics, text, source)?;
+                    }
+                    _ => return Err(Error::Unsupported),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn show_array(
+        &mut self,
+        values: &[Value],
+        graphics: &Graphics,
+        text: &mut TextObject,
+        mut source: Source,
+    ) -> Result<()> {
+        for value in values {
+            if let Value::Bytes(bytes) = value {
+                self.show(bytes, graphics, text, source)?;
+                source.offset = source
+                    .offset
+                    .checked_add(u32::try_from(bytes.len()).map_err(|_| Error::Limit)?)
+                    .ok_or(Error::Limit)?;
+            } else {
+                let spacing =
+                    -value.number()? / 1000. * graphics.text.size * graphics.text.horizontal;
+                text.matrix = text.matrix.compose(Matrix::translate(spacing, 0.))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn font(
+        resolver: &mut Resolver<'_>,
+        fonts: &mut HashMap<ObjectRef, Rc<Font>>,
+        bytes: &mut usize,
+        value: &Value,
+    ) -> Result<Rc<Font>> {
+        if let Value::Ref(id) = value {
+            if let Some(font) = fonts.get(id) {
+                return Ok(Rc::clone(font));
+            }
+            let font = Rc::new(Font::load(resolver, value)?);
+            *bytes = bytes
+                .checked_add(font.size())
+                .filter(|&size| size <= 32 << 20)
+                .ok_or(Error::Limit)?;
+            fonts.try_reserve(1).map_err(|_| Error::Limit)?;
+            fonts.insert(*id, Rc::clone(&font));
+            Ok(font)
+        } else {
+            Font::load(resolver, value).map(Rc::new)
+        }
+    }
+
+    fn show(
+        &mut self,
+        bytes: &[u8],
+        graphics: &Graphics,
+        text: &mut TextObject,
+        mut source: Source,
+    ) -> Result<()> {
+        let mut remaining = bytes;
+        let style = &graphics.text;
+        let font = style.font.as_ref().ok_or(Error::Malformed)?;
+        while !remaining.is_empty() {
+            let (length, raw) = font.read_code(remaining)?;
+            let advance = font.advance(raw) * style.size / 1000.;
+            let word = if length == 1 && raw == 32 {
+                style.word_space
+            } else {
+                0.
+            };
+            let tx = (advance + style.char_space + word) * style.horizontal;
+            let transform = graphics
+                .transform
+                .compose(text.matrix)?
+                .compose(Matrix::translate(0., style.rise))?;
+            let origin = transform.point([0., 0.])?;
+            let end = transform.point([tx, 0.])?;
+            let width = advance * style.horizontal;
+            let y0 = font.descent * style.size / 1000.;
+            let y1 = font.ascent * style.size / 1000.;
+            let bounds = if y1 > y0 {
+                Some(bounds(transform, [0., y0, width, y1])?)
+            } else {
+                None
+            };
+            let (mapped, mapping) = font.lookup(length, raw);
+            self.scalar_count = self
+                .scalar_count
+                .checked_add(mapped.chars().count())
+                .ok_or(Error::Limit)?;
+            if self.scalar_count > 1_000_000 {
+                return Err(Error::Limit);
+            }
+            let cluster = Cluster {
+                source: Some(source),
+                code: remaining[..length].to_vec(),
+                cid: font.cid(raw),
+                text: mapped,
+                mapping,
+                advance_pt: (end[0] - origin[0]).hypot(end[1] - origin[1]),
+            };
+            if !cluster.advance_pt.is_finite() {
+                return Err(Error::InvalidGeometry);
+            }
+            let top = transform.point([0., style.size])?;
+            self.event(Event::Text(Text {
+                cluster,
+                font: Rc::clone(&style.font_name),
+                transform,
+                font_size: (top[0] - origin[0]).hypot(top[1] - origin[1]),
+                bounds,
+                origin,
+                mode: style.rendering,
+                fill: graphics.fill,
+                stroke: graphics.stroke,
+                clip: graphics.clip,
+            }))?;
+            source.offset = source
+                .offset
+                .checked_add(u32::try_from(length).map_err(|_| Error::Limit)?)
+                .ok_or(Error::Limit)?;
+            remaining = &remaining[length..];
+            text.matrix = text.matrix.compose(Matrix::translate(tx, 0.))?;
+            if self.events.len() % 1024 == 0 {
+                cancelled(self.cancel)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn bounds(matrix: Matrix, [l, b, r, t]: [f64; 4]) -> Result<[f64; 4]> {
+    let points = [
+        matrix.point([l, b])?,
+        matrix.point([r, b])?,
+        matrix.point([r, t])?,
+        matrix.point([l, t])?,
+    ];
+    let mut bounds = [points[0][0], points[0][1], points[0][0], points[0][1]];
+    for [x, y] in points.into_iter().skip(1) {
+        bounds = [
+            bounds[0].min(x),
+            bounds[1].min(y),
+            bounds[2].max(x),
+            bounds[3].max(y),
+        ];
+    }
+    Ok(bounds)
+}

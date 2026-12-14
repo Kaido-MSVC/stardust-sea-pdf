@@ -860,3 +860,117 @@ fn follows_indirect_filter_and_parameter_values() {
         .expect("應解析間接濾鏡參數");
     assert_eq!(decoded, [3, 7]);
 }
+
+#[test]
+fn p2_scene_keeps_text_path_order_and_source_across_fragments() {
+    use pdfword_engine::content::{Event, PathSegment};
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(CATALOG,PAGES,b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 6 0 R >> >> /Contents [4 0 R 5 0 R] >>");
+    let first = b"q 1 0 0 1 3 4 cm BT /F 10 Tf 1 0 0 1 15 20 Tm [(A) ";
+    let second = b"-100 (B)] TJ ET 1 2 m 3 4 l S Q";
+    let cmap = b"1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <D83DDE00> endbfchar 1 beginbfrange <42> <42> [<00660069>] endbfrange";
+    entries.extend([
+        (4,pdf.stream(4,&format!("/Length {}",first.len()),first),0,'n'),
+        (5,pdf.stream(5,&format!("/Length {}",second.len()),second),0,'n'),
+        (6,pdf.object(6,0,b"<< /Subtype /TrueType /BaseFont /Test /FirstChar 65 /LastChar 66 /Widths [500 600] /ToUnicode 7 0 R /FontDescriptor << /Ascent 800 /Descent -200 >> >>"),0,'n'),
+        (7,pdf.stream(7,&format!("/Length {}",cmap.len()),cmap),0,'n'),
+    ]);
+    pdf.table(&entries, "/Size 8 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("合成 PDF 可讀");
+    let scene = doc.read_scene(0).expect("跨片段 TJ 可解譯");
+    let [Event::Text(first), Event::Text(second), Event::Path(path)] = scene.events.as_slice()
+    else {
+        panic!("應保留文字和路徑的順序");
+    };
+    assert_eq!(
+        (first.cluster.text.as_str(), second.cluster.text.as_str()),
+        ("😀", "fi")
+    );
+    assert_eq!(first.origin, [18., 24.]);
+    assert_eq!(second.origin, [24., 24.]);
+    let one = first.cluster.source.expect("含來源");
+    let two = second.cluster.source.expect("含來源");
+    assert_eq!(
+        (one.op, two.op, one.object, two.offset - one.offset),
+        (two.op, one.op, 4, 1)
+    );
+    assert_eq!(
+        path.segments,
+        [PathSegment::Move([4., 6.]), PathSegment::Line([6., 8.])]
+    );
+}
+
+#[test]
+fn p2_form_resources_and_budget_and_cycle() {
+    use pdfword_engine::content::{Event, PathSegment};
+    let mut pdf = Pdf::new();
+    let mut entries=pdf.pages(CATALOG,PAGES,b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm 5 0 R /Cycle 6 0 R >> >> /Contents 4 0 R >>");
+    let page = b"/Fm Do 10 20 m 12 20 l S /Cycle Do";
+    let form = b"0 0 m 10 0 l S";
+    let cycle = b"/Cycle Do";
+    entries.extend([
+        (
+            4,
+            pdf.stream(4, &format!("/Length {}", page.len()), page),
+            0,
+            'n',
+        ),
+        (
+            5,
+            pdf.stream(
+                5,
+                &format!(
+                    "/Subtype /Form /BBox [0 0 30 30] /Matrix [1 0 0 1 22 23] /Length {}",
+                    form.len()
+                ),
+                form,
+            ),
+            0,
+            'n',
+        ),
+        (
+            6,
+            pdf.stream(
+                6,
+                &format!("/Subtype /Form /BBox [0 0 30 30] /Length {}", cycle.len()),
+                cycle,
+            ),
+            0,
+            'n',
+        ),
+    ]);
+    pdf.table(&entries, "/Size 7 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let mut doc = PdfDocument::open(
+        &pdf.bytes,
+        Limits {
+            ops_per_page: 3,
+            ..Limits::default()
+        },
+        &cancel,
+    )
+    .expect("合成 PDF 可讀");
+    assert_eq!(
+        doc.read_scene(0).expect_err("Form 與父頁共用指令配額").code,
+        Error::Limit
+    );
+    let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("合成 PDF 可讀");
+    assert_eq!(
+        doc.read_scene(0).expect_err("循環 Form").code,
+        Error::Malformed
+    );
+    let mut no_cycle = pdf.bytes;
+    let start = no_cycle
+        .windows(page.len())
+        .position(|bytes| bytes == page)
+        .expect("有效測例");
+    no_cycle[start + page.len() - 9..start + page.len()].fill(b' ');
+    let mut doc = PdfDocument::open(&no_cycle, Limits::default(), &cancel).expect("合成 PDF 可讀");
+    let scene = doc.read_scene(0).expect("Form 返回後仍可讀取父頁");
+    let [Event::Path(child), Event::Path(parent)] = scene.events.as_slice() else {
+        panic!("應有兩條路徑");
+    };
+    assert_eq!(child.segments[0], PathSegment::Move([22., 23.]));
+    assert_eq!(parent.segments[0], PathSegment::Move([10., 20.]));
+}

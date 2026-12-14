@@ -1,0 +1,513 @@
+//! 字碼、度量與 `ToUnicode` 對照。
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+
+use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, field, push, required};
+use crate::syntax::resolver::Resolver;
+use crate::{Error, Mapping, Result};
+
+#[derive(Debug)]
+pub(crate) struct Font {
+    pub(crate) name: Vec<u8>,
+    composite: bool,
+    unicode: Cmap,
+    win_ansi: bool,
+    differences: HashMap<u32, Option<char>>,
+    widths: Vec<Width>,
+    default_width: f64,
+    pub(crate) ascent: f64,
+    pub(crate) descent: f64,
+}
+
+#[derive(Debug)]
+enum Width {
+    Run(u32, Vec<f64>),
+    Range(u32, u32, f64),
+}
+
+impl Width {
+    fn first(&self) -> u32 {
+        match self {
+            Self::Run(first, _) | Self::Range(first, _, _) => *first,
+        }
+    }
+
+    fn at(&self, code: u32) -> Option<f64> {
+        match self {
+            Self::Run(first, widths) => widths
+                .get(usize::try_from(code.checked_sub(*first)?).ok()?)
+                .copied(),
+            Self::Range(first, last, width) => (*first..=*last).contains(&code).then_some(*width),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Cmap {
+    spaces: Vec<(usize, u32, u32)>,
+    assignments: usize,
+    values: HashMap<(usize, u32), String>,
+}
+
+pub(crate) fn with_value<T>(
+    resolver: &mut Resolver<'_>,
+    value: &Value,
+    apply: impl FnOnce(&mut Resolver<'_>, &Value) -> Result<T>,
+) -> Result<T> {
+    let direct = resolver.direct_value(value)?;
+    apply(resolver, direct.as_deref().unwrap_or(value))
+}
+
+impl Font {
+    pub(crate) fn size(&self) -> usize {
+        let mapping = self
+            .unicode
+            .values
+            .values()
+            .map(|text| text.capacity() + 48)
+            .sum::<usize>();
+        let widths = self
+            .widths
+            .iter()
+            .map(|width| match width {
+                Width::Run(_, values) => values.capacity() * size_of::<f64>(),
+                Width::Range(..) => 0,
+            })
+            .sum::<usize>();
+        mapping
+            + widths
+            + self.widths.capacity() * size_of::<Width>()
+            + self.name.capacity()
+            + self.differences.capacity() * 16
+            + 256
+    }
+
+    pub(crate) fn load(resolver: &mut Resolver<'_>, value: &Value) -> Result<Self> {
+        with_value(resolver, value, |resolver, value| {
+            Self::from_dict(resolver, value.dict()?)
+        })
+    }
+
+    fn from_dict(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Self> {
+        let composite = match required(dict, b"Subtype")?.name()? {
+            b"Type0" => true,
+            b"Type1" | b"TrueType" | b"MMType1" => false,
+            _ => return Err(Error::Unsupported),
+        };
+        let name = required(dict, b"BaseFont")?.name()?.to_vec();
+        let unicode = match field(dict, b"ToUnicode") {
+            Some(Value::Ref(id)) => load_cmap(resolver, *id, &mut Vec::new())?,
+            Some(_) => return Err(Error::Malformed),
+            None => Cmap::default(),
+        };
+        let (win_ansi, differences) = if composite {
+            if required(dict, b"Encoding")?.name()? != b"Identity-H" {
+                return Err(Error::Unsupported);
+            }
+            (false, HashMap::new())
+        } else {
+            encoding(resolver, field(dict, b"Encoding"))?
+        };
+        let metrics = if composite {
+            with_value(
+                resolver,
+                required(dict, b"DescendantFonts")?,
+                |resolver, value| {
+                    let [descendant] = value.array()? else {
+                        return Err(Error::Malformed);
+                    };
+                    with_value(resolver, descendant, |resolver, value| {
+                        metrics(resolver, value.dict()?, true)
+                    })
+                },
+            )?
+        } else {
+            metrics(resolver, dict, false)?
+        };
+        Ok(Self {
+            name,
+            composite,
+            unicode,
+            win_ansi,
+            differences,
+            widths: metrics.widths,
+            default_width: metrics.default_width,
+            ascent: metrics.ascent,
+            descent: metrics.descent,
+        })
+    }
+
+    pub(crate) fn read_code(&self, bytes: &[u8]) -> Result<(usize, u32)> {
+        let length = if self.composite { 2 } else { 1 };
+        let code = code(bytes.get(..length).ok_or(Error::Malformed)?)?;
+        Ok((length, code))
+    }
+
+    pub(crate) fn cid(&self, code: u32) -> Option<u32> {
+        self.composite.then_some(code)
+    }
+
+    pub(crate) fn lookup(&self, length: usize, raw: u32) -> (String, Mapping) {
+        if let Some(value) = self.unicode.values.get(&(length, raw)) {
+            return (value.clone(), Mapping::ToUnicode);
+        }
+        if !self.composite {
+            let glyph = self
+                .differences
+                .get(&raw)
+                .copied()
+                .unwrap_or_else(|| self.win_ansi.then(|| win_ansi(raw)).flatten());
+            if let Some(glyph) = glyph {
+                return (glyph.to_string(), Mapping::Encoding);
+            }
+        }
+        (String::new(), Mapping::Unknown)
+    }
+
+    pub(crate) fn advance(&self, code: u32) -> f64 {
+        self.widths
+            .partition_point(|width| width.first() <= code)
+            .checked_sub(1)
+            .and_then(|index| self.widths[index].at(code))
+            .unwrap_or(self.default_width)
+    }
+}
+
+struct Metrics {
+    widths: Vec<Width>,
+    default_width: f64,
+    ascent: f64,
+    descent: f64,
+}
+
+#[expect(clippy::fn_params_excessive_bools, reason = "字寬依複合或簡單字型二分")]
+fn metrics(resolver: &mut Resolver<'_>, dict: &Dict, composite: bool) -> Result<Metrics> {
+    let mut result = Metrics {
+        widths: Vec::new(),
+        default_width: if composite { 1000.0 } else { 0.0 },
+        ascent: 0.0,
+        descent: 0.0,
+    };
+    if let Some(descriptor) = field(dict, b"FontDescriptor") {
+        with_value(resolver, descriptor, |_, v| {
+            let dict = v.dict()?;
+            result.ascent = optional_number(dict, b"Ascent", 0.0)?;
+            result.descent = optional_number(dict, b"Descent", 0.0)?;
+            if !composite {
+                result.default_width = optional_number(dict, b"MissingWidth", 0.0)?;
+            }
+            Ok(())
+        })?;
+    }
+    if composite {
+        result.default_width = optional_number(dict, b"DW", 1000.0)?;
+        if let Some(w) = field(dict, b"W") {
+            with_value(resolver, w, |_, value| {
+                cid_widths(value.array()?, &mut result.widths)
+            })?;
+        }
+    } else if let Some(w) = field(dict, b"Widths") {
+        let first = unsigned(required(dict, b"FirstChar")?)?;
+        let last = unsigned(required(dict, b"LastChar")?)?;
+        with_value(resolver, w, |_, value| {
+            if last > 255
+                || last
+                    .checked_sub(first)
+                    .and_then(|delta| delta.checked_add(1))
+                    != u32::try_from(value.array()?.len()).ok()
+            {
+                return Err(Error::Malformed);
+            }
+            push(
+                &mut result.widths,
+                Width::Run(first, width_values(value.array()?)?),
+            )
+        })?;
+    }
+    Ok(result)
+}
+
+fn unsigned(value: &Value) -> Result<u32> {
+    u32::try_from(value.int()?).map_err(|_| Error::Malformed)
+}
+
+fn optional_number(dict: &Dict, key: &[u8], default: f64) -> Result<f64> {
+    field(dict, key).map_or(Ok(default), Value::number)
+}
+
+fn width_values(values: &[Value]) -> Result<Vec<f64>> {
+    let mut widths = Vec::new();
+    widths
+        .try_reserve_exact(values.len())
+        .map_err(|_| Error::Limit)?;
+    for value in values {
+        widths.push(value.number()?);
+    }
+    Ok(widths)
+}
+
+fn cid_widths(values: &[Value], target: &mut Vec<Width>) -> Result<()> {
+    let mut values = values.iter();
+    let mut next = 0;
+    while let Some(first) = values.next() {
+        let first = unsigned(first)?;
+        let item = values.next().ok_or(Error::Malformed)?;
+        let (last, width) = if let Value::Array(widths) = item {
+            let count = u32::try_from(widths.len()).map_err(|_| Error::Limit)?;
+            (
+                first
+                    .checked_add(count.checked_sub(1).ok_or(Error::Malformed)?)
+                    .ok_or(Error::Limit)?,
+                Width::Run(first, width_values(widths)?),
+            )
+        } else {
+            let last = unsigned(item)?;
+            let width = values.next().ok_or(Error::Malformed)?.number()?;
+            (last, Width::Range(first, last, width))
+        };
+        if first < next || last < first || last > 65535 {
+            return Err(Error::Malformed);
+        }
+        next = last + 1;
+        push(target, width)?;
+    }
+    Ok(())
+}
+
+fn encoding(
+    resolver: &mut Resolver<'_>,
+    value: Option<&Value>,
+) -> Result<(bool, HashMap<u32, Option<char>>)> {
+    let Some(value) = value else {
+        return Ok((false, HashMap::new()));
+    };
+    with_value(resolver, value, |_, value| {
+        if let Value::Name(name) = value {
+            return Ok((name == b"WinAnsiEncoding", HashMap::new()));
+        }
+        let dict = value.dict()?;
+        let win_ansi = field(dict, b"BaseEncoding")
+            .map(Value::name)
+            .transpose()?
+            .is_some_and(|name| name == b"WinAnsiEncoding");
+        let mut differences = HashMap::new();
+        if let Some(values) = field(dict, b"Differences") {
+            let mut code = None;
+            for value in values.array()? {
+                if let Value::Int(_) = value {
+                    code = Some(unsigned(value)?);
+                } else {
+                    let at = code.filter(|&n| n <= 255).ok_or(Error::Malformed)?;
+                    differences.try_reserve(1).map_err(|_| Error::Limit)?;
+                    differences.insert(at, glyph_name(value.name()?));
+                    code = Some(at + 1);
+                }
+            }
+        }
+        Ok((win_ansi, differences))
+    })
+}
+
+fn glyph_name(name: &[u8]) -> Option<char> {
+    let name = name.split(|&byte| byte == b'.').next()?;
+    let value = match name {
+        [byte] if byte.is_ascii_alphabetic() => return Some(char::from(*byte)),
+        b"space" => return Some(' '),
+        b"hyphen" => return Some('-'),
+        b"period" => return Some('.'),
+        b"comma" => return Some(','),
+        b"colon" => return Some(':'),
+        b"zero" | b"one" | b"two" | b"three" | b"four" | b"five" | b"six" | b"seven" | b"eight"
+        | b"nine" => {
+            let names = [
+                b"zero".as_slice(),
+                b"one",
+                b"two",
+                b"three",
+                b"four",
+                b"five",
+                b"six",
+                b"seven",
+                b"eight",
+                b"nine",
+            ];
+            return char::from_digit(
+                u32::try_from(names.iter().position(|&key| key == name)?).ok()?,
+                10,
+            );
+        }
+        _ => name
+            .strip_prefix(b"uni")
+            .filter(|part| part.len() == 4)
+            .or_else(|| {
+                name.strip_prefix(b"u")
+                    .filter(|part| (4..=6).contains(&part.len()))
+            })?,
+    };
+    char::from_u32(u32::from_str_radix(std::str::from_utf8(value).ok()?, 16).ok()?)
+}
+
+fn win_ansi(code: u32) -> Option<char> {
+    const EXTRA: [char; 32] = [
+        '€', '•', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '•', 'Ž', '•', '•', '‘',
+        '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '•', 'ž', 'Ÿ',
+    ];
+    match code {
+        32..=126 | 160..=255 => char::from_u32(code),
+        127 => Some('•'),
+        128..=159 => EXTRA.get(usize::try_from(code - 128).ok()?).copied(),
+        _ => None,
+    }
+}
+
+fn load_cmap(
+    resolver: &mut Resolver<'_>,
+    id: ObjectRef,
+    active: &mut Vec<ObjectRef>,
+) -> Result<Cmap> {
+    if active.len() >= 16 {
+        return Err(Error::Limit);
+    }
+    let object = resolver.dereference(id)?;
+    if active.contains(&object.id) {
+        return Err(Error::Malformed);
+    }
+    push(active, object.id)?;
+    let mut result = match field(object.value.dict()?, b"UseCMap") {
+        Some(Value::Ref(parent)) => load_cmap(resolver, *parent, active)?,
+        Some(_) => return Err(Error::Unsupported),
+        None => Cmap::default(),
+    };
+    active.pop();
+    parse_cmap(
+        &resolver.decode(&object)?,
+        resolver.cancel_flag(),
+        &mut result,
+    )?;
+    Ok(result)
+}
+
+fn parse_cmap(data: &[u8], cancel: &AtomicBool, map: &mut Cmap) -> Result<()> {
+    let mut meter = Meter::new(cancel, 64);
+    let mut parser = Parser::new(data, 0, &mut meter).without_references();
+    let mut count = None;
+    loop {
+        parser.skip()?;
+        let Some(byte) = parser.peek() else {
+            return Ok(());
+        };
+        if matches!(byte, b'/' | b'[' | b'(' | b'<') {
+            parser.value()?;
+            count = None;
+            continue;
+        }
+        let op = parser.word()?;
+        match op {
+            b"begincodespacerange" | b"beginbfchar" | b"beginbfrange" => {
+                let entries = count
+                    .take()
+                    .filter(|count| *count <= 65_536)
+                    .ok_or(Error::Limit)?;
+                for _ in 0..entries {
+                    cmap_entry(&mut parser, map, op)?;
+                }
+                parser.expect(match op {
+                    b"begincodespacerange" => b"endcodespacerange",
+                    b"beginbfchar" => b"endbfchar",
+                    _ => b"endbfrange",
+                })?;
+            }
+            b"usecmap" => return Err(Error::Unsupported),
+            _ => {
+                count = std::str::from_utf8(op)
+                    .ok()
+                    .and_then(|n| n.parse::<usize>().ok());
+            }
+        }
+    }
+}
+
+fn code(bytes: &[u8]) -> Result<u32> {
+    if !(1..=4).contains(&bytes.len()) {
+        return Err(Error::Malformed);
+    }
+    Ok(bytes
+        .iter()
+        .fold(0, |code, &byte| (code << 8) | u32::from(byte)))
+}
+
+fn cmap_entry(parser: &mut Parser<'_, '_, '_>, map: &mut Cmap, op: &[u8]) -> Result<()> {
+    let first = parser.value()?;
+    let first = first.bytes()?;
+    let start = code(first)?;
+    let length = first.len();
+    let next = parser.value()?;
+    if op == b"beginbfchar" {
+        return put_mapping(map, length, start, next.bytes()?);
+    }
+    let last = next.bytes()?;
+    if last.len() != length {
+        return Err(Error::Malformed);
+    }
+    let end = code(last)?;
+    if end < start {
+        return Err(Error::Malformed);
+    }
+    if op == b"begincodespacerange" {
+        return push(&mut map.spaces, (length, start, end));
+    }
+    let count = usize::try_from(u64::from(end) - u64::from(start) + 1).map_err(|_| Error::Limit)?;
+    if count > 65_536 {
+        return Err(Error::Limit);
+    }
+    match parser.value()? {
+        Value::Array(values) if values.len() == count => {
+            for (key, value) in (start..=end).zip(values) {
+                put_mapping(map, length, key, value.bytes()?)?;
+            }
+        }
+        Value::Bytes(mut value) => {
+            for key in start..=end {
+                put_mapping(map, length, key, &value)?;
+                if key != end {
+                    increment(&mut value)?;
+                }
+            }
+        }
+        _ => return Err(Error::Malformed),
+    }
+    Ok(())
+}
+
+fn increment(bytes: &mut [u8]) -> Result<()> {
+    for byte in bytes.iter_mut().rev() {
+        let (next, carry) = byte.overflowing_add(1);
+        *byte = next;
+        if !carry {
+            return Ok(());
+        }
+    }
+    Err(Error::Malformed)
+}
+
+fn put_mapping(map: &mut Cmap, length: usize, code: u32, data: &[u8]) -> Result<()> {
+    if data.is_empty() || data.len() % 2 != 0 || data.len() > 256 {
+        return Err(Error::Malformed);
+    }
+    if map.assignments >= 65_536 {
+        return Err(Error::Limit);
+    }
+    let mut text = String::new();
+    text.try_reserve(data.len() * 2).map_err(|_| Error::Limit)?;
+    for code in char::decode_utf16(
+        data.chunks_exact(2)
+            .map(|p| u16::from_be_bytes([p[0], p[1]])),
+    ) {
+        text.push(code.map_err(|_| Error::Malformed)?);
+    }
+    map.values.try_reserve(1).map_err(|_| Error::Limit)?;
+    map.assignments += 1;
+    map.values.insert((length, code), text);
+    Ok(())
+}

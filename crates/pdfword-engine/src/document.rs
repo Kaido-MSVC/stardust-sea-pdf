@@ -5,6 +5,8 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
+use crate::buffers::ManagedVec;
+use crate::content::{Interpreter, Scene};
 use crate::filters::Decoded;
 use crate::syntax::object::{Dict, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
@@ -107,6 +109,7 @@ pub struct PdfDocument<'a> {
     pages: Vec<PageSpec>,
     shared_contents: HashMap<ObjectRef, SharedContent<'a>>,
     cached_content_bytes: usize,
+    limits: Limits,
 }
 
 #[derive(Debug, Default)]
@@ -176,6 +179,7 @@ impl<'a> PdfDocument<'a> {
             pages: tree.pages,
             shared_contents,
             cached_content_bytes: 0,
+            limits,
         })
     }
 
@@ -185,6 +189,55 @@ impl<'a> PdfDocument<'a> {
 
     pub fn pages(&self) -> &[PageSpec] {
         &self.pages
+    }
+
+    /// 解譯頁面內容並保留繪製順序與來源證據。
+    ///
+    /// # Errors
+    ///
+    /// 取消、內容錯誤、不支援、資源超限或頁面索引錯誤。
+    pub fn read_scene(&mut self, index: usize) -> std::result::Result<Scene, ReadError> {
+        let error = |code, object, offset| ReadError {
+            stage: Stage::Contents,
+            code,
+            page_index: Some(index),
+            object,
+            offset,
+            header: None,
+        };
+        let mut data = ManagedVec::new(&self.resolver.pool());
+        let mut spans = ManagedVec::new(&self.resolver.pool());
+        self.try_visit_page_contents(index, |object, _, bytes| {
+            if !bytes.is_empty() {
+                spans.push((data.len(), object))?;
+                let needed = data.len().checked_add(bytes.len()).ok_or(Error::Limit)?;
+                data.grow_to(needed, data.capacity().saturating_mul(2))?;
+                data.extend_from_slice(bytes)?;
+            }
+            Ok(())
+        })?;
+        let page = &self.pages[index];
+        let empty = Dict::new();
+        let resources = page
+            .resources
+            .as_ref()
+            .map(Resources::dict)
+            .transpose()
+            .map_err(|code| error(code, Some(page.object), None))?
+            .unwrap_or(&empty);
+        let page_number =
+            u32::try_from(index).map_err(|_| error(Error::Limit, Some(page.object), None))?;
+        let mut interpreter = Interpreter::new(&mut self.resolver, self.limits, page_number);
+        interpreter
+            .read(&data, &spans, resources, page.geometry)
+            .map_err(|code| {
+                let (object, offset) = interpreter
+                    .current
+                    .map_or((page.object, None), |(object, offset)| {
+                        (object, Some(offset))
+                    });
+                error(code, Some(object), offset)
+            })
     }
 
     /// 本文件受管緩衝區的目前用量、峰值與上限，包含物件與共用內容串流快取。

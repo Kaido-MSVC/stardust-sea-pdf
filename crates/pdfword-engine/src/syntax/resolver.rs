@@ -254,6 +254,14 @@ impl<'a> Resolver<'a> {
         self.pool.usage()
     }
 
+    pub(crate) fn pool(&self) -> Rc<BufferPool> {
+        Rc::clone(&self.pool)
+    }
+
+    pub(crate) fn cancel_flag(&self) -> &'a AtomicBool {
+        self.meter.cancel
+    }
+
     pub(crate) fn check_cancel(&self) -> Result<()> {
         cancelled(self.meter.cancel)
     }

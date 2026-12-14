@@ -3,8 +3,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod buffers;
+pub mod content;
 pub mod document;
 mod filters;
+mod font;
 pub mod syntax;
 
 pub use buffers::{BufferUsage, MAX_MANAGED_BYTES};
@@ -90,6 +92,7 @@ pub struct Source {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mapping {
     ToUnicode,
+    ActualText,
     Encoding,
     Generated,
     Unknown,
