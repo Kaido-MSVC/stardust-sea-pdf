@@ -4,7 +4,7 @@
 
 ## P2 啟動與判定
 
-**P2 NO-GO。** 已完成開發前基線查核及實作與驗收清單。正式規格指定的 RawPage、相容版面與 DOCX writer 尚未納入本工作區。v1.0.0 參考 writer 的 `docx-rs 0.4.22` 依賴 `zip 8.6.0`，後者最低要求 Rust 1.88。原相容投影也直接使用最低要求 Rust 1.88 的 `image 0.25.10`。應用層的移植範圍與相容寫出方案待架構複審。 [P2 分析與驗收紀錄](P2-ACCEPTANCE.md)
+**架構 GO，P2 實作 GO，P2 功能 NO-GO。** e99bc0c 所列的相容寫出問題已由 [ADR-001](ADR-001.md) 解決。全工作區維持 Rust 1.85.0，在應用層保留版面與表格演算法，採 quick-xml 0.41.0、rawzip 0.5.3 寫出。最小合成原型通過 Windows MSRV 建置、封裝及指定表格屬性核對。完整六檔轉換和候選版安全驗收待實作。 [複審報告](P2-ARCHITECTURE.md) · [分階段計畫](P2-ACCEPTANCE.md)
 
 本次以固定鎖定檔離線建置 `93906dd`，重新確認六份基準 PDF 的 SHA-256、版本、`startxref` 與頁數。既有 `--inspect` 讀取共 10 頁，離開碼均為 0。DOCX 轉換、欄位比對及 P2 安全驗收尚待執行。
 
@@ -155,4 +155,4 @@ P1 核准後，從 `PdfDocument::visit_page_contents` 逐頁接入 OPS-01，在�
 - 依實際需求決定預測器是否加入整位元組快速路徑。
 - 視需要在官方支援的 Linux 上做較長時間的模糊測試。
 
-下次建置時，`target` 會重新產生。
+本次探針共用 `target`，候選版本與雜湊見 [建置明細](P2-BUILD-MATRIX.md)。

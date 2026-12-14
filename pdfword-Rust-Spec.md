@@ -33,7 +33,7 @@
 
 **入口選擇**　預設 DOCX 使用 Compatibility → compatibility::project → layout → writer。結構 DOCX 與 ODT 使用 Original → analyzer → native::eligible → native。版面證據不足時沿用 convert.rs 的相容決策。不得重新開檔或重置硬限制以取得成功。若需重播，沿用同一文件預算。保留現有批次取消和 output::commit 的單次提交。
 
-**2026-12-15 P2 基線查核**　Stardust Sea PDF 的根套件目前只有探查 CLI。上段的 `RawPage`、相容投影、版面與 writer 位於唯讀參考專案。參考版相依的最低 Rust 版本與本工作區的 MSRV 1.85.0 有衝突。待架構複審確認應用層移植範圍及寫出方案，詳見 [P2 分析與驗收紀錄](P2-ACCEPTANCE.md)。本節的介面方向及 §07 驗收門檻繼續適用。
+**2026-12-15 P2 正式決策**　依 [ADR-001](ADR-001.md)，在根套件補齊目前缺少的應用模組。參考版只作唯讀移植來源。全工作區 Rust 2024、MSRV 1.85.0。核心維持獨立，輸出格式、字型替換、版面及檔案提交歸根套件。適用範圍與驗證依 [複審報告](P2-ARCHITECTURE.md)。
 
 ## 03　PDF 解析能力與里程碑
 
@@ -107,6 +107,8 @@ Scene 保留文字、路徑、圖像與狀態事件的共同繪製順序。RawPa
 | Cancelled 或磁碟寫入錯誤 | 取消或失敗，清理暫存。已完成文件不回滾。 |
 
 ## 06　依賴選型與驗證
+
+P2 相容寫出限定應用層使用 quick-xml 0.41.0、rawzip 0.5.3 及鎖定的 memchr 2.8.4，採 Stored。整合時比對單獨核心與全工作區的 flate2 功能樹，並驗證 ZIP 完成、輸出限額與取消。下表的圖片與重放項目留待後續階段另行選型。
 
 下表採本機 Cargo.lock 已出現的版本作為實驗起點。尚未確認所有 feature、授權與實際編譯路徑，禁止直接把整張表加入依賴。
 
