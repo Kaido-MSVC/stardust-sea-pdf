@@ -33,6 +33,8 @@
 
 **入口選擇**　預設 DOCX 使用 Compatibility → compatibility::project → layout → writer。結構 DOCX 與 ODT 使用 Original → analyzer → native::eligible → native。版面證據不足時沿用 convert.rs 的相容決策。不得重新開檔或重置硬限制以取得成功。若需重播，沿用同一文件預算。保留現有批次取消和 output::commit 的單次提交。
 
+**2026-12-15 P2 基線查核**　Stardust Sea PDF 的根套件目前只有探查 CLI。上段的 `RawPage`、相容投影、版面與 writer 位於唯讀參考專案。參考版相依的最低 Rust 版本與本工作區的 MSRV 1.85.0 有衝突。待架構複審確認應用層移植範圍及寫出方案，詳見 [P2 分析與驗收紀錄](P2-ACCEPTANCE.md)。本節的介面方向及 §07 驗收門檻繼續適用。
+
 ## 03　PDF 解析能力與里程碑
 
 | 編號 | 功能與必要行為 | 完成階段 |

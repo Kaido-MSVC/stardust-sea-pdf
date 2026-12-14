@@ -1,6 +1,12 @@
 # Stardust Sea PDF 開發進度
 
-更新日期 2026-12-13。Rust 2024 workspace 在 Windows x64 MSVC 開發，預設 Rust 1.100.1，宣告 MSRV 1.85.0。保留既有 BeautifulRust 共用 lints、`clippy.toml` 與自有程式碼的 `forbid(unsafe_code)`。
+更新日期 2026-12-15。Rust 2024 workspace 在 Windows x64 MSVC 開發，預設 Rust 1.100.1，宣告 MSRV 1.85.0。保留既有 BeautifulRust 共用 lints、`clippy.toml` 與自有程式碼的 `forbid(unsafe_code)`。
+
+## P2 啟動與判定
+
+**P2 NO-GO。** 已完成開發前基線查核及實作與驗收清單。正式規格指定的 RawPage、相容版面與 DOCX writer 尚未納入本工作區。v1.0.0 參考 writer 的 `docx-rs 0.4.22` 依賴 `zip 8.6.0`，後者最低要求 Rust 1.88。原相容投影也直接使用最低要求 Rust 1.88 的 `image 0.25.10`。應用層的移植範圍與相容寫出方案待架構複審。 [P2 分析與驗收紀錄](P2-ACCEPTANCE.md)
+
+本次以固定鎖定檔離線建置 `93906dd`，重新確認六份基準 PDF 的 SHA-256、版本、`startxref` 與頁數。既有 `--inspect` 讀取共 10 頁，離開碼均為 0。DOCX 轉換、欄位比對及 P2 安全驗收尚待執行。
 
 ## 安全驗收政策與 P1 判定
 
@@ -51,6 +57,8 @@
 - 新增唯一直接第三方依賴 `flate2 =1.1.10`，僅啟用 Rust 後端，支援分塊 zlib 解壓與結尾檢查。傳遞依賴由 Cargo.lock 固定。以 `cargo tree` 的 features 和 normal,build 檢視、`cargo metadata --locked`、本機套件來源與建置輸出核對。無 Cargo `links`。唯一傳遞 build.rs 來自 crc32fast，查詢 Rust 版本並輸出 cfg，無原生連結指令。檢視 flate2 的原生後端 feature 條件及依賴 SIMD 使用的 CPU feature 分派。未執行傳遞套件全面記憶體安全稽核。著作權與授權條文見 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
 ## 正式 Quick 稽核歷史紀錄
+
+本節的 P1 NO-GO 為 2026-12-12 當時的判定。2026-12-13 的最終驗收以 `b924744` 的 Windows 與 Ubuntu 證據及 `93906dd` 驗收提交取代該階段判定。正式 Quick 保留未完成紀錄。
 
 舊政策下，P1 因唯讀委派自我檢查、漏洞挖掘、候選獨立驗證與最終覆蓋檢查未完成而維持 NO-GO。當時 Codex CLI 已登入，唯讀委派自我檢查仍未執行。run-2 的 9 筆覆蓋單元均為 `deferred`，漏洞挖掘 0 輪、最終覆蓋檢查 0 次。一般防禦性審查、複查及短時間模糊測試均在可寫入的工作區進行，正式 Quick 的狀態維持未完成。run-2 的標的是 `02845ec`，日後若選擇對新版執行正式 Quick，須更新稽核標的與覆蓋帳本。
 
