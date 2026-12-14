@@ -4,6 +4,8 @@
 
 ## P2 啟動與判定
 
+**P2-4 Windows 寫出通過。** `pdfword-cli --convert <PDF> <DOCX>` 使用 ADR-001 的鎖定相依與 Stored 封裝。先寫出房屋稅空白書表，再寫出其餘五份。六份皆通過 ZIP CRC、XML 及部件檢查。Word 16.0 實際開啟、插入驗收文字、另存及重開，保留表格數。完整內容核對、LibreOffice Writer 和 Ubuntu 離線驗收仍待完成。
+
 **P2-3 基準版面通過。** 已從唯讀 v1.0.0 參考版移植相容投影及版面規則。六份 PDF 分析共 10 頁，表格數依序為 1、3、3、1、3、0，與歷史基準相符。字形索引保留來源群組，兩種座標檢視以非零框、旋轉與 UserUnit=2 驗證。全工作區 88 項測試通過。
 
 **P2-2 基準解譯通過。** `PdfDocument::read_scene` 產生依繪製順序排列的文字與路徑、來源定位及矩形裁切，支援基準所用字型／CMap、ActualText 與巢狀 Form 的區域狀態。Windows MSRV 通過 51 項，嚴格 Clippy 通過，六份基準 PDF 共 10 頁均產生 Scene。 [實作證據](P2-ACCEPTANCE.md)

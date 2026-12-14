@@ -4,21 +4,27 @@
 use std::env;
 use std::fs::File;
 use std::io::{self, Read};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 use pdfword_engine::document::PdfDocument;
 use pdfword_engine::{Limits, MAX_INPUT_BYTES};
 
-const USAGE: &str = "用法：pdfword-cli --inspect <PDF 路徑>";
+const USAGE: &str =
+    "用法：pdfword-cli --inspect <PDF 路徑>\n      pdfword-cli --convert <PDF 路徑> <DOCX 路徑>";
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    let (Some(command), Some(path), None) = (args.next(), args.next(), args.next()) else {
+    let (Some(command), Some(path), output, None) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    if command != "--inspect" {
+    if !((command == "--inspect" && output.is_none())
+        || (command == "--convert" && output.is_some()))
+    {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
@@ -36,6 +42,19 @@ fn main() -> ExitCode {
     }
 
     let cancel = AtomicBool::new(false);
+    if let Some(output) = output {
+        let result = pdfword::convert::prepare(&input, &cancel).and_then(|(pages, size)| {
+            pdfword::output::commit_docx(Path::new(&output), &pages, size, &cancel)
+                .map_err(|error| format!("無法提交 DOCX（{}）", error.kind()))
+        });
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match PdfDocument::open(&input, Limits::default(), &cancel) {
         Ok(mut document) => {
             let count = document.pages().len();

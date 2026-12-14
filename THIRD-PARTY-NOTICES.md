@@ -1,6 +1,7 @@
 # Third-party notices
 
 The PDF reader uses flate2's Rust backend for bounded zlib decompression.
+The application uses quick-xml and rawzip to write compatible DOCX files.
 The versions below are locked for the Windows x64 MSVC workspace. The
 copyright notices come from the licenses shipped with those crate versions.
 
@@ -24,6 +25,15 @@ Copyright (c) 2017-2024 oyvindln
 
 simd-adler32 0.3.10
 Copyright (c) [2021] [Marvin Countryman]
+
+quick-xml 0.41.0
+Copyright (c) 2016 Johann Tuffe
+
+memchr 2.8.4 (MIT option)
+Copyright (c) 2015 Andrew Gallant
+
+rawzip 0.5.3
+The crate's LICENSE.txt supplies the MIT grant below without a copyright line.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 associated documentation files (the "Software"), to deal in the Software without restriction, including

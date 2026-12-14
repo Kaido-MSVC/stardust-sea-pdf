@@ -6,4 +6,6 @@ pub mod extract;
 pub mod fonts;
 pub mod layout;
 pub mod model;
+pub mod output;
 pub mod raw_page;
+pub mod writer;
