@@ -1,0 +1,332 @@
+//! 將 Scene 投影為 PDF 原始檢視或相容顯示檢視。
+
+use pdfword_engine::content::{Event, FillRule as SceneFill, Path, PathSegment, Scene, Text};
+use pdfword_engine::{Error, Geometry, Mapping, Request, Result, Rotation};
+
+use crate::model::Rect;
+use crate::raw_page::{
+    FillRule, PathPoint, PathPointKind, RawGlyph, RawPage, RawPath, Rgba, SourceGroup, TextPaint,
+};
+
+struct Projection {
+    geometry: Geometry,
+    view: Request,
+    height: f32,
+}
+
+impl Projection {
+    fn point(&self, point: [f64; 2]) -> Result<(f32, f32)> {
+        match self.view {
+            Request::Original => Ok((
+                coord(point[0] * self.geometry.unit)?,
+                coord(point[1] * self.geometry.unit)?,
+            )),
+            Request::Compatibility => {
+                let [x, y] = self.geometry.display(point)?;
+                Ok((coord(x)?, coord(f64::from(self.height) - y)?))
+            }
+        }
+    }
+
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "座標依規格以左右上下及 XY 表示"
+    )]
+    fn rect(&self, [l, b, r, t]: [f64; 4]) -> Result<Rect> {
+        let mut output = Rect::new(f32::MAX, f32::MAX, f32::MAX, f32::MAX);
+        for (i, point) in [[l, b], [r, b], [r, t], [l, t]].into_iter().enumerate() {
+            let (x, y) = self.point(point)?;
+            let point = Rect::new(x, y, x, y);
+            output = if i == 0 { point } else { output.union(&point) };
+        }
+        Ok(output)
+    }
+}
+
+/// 將 Scene 的繪製證據轉為版面輸入。原始檢視保留 PDF 軸向，相容檢視套用頁面旋轉。
+///
+/// # Errors
+///
+/// 缺少字碼對照、度量或有效座標時停止。
+#[expect(
+    clippy::many_single_char_names,
+    reason = "座標依規格以左右上下及 XY 表示"
+)]
+pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
+    let g = scene.geometry;
+    let [l, b, r, t] = g.visible;
+    let size = [(r - l) * g.unit, (t - b) * g.unit];
+    let rotated = matches!(view, Request::Compatibility)
+        && matches!(g.rotation, Rotation::R90 | Rotation::R270);
+    let [width, height] = if rotated {
+        [coord(size[1])?, coord(size[0])?]
+    } else {
+        [coord(size[0])?, coord(size[1])?]
+    };
+    let projection = Projection {
+        geometry: g,
+        view,
+        height,
+    };
+    let mut page = RawPage {
+        width,
+        height,
+        glyphs: Vec::new(),
+        paths: Vec::new(),
+        source_map: Vec::new(),
+    };
+    for event in &scene.events {
+        match event {
+            Event::Text(text) => append_text(&projection, text, &mut page)?,
+            Event::Path(path) => {
+                if let Some(path) = project_path(&projection, path)? {
+                    append(&mut page.paths, path)?;
+                }
+            }
+        }
+    }
+    Ok(page)
+}
+
+fn append<T>(items: &mut Vec<T>, value: T) -> Result<()> {
+    items.try_reserve(1).map_err(|_| Error::Limit)?;
+    items.push(value);
+    Ok(())
+}
+
+fn collect_bounds(bounds: Rect, clip: Option<Rect>) -> Option<Rect> {
+    let Some(clip) = clip else {
+        return Some(bounds);
+    };
+    let (l, b, r, t) = (
+        bounds.x0.max(clip.x0),
+        bounds.y0.max(clip.y0),
+        bounds.x1.min(clip.x1),
+        bounds.y1.min(clip.y1),
+    );
+    (l <= r && b <= t).then(|| Rect::new(l, b, r, t))
+}
+
+fn append_text(proj: &Projection, text: &Text, page: &mut RawPage) -> Result<()> {
+    if text.mode == 3 {
+        return Ok(());
+    }
+    if text.cluster.mapping == Mapping::Unknown {
+        return Err(Error::Unsupported);
+    }
+    let raw_bounds = text.bounds.ok_or(Error::Unsupported)?;
+    let bounds = proj.rect(raw_bounds)?;
+    let clip = text.clip.map(|r| proj.rect(r)).transpose()?;
+    let Some(visible) = collect_bounds(bounds, clip) else {
+        return Ok(());
+    };
+    let count = text.cluster.text.chars().count();
+    if count == 0 {
+        return Ok(());
+    }
+    if page.glyphs.len() + count > 1_000_000 {
+        return Err(Error::Limit);
+    }
+    let origin = proj.point(text.origin)?;
+    let font_name = String::from_utf8_lossy(text.font.as_ref());
+    let size = coord(text.font_size * proj.geometry.unit)?;
+    let source = text.cluster.source.ok_or(Error::Malformed)?;
+    let paint = match text.mode {
+        0 => TextPaint::Fill,
+        1 => TextPaint::Stroke,
+        2 => TextPaint::FillStroke,
+        _ => return Err(Error::Unsupported),
+    };
+    let color = Some(rgba(if paint == TextPaint::Stroke {
+        text.stroke
+    } else {
+        text.fill
+    }));
+    let first = page.glyphs.len();
+    let base_count = text
+        .cluster
+        .text
+        .chars()
+        .filter(|&ch| !combining(ch))
+        .count()
+        .max(1);
+    let divisor = f32::from(u16::try_from(base_count).map_err(|_| Error::Limit)?);
+    let step = bounds.width() / divisor;
+    let mut left = bounds.x0;
+    for ch in text.cluster.text.chars() {
+        let no_advance = combining(ch);
+        let right = if no_advance { left } else { left + step };
+        let cell = if count == 1 {
+            visible
+        } else {
+            Rect::new(left, bounds.y0, right, bounds.y1)
+        };
+        let glyph = RawGlyph {
+            index: page.glyphs.len(),
+            ch,
+            generated: Some(false),
+            loose_bounds: Some(cell),
+            origin: Some((if count == 1 { origin.0 } else { left }, origin.1)),
+            font_name: font_name.clone().into_owned(),
+            font_size: size,
+            font_weight: None,
+            bold_flag: false,
+            italic_flag: false,
+            paint: Some(paint),
+            fill: color,
+        };
+        append(&mut page.glyphs, glyph)?;
+        left = right;
+    }
+    append(
+        &mut page.source_map,
+        SourceGroup {
+            source,
+            glyph_start: first,
+            glyph_end: page.glyphs.len(),
+            bounds,
+            advance_pt: text.cluster.advance_pt * proj.geometry.unit,
+            estimated: count > 1,
+        },
+    )
+}
+
+fn combining(ch: char) -> bool {
+    matches!(ch,'\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+}
+
+fn project_path(proj: &Projection, path: &Path) -> Result<Option<RawPath>> {
+    let mut points: Vec<PathPoint> = Vec::new();
+    let mut bbox = None::<Rect>;
+    let clip = path.clip.map(|r| proj.rect(r)).transpose()?;
+    let emit = |points: &mut Vec<PathPoint>, bbox: &mut Option<Rect>, kind, point| {
+        let (x, y) = proj.point(point)?;
+        let rect = Rect::new(x, y, x, y);
+        *bbox = Some(bbox.map_or(rect, |previous| previous.union(&rect)));
+        append(
+            points,
+            PathPoint {
+                kind,
+                point: (x, y),
+                closes_subpath: false,
+            },
+        )
+    };
+    for &segment in &path.segments {
+        match segment {
+            PathSegment::Move(point) => emit(&mut points, &mut bbox, PathPointKind::Move, point)?,
+            PathSegment::Line(point) => emit(&mut points, &mut bbox, PathPointKind::Line, point)?,
+            PathSegment::Cubic(curve) => {
+                for point in curve {
+                    emit(&mut points, &mut bbox, PathPointKind::Bezier, point)?;
+                }
+            }
+            PathSegment::Close => {
+                // 先前已產生的最後一點標記閉合。
+                points.last_mut().ok_or(Error::Malformed)?.closes_subpath = true;
+            }
+        }
+    }
+    let Some(bounds) = bbox.and_then(|r| collect_bounds(r, clip)) else {
+        return Ok(None);
+    };
+    let fill_rule = path.fill.map(|(_, rule)| match rule {
+        SceneFill::NonZero => FillRule::NonZero,
+        SceneFill::EvenOdd => FillRule::EvenOdd,
+    });
+    Ok(Some(RawPath {
+        bounds: Some(bounds),
+        points,
+        stroked: Some(path.stroke.is_some()),
+        fill_rule,
+        fill: path.fill.map(|(color, _)| rgba(color)),
+        stroke: path.stroke.map(rgba),
+    }))
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "座標先驗證有限與 f32 表示範圍"
+)]
+fn coord(value: f64) -> Result<f32> {
+    if value.is_finite() && value.abs() <= f64::from(f32::MAX) {
+        Ok(value as f32)
+    } else {
+        Err(Error::InvalidGeometry)
+    }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "色彩已限制至 0 至 255"
+)]
+fn rgba([r, g, b]: [f64; 3]) -> Rgba {
+    let rgb = [r, g, b].map(|channel| (channel.clamp(0., 1.) * 255.).round() as u8);
+    [rgb[0], rgb[1], rgb[2], 255]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projections_apply_user_unit_once_and_keep_source_group() {
+        use pdfword_engine::content::Matrix;
+        use pdfword_engine::{Cluster, Source};
+        let geometry = Geometry {
+            visible: [10., 20., 110., 220.],
+            unit: 2.,
+            rotation: Rotation::R90,
+        };
+        let source = Source {
+            page: 0,
+            object: 2,
+            generation: 0,
+            invocation: 0,
+            op: 7,
+            offset: 40,
+        };
+        let text = Text {
+            cluster: Cluster {
+                source: Some(source),
+                code: vec![1],
+                cid: None,
+                text: "fi".into(),
+                mapping: Mapping::ToUnicode,
+                advance_pt: 6.,
+            },
+            font: std::rc::Rc::from(b"Test".as_slice()),
+            transform: Matrix([1., 0., 0., 1., 0., 0.]),
+            font_size: 10.,
+            bounds: Some([20., 29., 26., 39.]),
+            origin: [20., 30.],
+            mode: 0,
+            fill: [0.; 3],
+            stroke: [0.; 3],
+            clip: Some(geometry.visible),
+        };
+        let scene = Scene {
+            geometry,
+            events: vec![Event::Text(text)],
+        };
+        let original = project(&scene, Request::Original).expect("來源檢視可建立");
+        let display = project(&scene, Request::Compatibility).expect("相容檢視可建立");
+        assert_eq!(original.source_map[0].bounds, Rect::new(40., 58., 52., 78.));
+        assert_eq!(
+            display.source_map[0].bounds,
+            Rect::new(18., 168., 38., 180.)
+        );
+        assert_eq!(
+            (
+                display.source_map[0].glyph_start,
+                display.source_map[0].glyph_end
+            ),
+            (0, 2)
+        );
+        assert_eq!(display.source_map[0].source, source);
+        assert!((display.source_map[0].advance_pt - 12.).abs() < f64::EPSILON);
+    }
+}

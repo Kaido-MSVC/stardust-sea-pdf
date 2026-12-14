@@ -4,6 +4,8 @@
 
 ## 後續 Codex 實作順序
 
+P2-3 相容版面以 `cargo run --offline --locked --example verify_layout -- D:/projects/pdfword/pdf-test` 通過 6/6、10 頁，表格數符合歷史基準。原版版面合成測例覆蓋欄位、格位、表格合併與閱讀次序，另驗證兩種座標及來源群組。完整人工關鍵欄位與 Word／Writer 編輯驗收仍屬 P2-5。
+
 P2-2 Windows 基準解譯通過。新增跨串流 TJ、非 BMP、連字、來源、路徑順序與 Form 配額、循環及狀態恢復整合測試。Rust 1.85.0 離線測試 51 項通過，嚴格 Clippy 通過。`cargo run --offline --locked -p pdfword-engine --example verify_scene -- D:/projects/pdfword/pdf-test` 實際解譯 6/6、10 頁。各頁文字群組依序為 457、797、746、750、746、1,221、946、1,740、713、1,136，無缺映射及缺字框。此結果只涵蓋基準 Scene 和合成測例。非矩形裁切、垂直書寫、未支援的預定義 CMap 及進階字型仍由解譯器明確回報；差異字名支援常用與 Unicode 命名。P2-3 尚需驗證閱讀順序、可見性及表格。
 
 P2-1 Windows 回歸通過。49 項含既有 46 項及共用串流、前瞻計數、可失敗走訪三項新測試。兩個工具鏈均使用 `cargo test --workspace --offline --locked`（MSRV 以 `cargo +1.85.0` 執行）。`cargo clippy --workspace --all-targets --all-features --offline --locked -- -D warnings` 通過。P1 CLI 讀取證據以 `scripts/verify-p1.ps1` 核對六份實檔的雜湊、版本、startxref 及共 10 頁。P2-5 的 Ubuntu 及 DOCX 驗收待執行。
