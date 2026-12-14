@@ -4,6 +4,10 @@
 
 ## P2 啟動與判定
 
+**依使用者指示暫停於 P2-5。** 已停止本機 Ubuntu 測試虛擬機器，尚無此候選的 Ubuntu 測試結果。程式提交截至 `cf12aa6`，複審與待驗證清單見 [暫停進度報告](P2-REVIEW-FINAL.md)。
+
+**P2-5 NO-GO，DOCX 封裝待複審。** Word 16.0 通過六份正式候選的編輯重開，LibreOffice Writer 26.8.3.1 無法載入 rawzip 0.5.3 產生的 Stored 串流封裝。相同 XML 改為 Deflate 診斷封裝後，Writer 通過 6/6。依 ADR-001 暫停封裝變更，保留原驗收標準。 [候選驗收與複審](P2-REVIEW-FINAL.md)
+
 **P2-4 Windows 寫出通過。** `pdfword-cli --convert <PDF> <DOCX>` 使用 ADR-001 的鎖定相依與 Stored 封裝。先寫出房屋稅空白書表，再寫出其餘五份。六份皆通過 ZIP CRC、XML 及部件檢查。Word 16.0 實際開啟、插入驗收文字、另存及重開，保留表格數。完整內容核對、LibreOffice Writer 和 Ubuntu 離線驗收仍待完成。
 
 **P2-3 基準版面通過。** 已從唯讀 v1.0.0 參考版移植相容投影及版面規則。六份 PDF 分析共 10 頁，表格數依序為 1、3、3、1、3、0，與歷史基準相符。字形索引保留來源群組，兩種座標檢視以非零框、旋轉與 UserUnit=2 驗證。全工作區 88 項測試通過。
