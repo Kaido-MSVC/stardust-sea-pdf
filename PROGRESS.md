@@ -1,5 +1,17 @@
 # Stardust Sea PDF 開發進度
 
+## P3-0 相依預檢與架構複審
+
+2026-12-16 從 `9a5235b` 啟動 P3。P1、P2 維持 PASS／GO，正式 P2 產品提交為 `9b18f85`。逐筆核對 P2 證據 108/108 相符。
+
+**P3-0 待 Astra 複審，P3 NO-GO。** Windows MSVC Rust 1.85.0 鎖定離線建置通過五個分開的候選原型。規格 §06 所述的 `image 0.25.10` 實際要求 Rust 1.88.0。直接使用 `png 0.18.1` 配合 `flate2 1.1.10` 通過透明 RGBA8 往返測試。`zune-jpeg 0.5.15` 的尺寸選項拒絕超限來源，已用合成樣本驗證 `jpeg-decoder 0.3.2` 的解碼縮放作為待複審備案。P3 產品功能尚未開工。
+
+本輪 RustSec 資料記錄 `ttf-parser 0.25.1` 已停止維護。Windows 的 Fontations 裸 CFF1 原型已成功取得輪廓與字寬。
+
+沿用 P2 QEMU 快照在 Ubuntu 24.04.5 x64 Rust 1.85.0 離線重驗，五個候選原型建置通過，`image 0.25.10` 的 MSRV 衝突結果一致。六份鎖定檔雜湊相符，客體正常關機。
+
+[P3 驗收條件](P3-ACCEPTANCE.md) · [Astra 架構複審需求](P3-ARCHITECTURE-REVIEW.md) · [P3 階段報告](P3-FINAL-REPORT.md)
+
 ## P2 清理與 P3 開發前交接
 
 P1、P2 維持 PASS／GO。正式受測產品提交為 `9b18f85`。已將正式 CLI、六份 DOCX、Office 另存副本與原始驗收證據移存至本機 `acceptance-evidence/p2` 並核對 SHA-256。清理後 D 槽可用空間增加 4,824,567,808 位元組（4.493229 GiB），QEMU 離線環境保留。P3 尚未啟動。 [清理與交接報告](P2-CLEANUP-REPORT.md)

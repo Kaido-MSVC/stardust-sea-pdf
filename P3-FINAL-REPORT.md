@@ -1,0 +1,21 @@
+# Stardust Sea PDF P3 階段報告
+
+## 截至 2026-12-16 的判定
+
+**P3 NO-GO，停在 P3-0 架構複審。** Rust 1.85.0 實際拒絕規格 §06 提及的 `image 0.25.10`。另以合成影像確認原候選的長邊限制不能達成歷史相容流程的解碼縮放。字型原首選 `ttf-parser` 已停止維護。Astra 須確認 PNG 直接編碼、JPEG 縮放與嵌入字型選型。 [架構複審需求](P3-ARCHITECTURE-REVIEW.md)
+
+開發起點為 `9a5235b`，P1、P2 維持 PASS／GO。P2 正式受測提交 `9b18f85` 的 108 份保留證據逐筆通過大小與 SHA-256 核對。此輪只新增驗收與架構紀錄及本機最小實驗。產品原始碼、Cargo.lock、ADR-001、第三方聲明及正式 P2 成品保持原樣。
+
+## 已取得的證據
+
+- Windows x64 MSVC Rust 1.85.0。五個獨立候選原型通過鎖定離線建置，`image 0.25.10` 被 MSRV 門檻拒絕。PNG 搭配既有 flate2 版本通過一項透明像素往返測試，另兩項 JPEG 對照測試證明原候選拒絕超長來源及備案可縮放解碼。
+- Ubuntu 24.04.5 x64 Rust 1.85.0。沿用 P2 QEMU 快照，補入 GCC 路徑後離線建置五個原型均通過，`image 0.25.10` 因相同 MSRV 限制遭拒。六份鎖定檔雜湊與主機一致，客體正常關機。
+- Fontations 的裸 CFF1 與 TrueType 測試各通過一項，取得預期輪廓與字寬。tiny-skia 的裁切交集及預乘 alpha 像素測試通過一項。
+- cargo-audit 0.22.2 使用本輪更新的 RustSec 快照 `e6a4960f44887d97ef7978baf51dbfcb12c89ef2`，產品鎖定檔和受測原型的漏洞計數均為 0。開啟 `--deny warnings` 後，產品與 Fontations 原型通過，`ttf-parser 0.25.1` 因停止維護警告 `RUSTSEC-2026-0192` 離開 1。
+- 原始鎖定檔、功能圖、稽核 JSON 及輸出日誌留在本機 `target/p3-preflight`。
+
+## 待完成
+
+P3-1 至 P3-6 尚未驗收，範圍及門檻見 [P3-ACCEPTANCE.md](P3-ACCEPTANCE.md)。P3 沒有正式候選產品或候選雜湊。實際文件重轉、Office 圖片編輯、P3 路徑防禦性審查、cargo-fuzz／ASan 及正式產品跨平台回歸均待候選。Cloudflare Full Audit 的指定 profile 為 `quick`，尚未啟動，漏洞挖掘 0 輪，最終覆蓋檢查 0 次，無 P3 正式稽核覆蓋或確認漏洞紀錄。
+
+所有工作留在本機，未推送、發布或啟動 P4。唯讀參考專案僅用於歷史對照。
