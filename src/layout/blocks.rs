@@ -233,6 +233,149 @@ mod tests {
         build_lines(&refs)
     }
 
+    #[derive(Clone, Copy)]
+    enum Region {
+        Column,
+        Cell,
+    }
+
+    fn field_text(parts: &[(&str, f32, f32, f32)], region: Region) -> String {
+        let glyphs: Vec<_> = parts
+            .iter()
+            .flat_map(|&(s, x, y, h)| glyphs_at(s, x, y, h))
+            .collect();
+        let refs: Vec<_> = glyphs.iter().collect();
+        let lines = if matches!(region, Region::Cell) {
+            super::super::lines::cell_lines(&refs)
+        } else {
+            let lines = super::super::lines::column_lines(&refs);
+            super::super::fields::group(&lines, super::super::fields::COLUMN_LEADING)
+                .unwrap_or(lines)
+        };
+        paragraphs(&lines, Rect::new(0., 0., 400., 200.), 10.)
+            .iter()
+            .map(Paragraph::text)
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    #[test]
+    fn staggered_address_keeps_prefix_before_stacked_choices() {
+        let text = field_text(
+            &[
+                ("甲地", 10., 84., 11.),
+                ("區", 42., 78., 10.),
+                ("鎮", 42., 91., 10.),
+                ("乙路", 85., 78., 10.),
+                ("街", 85., 91., 10.),
+                ("十號", 140., 84., 10.),
+            ],
+            Region::Column,
+        );
+        assert_eq!(text, "甲地\t區\t鎮\t乙路\t街\t十號");
+    }
+
+    #[test]
+    fn mixed_columns_keep_continuation_between_neighbors() {
+        let text = field_text(
+            &[
+                ("甲類", 10., 60., 12.),
+                ("Type A", 10., 72., 10.),
+                ("乙類", 10., 89., 12.),
+                ("Type B", 10., 101., 10.),
+                ("期間", 48., 65., 12.),
+                ("for six", 48., 77., 10.),
+                ("weeks", 48., 89., 10.),
+                ("代理人", 90., 65., 11.),
+                ("Agent", 90., 77., 10.),
+            ],
+            Region::Cell,
+        );
+        assert_eq!(
+            text,
+            "甲類\tType A\t乙類\tType B\t期間\tfor six weeks\t代理人\tAgent"
+        );
+    }
+
+    #[test]
+    fn centered_value_precedes_stacked_fields_even_if_painted_last() {
+        let text = field_text(
+            &[
+                ("寄送", 10., 60., 10.),
+                ("聯絡", 10., 72., 10.),
+                ("市", 90., 60., 10.),
+                ("縣", 90., 72., 10.),
+                ("南路", 130., 60., 10.),
+                ("巷", 130., 72., 10.),
+                ("甲城", 50., 66., 10.),
+            ],
+            Region::Column,
+        );
+        assert_eq!(text, "寄送\t聯絡\t甲城\t市\t縣\t南路\t巷");
+    }
+
+    #[test]
+    fn stacked_choices_do_not_enclose_an_adjacent_value() {
+        let text = field_text(
+            &[
+                ("甲", 10., 70., 10.),
+                ("上", 45., 64., 10.),
+                ("下", 45., 76., 10.),
+                ("數值", 85., 70., 10.),
+            ],
+            Region::Cell,
+        );
+        assert_eq!(text, "甲\t上\t下\t數值");
+    }
+
+    #[test]
+    fn overlapping_short_slots_keep_suffix_after_number() {
+        let text = field_text(
+            &[
+                ("甲", 5., 60., 10.),
+                ("乙", 5., 72., 10.),
+                ("北", 38., 66., 10.),
+                ("丙路三段", 65., 60., 10.),
+                ("樓", 130., 60., 10.),
+                ("村", 65., 72., 10.),
+                ("巷789號室", 95., 72., 10.),
+            ],
+            Region::Column,
+        );
+        assert_eq!(text, "甲\t乙\t北\t丙路三段\t村\t巷789號室\t樓");
+    }
+
+    #[test]
+    fn parallel_labels_and_values_remain_paired_inside_a_band() {
+        let text = field_text(
+            &[
+                ("項", 5., 66., 10.),
+                ("First", 30., 60., 10.),
+                ("Second", 30., 72., 10.),
+                ("甲方姓名", 90., 60., 10.),
+                ("乙方姓名", 90., 72., 10.),
+                ("A", 160., 60., 10.),
+                ("B", 160., 72., 10.),
+            ],
+            Region::Cell,
+        );
+        assert_eq!(text, "項\tFirst\tSecond\t甲方姓名\tA\t乙方姓名\tB");
+    }
+
+    #[test]
+    fn aligned_pairs_stay_in_row_order() {
+        let text = field_text(
+            &[
+                ("A", 10., 40., 10.),
+                ("1", 70., 40., 10.),
+                ("B", 10., 53., 10.),
+                ("2", 70., 53., 10.),
+            ],
+            Region::Column,
+        );
+        assert_eq!(text.replace(['|', '\t', ' '], ""), "A1B2");
+    }
+
     #[test]
     fn wrapped_lines_join_into_one_paragraph() {
         // 欄寬 50..250；字寬 5pt。前兩行填滿欄寬，第三行較短

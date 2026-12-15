@@ -2,6 +2,7 @@
 
 pub mod blocks;
 pub mod columns;
+mod fields;
 pub mod figures;
 pub mod lines;
 pub mod tables;
@@ -160,7 +161,7 @@ pub fn analyze_with<S: std::hash::BuildHasher>(
 
     let mut contents: Vec<Content> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
-    for l in lines::build_lines(&free) {
+    for l in lines::column_lines(&free) {
         // 頁首/頁尾的頁碼與重複文字在流式文件中沒有意義
         if in_edge_zone(&l.bbox, page.height) {
             let text = l.text();
@@ -270,7 +271,8 @@ pub fn analyze_with<S: std::hash::BuildHasher>(
         };
         let top = pending[0].bbox.y0;
         let bottom = last.bbox.y1;
-        let mut ps = blocks::paragraphs(pending, col, body_size);
+        let grouped = fields::group(pending, fields::COLUMN_LEADING);
+        let mut ps = blocks::paragraphs(grouped.as_deref().unwrap_or(pending), col, body_size);
         if let (Some(first), Some(b)) = (ps.first_mut(), *prev_bottom) {
             // 換欄時（新內容在上一段之上）用一般段距
             first.space_before = if top < b {
@@ -373,7 +375,7 @@ fn build_table(
             .copied()
             .filter(|g| rect.contains_point(g.bbox.cx(), g.bbox.cy()))
             .collect();
-        let lines = lines::build_lines(&inside);
+        let lines = lines::cell_lines(&inside);
         let pad = Rect::new(rect.x0 + 2.0, rect.y0, rect.x1 - 2.0, rect.y1);
         let paragraphs = blocks::paragraphs(&lines, pad, body_size)
             .into_iter()

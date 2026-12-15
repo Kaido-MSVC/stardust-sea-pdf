@@ -39,6 +39,26 @@ pub fn is_cjk(c: char) -> bool {
 const SEGMENT_GAP: f32 = 1.8;
 
 pub fn build_lines(glyphs: &[&Glyph]) -> Vec<Line> {
+    segments(glyphs, Region::Plain)
+}
+
+#[derive(Clone, Copy)]
+enum Region {
+    Plain,
+    Column,
+    Cell,
+}
+
+pub(super) fn column_lines(glyphs: &[&Glyph]) -> Vec<Line> {
+    segments(glyphs, Region::Column)
+}
+
+/// 同格內仍可能有多欄。先保留窄間隔，僅在找到交錯欄群時採用。
+pub(super) fn cell_lines(glyphs: &[&Glyph]) -> Vec<Line> {
+    segments(glyphs, Region::Cell)
+}
+
+fn segments(glyphs: &[&Glyph], region: Region) -> Vec<Line> {
     let mut gs: Vec<&Glyph> = glyphs
         .iter()
         .copied()
@@ -71,16 +91,45 @@ pub fn build_lines(glyphs: &[&Glyph]) -> Vec<Line> {
         }
     }
 
-    let mut out = Vec::new();
-    for mut row in rows {
+    for row in &mut rows {
         row.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
+    }
+    if matches!(region, Region::Cell) && rows.len() >= 2 {
+        let fine = split_rows(&rows, region);
+        if let Some(grouped) = super::fields::group(&fine, super::fields::CELL_LEADING) {
+            return grouped;
+        }
+    }
+    let fallback = if matches!(region, Region::Column) {
+        region
+    } else {
+        Region::Plain
+    };
+    split_rows(&rows, fallback)
+}
+
+fn split_rows(rows: &[Vec<&Glyph>], region: Region) -> Vec<Line> {
+    let mut out = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
         let mut start = 0;
         for i in 1..=row.len() {
             let split = i == row.len() || {
                 let prev = row[i - 1];
                 let cur = row[i];
                 let size = prev.size.max(cur.size);
-                cur.bbox.x0 - prev.bbox.x1 > SEGMENT_GAP * size
+                let distance = cur.bbox.x0 - prev.bbox.x1;
+                distance > SEGMENT_GAP * size
+                    || match region {
+                        Region::Plain => false,
+                        Region::Column => {
+                            distance > 0.8 * size && is_cjk(cur.ch) && repeated_gap(rows, idx, cur)
+                        }
+                        Region::Cell => {
+                            distance > 0.45 * size
+                                && (!cur.space_before
+                                    || (cur.baseline - prev.baseline).abs() > 0.1 * size)
+                        }
+                    }
             };
             if split {
                 out.push(make_line(&row[start..i]));
@@ -89,6 +138,24 @@ pub fn build_lines(glyphs: &[&Glyph]) -> Vec<Line> {
         }
     }
     out
+}
+
+// 上下兩列可能夾有垂直置中的值。只查鄰近基線，對已排序的字形二分搜尋。
+fn repeated_gap(rows: &[Vec<&Glyph>], idx: usize, g: &Glyph) -> bool {
+    let tolerance = 0.2 * g.size;
+    (idx.saturating_sub(2)..(idx + 3).min(rows.len())).any(|j| {
+        let row = &rows[j];
+        if j == idx || (g.baseline - row[0].baseline).abs() > 1.8 * g.size {
+            return false;
+        }
+        let i = row.partition_point(|other| other.bbox.x0 < g.bbox.x0 - tolerance);
+        i > 0
+            && row.get(i).is_some_and(|other| {
+                other.bbox.x0 <= g.bbox.x0 + tolerance
+                    && is_cjk(other.ch)
+                    && other.bbox.x0 - row[i - 1].bbox.x1 > 0.8 * other.size
+            })
+    })
 }
 
 fn same_style(r: &Run, g: &Glyph) -> bool {
@@ -195,6 +262,19 @@ pub(crate) mod tests {
             cx += if ch == ' ' { size * 0.3 } else { w };
         }
         out
+    }
+
+    #[test]
+    fn neighboring_slots_can_have_a_centered_entry_between_their_baselines() {
+        let mut g = glyphs_at("甲", 80., 50., 10.);
+        g.extend(glyphs_at("樓", 100., 50., 10.));
+        g.extend(glyphs_at("乙", 20., 56., 10.));
+        g.extend(glyphs_at("號", 80., 63., 10.));
+        g.extend(glyphs_at("室", 100., 63., 10.));
+        let refs: Vec<_> = g.iter().collect();
+        let pieces: Vec<_> = column_lines(&refs).iter().map(Line::text).collect();
+        assert_eq!(pieces, ["甲", "樓", "乙", "號", "室"]);
+        assert_eq!(column_lines(&refs[..2]).len(), 1);
     }
 
     #[test]
