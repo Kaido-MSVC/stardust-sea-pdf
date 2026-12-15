@@ -199,7 +199,22 @@ pub fn analyze_with<S: std::hash::BuildHasher>(
         .map(|i| i.bbox)
         .reduce(|a, b| a.union(&b))
         .unwrap_or(page_rect);
-    let order = columns::reading_order(&items);
+    // 同一基線的中英文字框頂端可能不同。只調整排序鍵，保留原始版面座標。
+    let order = {
+        let mut keys = items.clone();
+        let mut previous = None;
+        for (key, content) in keys.iter_mut().zip(&contents) {
+            let Content::Line(line) = content else { break };
+            let (baseline, top) = previous.get_or_insert((line.baseline, line.bbox.y0));
+            if (*baseline - line.baseline).abs() < 0.01 {
+                key.bbox.y0 = *top;
+            } else {
+                *baseline = line.baseline;
+                *top = line.bbox.y0;
+            }
+        }
+        columns::reading_order(&keys)
+    };
 
     // 每個群組的範圍（作為對齊與縮排的參考欄寬）
     let mut group_box: HashMap<usize, Rect> = HashMap::new();
@@ -485,6 +500,25 @@ mod tests {
         for t in ["第一章", "12 apples", "Pages", "12345"] {
             assert!(!is_page_number(t), "{t}");
         }
+    }
+
+    #[test]
+    fn mixed_font_label_follows_baseline() {
+        let mut page = PageData {
+            width: 600.,
+            height: 800.,
+            ..Default::default()
+        };
+        page.glyphs.extend(glyphs_at("地", 50., 100., 10.));
+        page.glyphs.extend(glyphs_at("址 Address", 110., 100., 12.));
+        let layout = analyze(&page, 10.);
+        let Block::Paragraph(label) = &layout.blocks[0] else {
+            panic!("預期欄名")
+        };
+        assert_eq!(
+            label.text().split_whitespace().collect::<String>(),
+            "地址Address"
+        );
     }
 
     #[test]
