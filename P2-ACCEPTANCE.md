@@ -1,5 +1,11 @@
 # Stardust Sea PDF P2 架構分析與驗收紀錄
 
+## 2026-12-15 續驗結論
+
+**P2-5 NO-GO，P3 未放行。** 已解除先前的封裝阻塞。自 `952b8ab` 接續，`74c8278` 改用 Deflate，`17a100d` 修正基線順序，`0c0c6c7` 修正稅籍編號格線與欄名順序。六份正式輸出在 Word 和 Writer 均可編輯、另存與重開。兩份房屋稅表恢復 12 格。填寫範例的跨列地址與中英並列表單的閱讀順序尚未達標。詳見[最終驗收報告](P2-FINAL-REPORT.md)及[修訂決策](ADR-001.md)。
+
+## 以下為截至 952b8ab 的歷史紀錄
+
 2026-12-15，**架構 GO，P2 實作 GO，P2 功能 NO-GO。** [ADR-001](ADR-001.md) 取代 e99bc0c 的待複審判定。 [複審報告](P2-ARCHITECTURE.md) · [建置明細](P2-BUILD-MATRIX.md)
 
 P2-5 已發現 ADR-001 的 Stored 串流封裝與 LibreOffice Writer 26.8.3.1 發生實際相容問題。候選原檔的 Word 驗收通過，Writer 驗收失敗。變更封裝方式須先複審，對照檔結果保留為診斷。 [P2 正式候選驗收與 DOCX 封裝複審](P2-REVIEW-FINAL.md)

@@ -1,5 +1,11 @@
 # Stardust Sea PDF 開發進度
 
+## 2026-12-15 續驗結論
+
+**P2-5 NO-GO，P3 未放行。** 已解除先前的封裝阻塞。自 `952b8ab` 接續，`74c8278` 改用 Deflate，`17a100d` 修正基線順序，`0c0c6c7` 修正稅籍編號格線與欄名順序。六份正式輸出在 Word 和 Writer 均可編輯、另存與重開。兩份房屋稅表恢復 12 格。填寫範例的跨列地址與中英並列表單的閱讀順序尚未達標。詳見[最終驗收報告](P2-FINAL-REPORT.md)及[修訂決策](ADR-001.md)。
+
+## 以下為截至 952b8ab 的歷史紀錄
+
 更新日期 2026-12-15。Rust 2024 workspace 在 Windows x64 MSVC 開發，預設 Rust 1.100.1，宣告 MSRV 1.85.0。保留既有 BeautifulRust 共用 lints、`clippy.toml` 與自有程式碼的 `forbid(unsafe_code)`。
 
 ## P2 啟動與判定

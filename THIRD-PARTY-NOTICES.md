@@ -1,7 +1,7 @@
 # Third-party notices
 
 The PDF reader uses flate2's Rust backend for bounded zlib decompression.
-The application uses quick-xml and rawzip to write compatible DOCX files.
+The application uses quick-xml, rawzip and the same flate2 Rust backend for DOCX output.
 The versions below are locked for the Windows x64 MSVC workspace. The
 copyright notices come from the licenses shipped with those crate versions.
 
