@@ -133,8 +133,9 @@ fn merge_collinear(mut rs: Vec<Ruling>, horizontal: bool) -> Vec<Ruling> {
         if let Some(last) = out
             .iter_mut()
             .rev()
-            .find(|l| (l.0 - p).abs() <= 1.0 && s <= l.2 + TOL)
+            .find(|l| (l.0 - p).abs() <= 1.0 && s <= l.2 + TOL && e >= l.1 - TOL)
         {
+            last.1 = last.1.min(s);
             last.2 = last.2.max(e);
             continue;
         }
@@ -347,6 +348,20 @@ mod tests {
             Ruling::horizontal(300.0, 0.0, 500.0),
         ];
         assert!(detect(&lines, page()).is_empty());
+    }
+
+    #[test]
+    fn nearly_aligned_borders_preserve_both_ends_and_gaps() {
+        let lines = merge_collinear(
+            vec![
+                Ruling::vertical(10., 100., 120.),
+                Ruling::vertical(10.2, 80., 100.),
+                Ruling::vertical(10.5, 10., 30.),
+            ],
+            false,
+        );
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().any(|r| r.y0 <= 80. && r.y1 >= 120.));
     }
 
     #[test]

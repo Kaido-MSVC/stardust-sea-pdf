@@ -213,6 +213,27 @@ pub fn analyze_with<S: std::hash::BuildHasher>(
                 *top = line.bbox.y0;
             }
         }
+        // 夾在同列文字之間的單列格線，依水平位置讀取欄名、格值及結尾。
+        for (i, item) in contents.iter().enumerate() {
+            let Content::Table(table) = item else {
+                continue;
+            };
+            if table.rows.len() != 1 {
+                continue;
+            }
+            let rect = table.bbox;
+            if let Some(pair) = keys[..i].windows(2).find(|pair| {
+                let [a, b] = pair else { return false };
+                a.kind == ItemKind::Text
+                    && b.kind == ItemKind::Text
+                    && a.bbox.x1 <= rect.x0
+                    && b.bbox.x0 >= rect.x1
+                    && (a.bbox.y0 - b.bbox.y0).abs() < 0.01
+                    && (rect.y0..=rect.y1).contains(&a.bbox.cy())
+            }) {
+                keys[i].bbox.y0 = pair[0].bbox.y0;
+            }
+        }
         columns::reading_order(&keys)
     };
 
@@ -500,6 +521,27 @@ mod tests {
         for t in ["第一章", "12 apples", "Pages", "12345"] {
             assert!(!is_page_number(t), "{t}");
         }
+    }
+
+    #[test]
+    fn inline_grid_follows_label_before_closing_bracket() {
+        let mut page = PageData {
+            width: 600.,
+            height: 800.,
+            ..Default::default()
+        };
+        for x in [100., 120., 140.] {
+            page.rulings.push(Ruling::vertical(x, 80., 100.));
+        }
+        for y in [80., 100.] {
+            page.rulings.push(Ruling::horizontal(y, 100., 140.));
+        }
+        page.glyphs.extend(glyphs_at("編號（", 60., 94., 10.));
+        page.glyphs.extend(glyphs_at("）", 145., 94., 10.));
+        let layout = analyze(&page, 10.);
+        assert!(matches!(layout.blocks.as_slice(),
+            [Block::Paragraph(a), Block::Table(_), Block::Paragraph(b)]
+            if a.text()=="編號（" && b.text()=="）"));
     }
 
     #[test]
