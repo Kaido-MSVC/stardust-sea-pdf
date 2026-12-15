@@ -53,6 +53,7 @@ dependencies = [
 name = "pdfword"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "pdfword-engine",
  "quick-xml",
  "rawzip",

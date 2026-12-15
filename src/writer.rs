@@ -62,17 +62,27 @@ pub fn write_docx<W: Write>(
         return Err(invalid("沒有可寫出的頁面"));
     }
     check_cancel(cancel)?;
+    let mut remaining = 128 << 20;
     let mut zip = ZipArchiveWriter::new(Capped {
         inner: out,
         left: 128 << 20,
     });
-    part(&mut zip, "[Content_Types].xml", |out| out.write_all(TYPES))?;
-    part(&mut zip, "_rels/.rels", |out| out.write_all(ROOT_RELS))?;
-    part(&mut zip, "word/_rels/document.xml.rels", |out| {
-        out.write_all(DOC_RELS)
+    part(&mut zip, &mut remaining, "[Content_Types].xml", |out| {
+        out.write_all(TYPES)
     })?;
-    part(&mut zip, "word/styles.xml", |out| styles(out, body_size))?;
-    part(&mut zip, "word/document.xml", |out| {
+    part(&mut zip, &mut remaining, "_rels/.rels", |out| {
+        out.write_all(ROOT_RELS)
+    })?;
+    part(
+        &mut zip,
+        &mut remaining,
+        "word/_rels/document.xml.rels",
+        |out| out.write_all(DOC_RELS),
+    )?;
+    part(&mut zip, &mut remaining, "word/styles.xml", |out| {
+        styles(out, body_size)
+    })?;
+    part(&mut zip, &mut remaining, "word/document.xml", |out| {
         document(out, pages, cancel)
     })?;
     check_cancel(cancel)?;
@@ -83,13 +93,25 @@ pub fn write_docx<W: Write>(
 
 fn part<W: Write>(
     zip: &mut ZipArchiveWriter<W>,
+    remaining: &mut usize,
     name: &str,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
-    let (mut entry, config) = zip.new_file(name).start().map_err(io::Error::other)?;
-    let mut out = config.wrap(&mut entry);
+    let (mut entry, config) = zip
+        .new_file(name)
+        .compression_method(rawzip::CompressionMethod::DEFLATE)
+        .start()
+        .map_err(io::Error::other)?;
+    let encoder = flate2::write::DeflateEncoder::new(&mut entry, flate2::Compression::default());
+    let mut stream = config.wrap(encoder);
+    let mut out = Capped {
+        inner: &mut stream,
+        left: *remaining,
+    };
     write(&mut out)?;
-    let (_, descriptor) = out.finish().map_err(io::Error::other)?;
+    *remaining = out.left;
+    let (encoder, descriptor) = stream.finish().map_err(io::Error::other)?;
+    encoder.finish()?;
     entry.finish(descriptor).map_err(io::Error::other)?;
     Ok(())
 }
@@ -541,4 +563,28 @@ fn table_cell(xml: &mut Xml<impl Write>, cell: &crate::model::Cell, width: i32) 
         xml.empty("w:p", &[])?;
     }
     xml.end("w:tc")
+}
+
+#[cfg(test)]
+mod package_tests {
+    use super::*;
+
+    #[test]
+    fn deflate_limits_plaintext_across_parts() {
+        let mut zip = ZipArchiveWriter::new(Vec::new());
+        let mut left = 5;
+        part(&mut zip, &mut left, "a", |w| w.write_all(b"aaaa")).expect("首部件");
+        assert_eq!(left, 1);
+        assert!(part(&mut zip, &mut left, "b", |w| w.write_all(b"bb")).is_err());
+    }
+
+    #[test]
+    fn deflate_propagates_output_limit() {
+        let mut zip = ZipArchiveWriter::new(Capped {
+            inner: Vec::new(),
+            left: 32,
+        });
+        let mut left = 1024;
+        assert!(part(&mut zip, &mut left, "a", |w| w.write_all(b"abc")).is_err());
+    }
 }
