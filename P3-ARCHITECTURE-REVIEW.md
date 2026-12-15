@@ -1,6 +1,52 @@
-# P3-0 架構複審需求
+# P3 重大架構複審報告
 
-## Astra 決策
+2026-12-16，接續 92d54ac。比較 9b18f85 至複審起點僅有八份文件異動。本次只增加驗證程式和文件，正式原始碼與根 Cargo.lock 沿用 P2。詳見 [ADR-002](ADR-002.md)、[建置矩陣及重現步驟](P3-BUILD-MATRIX.md)。
+
+| 決策 | 判定 | 放行範圍 |
+|---|---|---|
+| PNG | GO | 應用層逐列編碼與 Deflate DOCX |
+| JPEG | GO | 單一縮放解碼器，僅限可預算的模式，P3-2 必須驗證工作生命週期 |
+| 嵌入字型 | GO | 單一 Fontations 直接相依，保留核心的 PDF 語意 |
+| 渲染整合 | GO | Scene 重放、預乘畫布與直通輸出 |
+| P3 正式功能實作 | GO | 解除 P3-0 選型阻擋，從 P3-1 開始。P3 產品仍未驗收，禁止據此發布。 |
+
+## JPEG 的三道尺寸檢查
+
+[0.3.2 的 scale](https://docs.rs/jpeg-decoder/0.3.2/jpeg_decoder/struct.Decoder.html) 在 IDCT 階段降解析度。相較之下，前次 zune-jpeg 0.5.15 原型在 3000 上限直接拒絕 3001 × 8。前者已覆蓋必要差異，不新增第三套解碼器。[上游](https://github.com/image-rs/jpeg-decoder)處於維護模式，保持精確鎖定與每次採納時重查通報。
+
+1. 原始 6001 × 6000 即使可縮小也拒絕。6000 × 6000 剛好合格。先核對 PDF 和 JPEG 標頭，讀取標頭本身也可能累積 APP 資料，需另限壓縮輸入與中繼資料。
+2. 6000 × 6000 在解碼時降至 3000 × 3000。12001 × 1 的規劃值是 1501 × 1，24001 × 1 即使除以八仍超長，明確失敗。這兩個長條案例只測規劃器。離散倍率可能比等比縮至 3000 更小，須維持 Placement 的實體尺寸並在實際文件查驗清晰度。
+3. 每頁從 2400 萬目標像素扣除 900 萬，餘額只有 8,999,999 時拒絕該次需求。不可藉改倍率規避來源、累計或文件限制。
+
+### 實際配置與取消
+
+核讀鎖定原始碼 jpeg-decoder/src。decoder.rs 的 select_worker 以輸出寬度平方與 128² 比較。停用 Rayon 後仍可能在 worker/multithreaded.rs 透過標準庫啟動分量執行緒，mpsc 通道未設容量，沒有公開 join。decoder.rs 約 409 行為漸進模式保存原尺寸 i16 係數，約 1043 行複製列。worker/immediate.rs 配置縮小後平面。set_max_decoding_buffer_size 的結果檢查晚於部分配置，不能代替前置估算。
+
+令 B = ceil(W/(8 Hmax)) × ceil(H/(8 Vmax)) × Σ(Hi Vi)，Hi、Vi 為取樣因子。按每個區塊 128 B 估算整批可能排隊的係數，漸進模式再加一份。另計每塊 (8/d)² 位元組的縮放平面及目標像素的 RGB、RGBA。4:2:0 半尺寸漸進式 4096 × 2048 的這些項目合計 68,157,440 位元組。相同模式 6000 × 6000 已超過 256 MiB，必須拒絕，即使一般循序樣本實測可通過。這只涵蓋所列項目，仍須加計對齊、訊息、掃描列、暫存、描述檔、其他存活物件。P3-2 須在配置前取得取樣與掃描模式，無法從公開 info 得知者由有界標頭檢查取得或採保守上界。禁止以平均工作集代替核算。
+
+Windows 於漸進樣本的 Read 主動回報錯誤後約 51.3 µs 返回。改在最後一次讀取時設取消旗標，漸進與大型循序圖均仍成功產生像素。Release 分別延遲 18.231、94.1279 ms，Debug 約 336、1676 ms。這些僅為單次呼叫觀測，未量到所有工作執行緒退出。必須在呼叫後檢查並丟棄結果。P3-2 用實際樣本驗證取消、錯誤後的存活量與下一份文件交接。無法證明時依 ADR-002 停止相關整合。
+
+## 字型
+
+[RUSTSEC-2026-0192](https://rustsec.org/advisories/RUSTSEC-2026-0192.html) 屬停止維護資訊。ttf-parser 原型漏洞計數 0，嚴格拒絕警告時離開 1。不豁免該警告，也沒有可據以宣稱可利用漏洞的證據。[skrifa](https://docs.rs/skrifa/0.44.0/skrifa/) 透過 raw 重匯出 read-fonts，單一直接宣告即能編譯四種測例。
+
+最小 TrueType 和 OpenType/CFF 表各取得 hmtx 540、輪廓寬 100，無提示繪製回報工作空間 125／0 位元組。裸 CFF1 及 CID-keyed CFF1 各得前進量 500，後者以 charset 將 GID 1 對應 CID 42，依 FDSelect 選取單一子字型。四位元組截斷、125 降至 124、輪廓回呼超額及取消均在 Windows 測試拒收。回呼無法中斷整個第三方呼叫，工作空間值也不含所有配置。產品還須計入字型串流、表、反向索引、子字型、路徑與快取。
+
+獨立測試用解析後欄位，驗證 Widths 625 覆寫原生 540、缺字 400、W／DW、W2／DW2、Identity-V 原點、CID 42／GID 1／連字 fi 分離，以及 Type 3 矩陣的位置與向量差異。未涵蓋完整 PDF 字典解譯、CharProcs、實際多 FD、非預設 CFF 矩陣或所有垂直字型。保留為 P3-1 必驗。
+
+## 同一條像素路徑
+
+128 × 128 畫布以 EvenOdd 遮罩挖空，Winding 填入 CID 輪廓，寬 4 描邊，以一般 SourceOver 疊色並繪入不透明 JPEG。另沿用前輪遮罩交集測試。tiny-skia 的 mask.rs 中 intersect_path 額外建立一張遮罩。4096² 畫布需 64 MiB，每張完整遮罩另需 16 MiB。實作應限制同時存活層數或分帶重建，預扣路徑與邊緣暫存，不可按圖形狀態深度直接複製畫布。
+
+預乘轉直通後，透明點 (0,0,0,0)，原色 (200,100,50,128) 量化為 (199,100,50,128)。PNG 回讀與轉換後的全圖逐位元組一致。逐列輸入使用 4096 位元組串流緩衝，明確完成串流與 PNG 收尾。原型上限 100000 位元組，實得 855，改限 854 或第二列取消均失敗。正式版按可用餘額逐次預扣容量，另計列篩選、壓縮及輸出。原型的固定容量與斷言只用於驗證。
+
+Windows 另讀回 2369 位元組 DOCX，五個部件的 CRC、Deflate、image/png、文件與圖片關聯、812800 × 812800 EMU 及透明像素通過。原型使用固定 XML，未執行 Office 編輯、正式排版或移除區內文字。這些保留在 P3-4、P3-6。
+
+## 歷史附件　92d54ac 預檢與當時的待決項目
+
+以下保留當時的單項證據。其待決狀態由本次結論取代。
+
+### Astra 決策
 
 **P3-0 尚未通過。** 本輪停在相依預檢，產品工作區維持 P2 正式受測內容。下列決策適用於相容 DOCX、圖片解碼及嵌入字型。
 
@@ -12,7 +58,7 @@
 
 請 Astra 核定上述規格及選型決策。規格與 ADR-001 仍以 P2 交接版本為準。
 
-## Windows Rust 1.85.0 鎖定原型
+### Windows Rust 1.85.0 鎖定原型
 
 下表以獨立、極小 Cargo 清單執行 `cargo +1.85.0 build --locked --offline --target x86_64-pc-windows-msvc`，使用同一份建置快取。PNG／JPEG 對照另以相同目標執行 `cargo test --locked --offline`。
 
@@ -31,11 +77,11 @@
 
 cargo-audit 0.22.2 使用本輪更新的 RustSec 快照 `e6a4960f44887d97ef7978baf51dbfcb12c89ef2`。產品鎖定檔、五個規格候選原型、PNG 固定 P2 flate2 原型、JPEG 備案及 Fontations 裸 CFF 原型的漏洞計數均為 0。以 `--deny warnings` 重驗，產品和 Fontations 原型通過，`ttf-parser` 原型因停止維護警告離開 1。現有 notices 仍對應 P2 鎖定圖。已依 `D:/licenses/README.md` 核對候選涉及的本機條文類別。產品選型通過後依最終版 crate 著作權與條文更新聲明。
 
-## Ubuntu 24.04.5 x64 離線建置
+### Ubuntu 24.04.5 x64 離線建置
 
-沿用 P2 的 QEMU 快照、唯讀工具鏈及套件媒體，客體僅有 loopback。第一輪 `ttf-parser` 通過，`skrifa` 的 Rust 建置腳本找不到 `cc`，客體正常關機。重試指定 P2 使用的 `/usr/bin/gcc`，五個候選原型以 Rust 1.85.0 通過鎖定離線建置，`image 0.25.10` 因相同 MSRV 限制離開 101。六份客體 Cargo.lock 雜湊均與主機原型相符。客體輸出 `P3_PROBE_EXIT=0` 後正常關機，QEMU 離開 0。重試序列日誌 `ubuntu-gcc-retry.log` SHA-256 為 `dd0b2a75bf5ca07ecea354efede8ca048528c45337b441e1c01facbb187683b`。額外的 PNG、JPEG、字型及點陣化行為測試本輪僅在 Windows 執行。
+沿用 P2 的 QEMU 快照、唯讀工具鏈及套件媒體，客體僅有 loopback。第一輪 `ttf-parser` 通過，`skrifa` 的 Rust 建置腳本找不到 `cc`，客體正常關機。重試指定 P2 使用的 `/usr/bin/gcc`，五個候選原型以 Rust 1.85.0 通過鎖定離線建置，`image 0.25.10` 因相同 MSRV 限制離開 101。六份客體 Cargo.lock 雜湊均與主機原型相符。客體輸出 `P3_PROBE_EXIT=0` 後正常關機，QEMU 離開 0。重試序列日誌 `ubuntu-gcc-retry.log` SHA-256 為 `dd0b2a75bf5ca07ecea354efeade8ca048528c45337b441e1c01facbb187683b`。額外的 PNG、JPEG、字型及點陣化行為測試本輪僅在 Windows 執行。
 
-## 證據及後續
+### 證據及後續
 
 原型、鎖定檔、Windows 詳細建置與功能圖、metadata、稽核 JSON、Ubuntu 序列紀錄保存於本機 `target/p3-preflight`。合成 JPEG 由 Windows 影像編碼器產生，只有固定尺寸與顏色，編碼器僅供產生測資。合成 JPEG SHA-256 為 `025f171d6bcc413eb587d24acfea2a84dd3c8a9c402ec77fc81365a66ac445d7`。
 

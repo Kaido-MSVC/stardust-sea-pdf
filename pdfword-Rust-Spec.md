@@ -2,6 +2,8 @@
 
 提案 0.1　·　2026-12-12　·　基線 v1.0.0 / b7f8a55　·　Rust 2024 / Windows x64 MSVC
 
+2026-12-16 局部修訂，§05、§06 納入 [ADR-002](ADR-002.md)，封裝遵循 [ADR-001](ADR-001.md)。
+
 ## 01　產品目標與決策
 
 首個可交付成果是讓 pdfword-cli 在完全沒有 pdfium.dll 的目錄內，用自研核心將 6 份稅務 PDF 的 10 頁轉成可編輯相容 DOCX。第二步補足圖片、字型和向量圖渲染，再接回結構 DOCX 與 ODT。正式切換以前，舊版僅作獨立參考程式。版本 2.0 為建議名稱，未變更正式版本號。
@@ -95,6 +97,8 @@ Scene 保留文字、路徑、圖像與狀態事件的共同繪製順序。RawPa
 | 解析 | 參照深度 64、Form 深度 32、每頁 200 萬指令 | 建議初值。遞迴展開也計入，不能透過 Form 重設。 |
 | 額外防護 | 物件索引 100 萬項、圖形狀態深度 256、每頁事件 50 萬筆、同時存活的受管緩衝區 256 MiB | 建議初值。依實測校準。緩衝區預算涵蓋解碼、重放、暫存及快取，不代表整個程序記憶體上限。 |
 
+來源上限以解碼前原始寬高計算。JPEG 以縮放 IDCT 的實際輸出驗證長邊，禁止先解成完整像素再縮圖。按放置與需解碼的遮罩累計目標像素，重放同一放置沿用紀錄。另預扣原尺寸係數、工作佇列、色彩平面、遮罩、重放、快取與編碼容量。解碼器呼叫前後均檢查取消，晚到的結果不得提交。細節依 ADR-002。
+
 先用 checked_add、checked_mul、try_from 驗證大小，再預扣預算和 try_reserve。配置失敗須回傳可處理錯誤。不可直接依宣告的 Size 或 Length 建立陣列。取消檢查設於 open、每頁、每個解碼區塊、每 1,024 個運算子、渲染分段及提交前。第三方解碼器若無法在可接受時間內停止，列為候選版阻擋項。
 
 **診斷欄位**　stage、code、severity、page_index、object、generation、offset、feature、limit、observed、action。內部索引從 0 起，GUI 顯示加 1。正式紀錄不含文件正文、完整路徑、密碼或圖片。輸出狀態分成完整、版面降級、失敗與取消。
@@ -108,16 +112,17 @@ Scene 保留文字、路徑、圖像與狀態事件的共同繪製順序。RawPa
 
 ## 06　依賴選型與驗證
 
-P2 相容寫出限定應用層使用 quick-xml 0.41.0、rawzip 0.5.3 及鎖定的 memchr 2.8.4，採 Stored。整合時比對單獨核心與全工作區的 flate2 功能樹，並驗證 ZIP 完成、輸出限額與取消。下表的圖片與重放項目留待後續階段另行選型。
+P2 相容寫出限定應用層使用 quick-xml 0.41.0、rawzip 0.5.3 及鎖定的 memchr 2.8.4，採 ADR-001 Deflate，ZIP 原文合計及封裝各限 128 MiB。整合時比對單獨核心與全工作區的 flate2 功能樹，驗證 ZIP 完成、輸出限額與取消。
 
-下表採本機 Cargo.lock 已出現的版本作為實驗起點。尚未確認所有 feature、授權與實際編譯路徑，禁止直接把整張表加入依賴。
+依 ADR-002 分階段納入下列精確版本，直接宣告均關閉預設功能，只啟用所列旗標。維持 Rust 2024 與 MSRV 1.85.0。禁止一次加入全表。
 
-| 用途 | 優先試驗 | 驗收方式 |
+| 用途 | 核准組態 | 驗收方式 |
 |---|---|---|
-| Flate | miniz_oxide 0.9.1，或 flate2 1.1.10 的 Rust 後端，二擇一 | 分塊解壓、結尾檢查、預算與取消。 |
-| 嵌入字型 | ttf-parser 0.25.1，若輪廓或度量不足再評估 skrifa 0.44.0 | 核對 TrueType/CFF 字形、輪廓、字寬。PDF CMap 仍自行處理。 |
-| 路徑點陣化 | tiny-skia 0.12.0 | 對比填色規則、曲線、遮罩、透明邊緣。 |
-| 圖片 | zune-jpeg 0.5.15、png 0.18.1，外層沿用 image 0.25.10 | 確認可限制解碼大小，禁用不必要格式與外部原生後端。 |
+| 既有 Flate | flate2 1.1.10 rust_backend | 分塊解壓、結尾檢查、預算與取消。 |
+| 核心字型 | skrifa 0.44.0 std，透過 raw 使用 read-fonts 0.41.0 | TrueType、OpenType/CFF、裸 CFF1、CID-keyed。核心負責 CMap、文字、PDF 字寬與垂直位移、Type 3。 |
+| 核心 JPEG | jpeg-decoder 0.3.2 platform_independent | 核對來源、縮放、掃描模式、取樣、配置與取消。無法滿足上限時明確失敗。 |
+| 核心點陣化 | tiny-skia 0.12.0 std | 驗證填色規則、曲線、遮罩、預乘 alpha、分帶及輸出。 |
+| 應用層 PNG | png 0.18.1 無額外旗標 | 直通 RGBA8 逐列編碼，檢查收尾、累計預算、取消及圖片關聯。 |
 
 每次加入依賴執行 cargo tree -p pdfword-engine -e features、cargo tree -p pdfword-engine -e normal,build 及 cargo metadata --locked --format-version 1。檢查實際目標的完整傳遞依賴、links、build.rs、編譯紀錄、原生連結指令及嵌入資產。鎖定通過驗證的版本並更新 notices。單看 crate 名稱或 PE 匯入表都不足以判定純 Rust。
 

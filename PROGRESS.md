@@ -1,10 +1,16 @@
 # Stardust Sea PDF 開發進度
 
-## P3-0 相依預檢與架構複審
+## 2026-12-16　P3-0 重大架構複審完成
+
+接續 92d54ac。P3-0 GO，核准從 P3-1 分階段實作，P3 產品尚未驗收。選用 skrifa 0.44.0、jpeg-decoder 0.3.2、tiny-skia 0.12.0 及應用層 png 0.18.1。維持 Rust 1.85.0、原有 Deflate 與 P2 產品鎖定檔。整合原型獨立於工作區。未加入產品相依，未修改參考專案，未啟動 P4。
+
+下一步依 [ADR-002](ADR-002.md) 與[實作交接](P3-ACCEPTANCE.md)開始 TXT-02。JPEG 優先核算取樣、原始係數及背景工作，驗證最後一次讀取後的取消。詳見[重大架構複審](P3-ARCHITECTURE-REVIEW.md)和[建置矩陣](P3-BUILD-MATRIX.md)。
+
+## 歷史紀錄　P3-0 初次預檢
 
 2026-12-16 從 `9a5235b` 啟動 P3。P1、P2 維持 PASS／GO，正式 P2 產品提交為 `9b18f85`。逐筆核對 P2 證據 108/108 相符。
 
-**P3-0 待 Astra 複審，P3 NO-GO。** Windows MSVC Rust 1.85.0 鎖定離線建置通過五個分開的候選原型。規格 §06 所述的 `image 0.25.10` 實際要求 Rust 1.88.0。直接使用 `png 0.18.1` 配合 `flate2 1.1.10` 通過透明 RGBA8 往返測試。`zune-jpeg 0.5.15` 的尺寸選項拒絕超限來源，已用合成樣本驗證 `jpeg-decoder 0.3.2` 的解碼縮放作為待複審備案。P3 產品功能尚未開工。
+**初檢時 P3 NO-GO，已由上方複審取代。** Windows MSVC Rust 1.85.0 鎖定離線建置通過五個分開的候選原型。規格 §06 所述的 `image 0.25.10` 實際要求 Rust 1.88.0。直接使用 `png 0.18.1` 配合 `flate2 1.1.10` 通過透明 RGBA8 往返測試。`zune-jpeg 0.5.15` 的尺寸選項拒絕超限來源，已用合成樣本驗證 `jpeg-decoder 0.3.2` 的解碼縮放作為待複審備案。P3 產品功能尚未開工。
 
 本輪 RustSec 資料記錄 `ttf-parser 0.25.1` 已停止維護。Windows 的 Fontations 裸 CFF1 原型已成功取得輪廓與字寬。
 
