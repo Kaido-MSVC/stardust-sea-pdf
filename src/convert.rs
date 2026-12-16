@@ -47,3 +47,48 @@ pub fn prepare(bytes: &[u8], cancel: &AtomicBool) -> Result<(Vec<PageLayout>, f3
     layout::merge_across_pages(&mut result);
     Ok((result, body_size))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pdfword_engine::content::Event;
+
+    #[test]
+    fn identity_v_survives_scene_projection_layout_and_docx() {
+        let pdf = include_bytes!("../crates/pdfword-engine/tests/fixtures/p3-font/vertical.pdf");
+        let cancel = AtomicBool::new(false);
+        let scene = PdfDocument::open(pdf, Limits::default(), &cancel)
+            .expect("合成垂直 PDF")
+            .read_scene(0)
+            .expect("垂直文字 Scene");
+        for (event, y) in scene.events.iter().zip([192., 181., 171.]) {
+            let Event::Text(text) = event else {
+                panic!("預期垂直字形")
+            };
+            assert_eq!(text.cluster.code, [0, 42]);
+            assert_eq!(text.cluster.cid, Some(42));
+            assert_eq!(text.outline.as_ref().expect("CFF 輪廓").gid, 1);
+            assert_eq!(text.origin, [96., y]);
+            assert_eq!(text.cluster.text, "漢");
+            assert!((text.cluster.advance_pt - 10.).abs() < 1e-9);
+        }
+        assert_eq!(scene.events.len(), 3);
+        let raw = extract::rust::project(&scene, Request::Compatibility).expect("相容投影");
+        assert_eq!(raw.glyphs.len(), 3);
+        let (pages, size) = prepare(pdf, &cancel).expect("產品相容入口");
+        let chars: String = pages[0]
+            .blocks
+            .iter()
+            .flat_map(|block| match block {
+                crate::model::Block::Paragraph(paragraph) => paragraph.runs.as_slice(),
+                _ => &[],
+            })
+            .flat_map(|run| run.text.chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert_eq!(chars, "漢漢漢");
+        let docx = crate::writer::write_docx(&pages, size, Vec::new(), &cancel)
+            .expect("垂直文字輸出 DOCX");
+        assert!(docx.starts_with(b"PK\x03\x04"));
+    }
+}

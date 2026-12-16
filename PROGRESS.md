@@ -1,5 +1,13 @@
 # Stardust Sea PDF 開發進度
 
+## P3-1 字型與文字驗收
+
+Windows MSVC Rust 1.85.0 鎖定離線通過 111/111，含原有 108 項。新增三項產品測試，涵蓋直接 Type 3 d0、八種文字模式與 ET 裁切事件，以及垂直 CID／GID、PDF 度量、相容投影、版面與 DOCX 寫出。原有間接 Type 3 d1、W2／DW2 與 TJ、TrueType、CFF、ActualText 與重疊文字測試通過。垂直樣本使用同庫合成 CID CFF，PDF SHA-256 為 \`69d03a6afd9490136441a8e3537daefdd1d5a8090709d9cdf27203bd1941f781\`。CLI 寫出後解壓驗證正文為「漢漢漢」。
+
+六份基線 PDF 共 10 頁，來源 SHA-256 與 P1 探查相符。六份 DOCX 逐個解壓部件比對皆相同，共 30/30，表格數依基線順序為 1、3、3、1、3、0。P2 manifest 的 108 份保留證據重新核對大小及 SHA-256 全數相符。stable 格式與嚴格 Clippy、1.85.0 Release 與文件建置通過。
+
+P3-1 TXT-02 通過。一般字型的模式 4–7 保留輪廓與 ET 裁切事件，其像素重放屬於 P3-3。含實際文字裁切的頁面在相容投影明確回報 Unsupported。Type 3 依 ISO 32000-1 §9.3.6 執行 CharProc，只在模式 3 隱藏繪製。JPEG 正式接入仍受 ADR-004 驗收管制。
+
 ## 2026-12-16　JPEG 配置複審
 
 Windows 與 Ubuntu Rust 1.85.0 鎖定離線各通過 35/35 筆原型驗證，含 10 個配置失敗注入點。從 248f6ed 接續。[ADR-004](ADR-004.md) 採用同版可失敗配置原型，維持 ADR-003 同步工作者。固定樣本核算、受管配置傳錯與失敗回收 GO。其餘配置及產品驗收未完成，JPEG 正式接入 NO-GO。見[重現與證據](P3-BUILD-MATRIX.md)。P1、P2 維持 PASS／GO，P3-1 部分完成，沿用 Windows 108 項通過紀錄。本輪未修改產品、重跑字型測試或啟動 P4。

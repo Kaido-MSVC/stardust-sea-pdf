@@ -126,6 +126,19 @@ pub struct Text {
 pub enum Event {
     Text(Text),
     Path(Path),
+    /// 在 ET 生效，以非零繞行規則合併指定文字事件的輪廓，再與目前裁切相交。
+    TextClip(TextClip),
+}
+
+/// 文字物件結束時套用的裁切輪廓索引。
+#[derive(Debug)]
+pub struct TextClip(crate::buffers::ManagedVec<usize>);
+
+impl TextClip {
+    /// Scene 中提供輪廓與變換矩陣的文字事件索引。
+    pub fn glyph_events(&self) -> &[usize] {
+        &self.0
+    }
 }
 
 /// 頁面座標下的文字及向量資料。
@@ -200,6 +213,7 @@ impl Default for Graphics {
 }
 
 struct TextObject {
+    clip_glyphs: crate::buffers::ManagedVec<usize>,
     matrix: Matrix,
     line: Matrix,
 }
@@ -831,7 +845,7 @@ impl Interpreter<'_, '_> {
         let after = self.events.get_mut(first..).ok_or(Error::Malformed)?;
         let mut text = after.iter_mut().filter_map(|event| match event {
             Event::Text(text) => Some(text),
-            Event::Path(_) => None,
+            Event::Path(_) | Event::TextClip(_) => None,
         });
         let Some(original) = text.next() else {
             return if replacement.is_empty() {
@@ -917,13 +931,17 @@ impl Interpreter<'_, '_> {
                     return Err(Error::Malformed);
                 }
                 frame.text = Some(TextObject {
+                    clip_glyphs: crate::buffers::ManagedVec::new(&self.resolver.pool()),
                     matrix: Matrix::IDENTITY,
                     line: Matrix::IDENTITY,
                 });
             }
             b"ET" => {
                 empty(args)?;
-                frame.text.take().ok_or(Error::Malformed)?;
+                let text = frame.text.take().ok_or(Error::Malformed)?;
+                if !text.clip_glyphs.is_empty() {
+                    self.event(Event::TextClip(TextClip(text.clip_glyphs)))?;
+                }
             }
             b"Tf" => {
                 let [font, size] = args else {
@@ -948,10 +966,16 @@ impl Interpreter<'_, '_> {
             b"TL" => style.leading = only(args)?.number()?,
             b"Ts" => style.rise = only(args)?.number()?,
             b"Tr" => {
-                style.rendering = enum_int(only(args)?, 7)?;
-                if style.rendering >= 4 {
-                    return Err(Error::Unsupported);
+                let mode = enum_int(only(args)?, 7)?;
+                if mode < 4
+                    && frame
+                        .text
+                        .as_ref()
+                        .is_some_and(|text| !text.clip_glyphs.is_empty())
+                {
+                    return Err(Error::Malformed);
                 }
+                style.rendering = mode;
             }
             _ => {
                 let text = frame.text.as_mut().ok_or(Error::Malformed)?;
@@ -1168,6 +1192,20 @@ impl Interpreter<'_, '_> {
             } else {
                 bounds
             };
+            let mode = if font.type3.is_some() && style.rendering != 3 {
+                0
+            } else {
+                style.rendering
+            };
+            if mode >= 4 {
+                if let Some(glyph) = &outline {
+                    if !glyph.segments().is_empty() {
+                        text.clip_glyphs.push(self.events.len())?;
+                    }
+                } else if raw != 32 || font.cid(raw).is_some() {
+                    return Err(Error::Unsupported);
+                }
+            }
             self.event(Event::Text(Text {
                 cluster,
                 outline,
@@ -1177,12 +1215,12 @@ impl Interpreter<'_, '_> {
                 font_size: (top[0] - origin[0]).hypot(top[1] - origin[1]),
                 bounds,
                 origin,
-                mode: style.rendering,
+                mode,
                 fill: graphics.fill,
                 stroke: graphics.stroke,
                 clip: graphics.clip,
             }))?;
-            if font.type3.is_some() && style.rendering != 3 {
+            if font.type3.is_some() && mode != 3 {
                 let mut local = graphics.clone();
                 local.transform = glyph_transform;
                 local.glyph_path = true;
@@ -1209,7 +1247,7 @@ impl Interpreter<'_, '_> {
         graphics: Graphics,
     ) -> Result<()> {
         let type3 = font.type3.as_ref().ok_or(Error::Malformed)?;
-        let dict = type3.dictionary.dict()?;
+        let dict = &type3.dictionary;
         let name = font.glyph_name(code).unwrap_or(b".notdef");
         let id = with_value(self.resolver, required(dict, b"CharProcs")?, |_, value| {
             let procs = value.dict()?;

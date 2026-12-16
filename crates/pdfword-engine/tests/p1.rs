@@ -1162,3 +1162,93 @@ fn p2_form_resources_and_budget_and_cycle() {
     assert_eq!(child.segments[0], PathSegment::Move([22., 23.]));
     assert_eq!(parent.segments[0], PathSegment::Move([10., 20.]));
 }
+
+#[test]
+fn p3_direct_type3_uses_charproc_paint_for_all_visible_modes() {
+    use pdfword_engine::content::{Event, FillRule, PathSegment};
+
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(CATALOG, PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F << /Subtype /Type3 /FontMatrix [.001 0 0 .001 0 0] /FontBBox [0 0 300 300] /CharProcs << /A 5 0 R >> /Encoding << /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [500] >> >> >> /Contents 4 0 R >>");
+    let content = b"0 1 0 rg BT /F 10 Tf 1 0 0 1 50 70 Tm 0 Tr (A) Tj 1 Tr (A) Tj 2 Tr (A) Tj 3 Tr (A) Tj 4 Tr (A) Tj 5 Tr (A) Tj 6 Tr (A) Tj 7 Tr (A) Tj ET 20 25 10 10 re f";
+    let proc = b"500 0 d0 1 0 0 rg 0 0 100 100 re f*";
+    entries.extend([
+        (
+            4,
+            pdf.stream(4, &format!("/Length {}", content.len()), content),
+            0,
+            'n',
+        ),
+        (
+            5,
+            pdf.stream(5, &format!("/Length {}", proc.len()), proc),
+            0,
+            'n',
+        ),
+    ]);
+    pdf.table(&entries, "/Size 6 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let scene = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel)
+        .expect("直接字典的合成 PDF")
+        .read_scene(0)
+        .expect("八種文字模式");
+    let mut events = scene.events.iter();
+    for index in 0..8 {
+        let Some(Event::Text(text)) = events.next() else {
+            panic!("缺少第 {index} 個字形")
+        };
+        assert_eq!(text.origin, [50. + f64::from(index) * 5., 70.]);
+        assert_eq!(text.mode, if index == 3 { 3 } else { 0 });
+        if index != 3 {
+            let Some(Event::Path(path)) = events.next() else {
+                panic!("缺少 CharProc 路徑")
+            };
+            assert_eq!(path.fill, Some(([1., 0., 0.], FillRule::EvenOdd)));
+            assert!(path.stroke.is_none() && path.glyph_path);
+            assert_eq!(path.segments[0], PathSegment::Move(text.origin));
+        }
+    }
+    let Some(Event::Path(page_path)) = events.next() else {
+        panic!("缺少頁面路徑")
+    };
+    assert_eq!(page_path.fill, Some(([0., 1., 0.], FillRule::NonZero)));
+    assert_eq!(page_path.clip, Some([10., 20., 110., 220.]));
+    assert!(events.next().is_none());
+}
+
+#[test]
+fn p3_text_clipping_preserves_glyph_indices_until_end_text() {
+    use pdfword_engine::content::Event;
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(
+        CATALOG,
+        PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    let content = b"BT /F 10 Tf 1 0 0 1 50 70 Tm 0 Tr <002A> Tj 1 Tr <002A> Tj 2 Tr <002A> Tj 3 Tr <002A> Tj 4 Tr <002A> Tj 5 Tr <002A> Tj 6 Tr <002A> Tj 7 Tr <002A> Tj ET 20 25 10 10 re f";
+    let program = include_bytes!("fixtures/p3-font/cid.cff");
+    entries.extend([
+        (4, pdf.stream(4, &format!("/Length {}", content.len()), content), 0, 'n'),
+        (5, pdf.object(5, 0, b"<< /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H /DescendantFonts [6 0 R] >>"), 0, 'n'),
+        (6, pdf.object(6, 0, b"<< /Subtype /CIDFontType0 /W [42 [500]] /FontDescriptor << /Ascent 800 /Descent -200 /FontFile3 7 0 R >> >>"), 0, 'n'),
+        (7, pdf.stream(7, &format!("/Subtype /CIDFontType0C /Length {}", program.len()), program), 0, 'n'),
+    ]);
+    pdf.table(&entries, "/Size 8 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let scene = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel)
+        .expect("內嵌 CFF 的合成 PDF")
+        .read_scene(0)
+        .expect("八種文字模式");
+    for (mode, event) in (0..8).zip(&scene.events) {
+        let Event::Text(text) = event else {
+            panic!("文字裁切應在 ET 生效")
+        };
+        assert_eq!(text.mode, mode);
+        assert_eq!(text.outline.as_ref().expect("輪廓").gid, 1);
+        assert_eq!(text.origin, [50. + f64::from(mode) * 5., 70.]);
+    }
+    let [Event::TextClip(clip), Event::Path(_)] = &scene.events[8..] else {
+        panic!("ET 的裁切應先於後續路徑");
+    };
+    assert_eq!(clip.glyph_events(), &[4, 5, 6, 7]);
+}

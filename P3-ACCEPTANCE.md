@@ -1,5 +1,13 @@
 # Stardust Sea PDF P3 圖形與渲染驗收
 
+## P3-1 字型與文字驗收
+
+Windows MSVC Rust 1.85.0 鎖定離線通過 111/111，含原有 108 項。新增三項產品測試，涵蓋直接 Type 3 d0、八種文字模式與 ET 裁切事件，以及垂直 CID／GID、PDF 度量、相容投影、版面與 DOCX 寫出。原有間接 Type 3 d1、W2／DW2 與 TJ、TrueType、CFF、ActualText 與重疊文字測試通過。垂直樣本使用同庫合成 CID CFF，PDF SHA-256 為 \`69d03a6afd9490136441a8e3537daefdd1d5a8090709d9cdf27203bd1941f781\`。CLI 寫出後解壓驗證正文為「漢漢漢」。
+
+六份基線 PDF 共 10 頁，來源 SHA-256 與 P1 探查相符。六份 DOCX 逐個解壓部件比對皆相同，共 30/30，表格數依基線順序為 1、3、3、1、3、0。P2 manifest 的 108 份保留證據重新核對大小及 SHA-256 全數相符。stable 格式與嚴格 Clippy、1.85.0 Release 與文件建置通過。
+
+P3-1 TXT-02 通過。一般字型的模式 4–7 保留輪廓與 ET 裁切事件，其像素重放屬於 P3-3。含實際文字裁切的頁面在相容投影明確回報 Unsupported。Type 3 依 ISO 32000-1 §9.3.6 執行 CharProc，只在模式 3 隱藏繪製。JPEG 正式接入仍受 ADR-004 驗收管制。
+
 ## JPEG 配置原型驗收（248f6ed 後）
 
 Windows 與 Ubuntu Rust 1.85.0 鎖定離線各通過 35/35 筆原型驗證，含 10 個配置失敗注入點。依 [ADR-004](ADR-004.md) 與[矩陣](P3-BUILD-MATRIX.md) 驗證。歷史兩行修補只涵蓋同步決策。以下依據獨立原型，未合併至 108 項產品測試。
@@ -42,7 +50,7 @@ P3-1 驗收後，P3-2 依 [ADR-003](ADR-003.md) 及 [ADR-004](ADR-004.md) 核對
 | 階段 | 驗收範圍與通過條件 | 狀態 |
 |---|---|---|
 | P3-0 相依與架構 | 依用途個別建立鎖定原型。Windows MSVC Rust 1.85.0 與 Ubuntu 24.04.5 x64 離線建置。追查全部功能旗標、傳遞相依、`links`、建置腳本、原生連結、unsafe、上游維護與授權。核對 RustSec 資料庫提交、記憶體配置與取消。確認產品納入順序及最小集合，實際引入時重查工作區統一後的相依圖。 | GO，僅放行實作 |
-| P3-1 TXT-02 | 獨立合成 PDF 驗證嵌入 TrueType、CFF 輪廓與度量、字碼／CID／GID／Unicode 各自有出處、Identity-V 與正負 W2／DW2 位移、Type 3 CharProcs 的局部座標及圖形狀態恢復、ActualText 群組、不可見及重疊文字。明確診斷缺映射，保留連字、組合符號、全形空白及非 BMP 字元。逐字查核來源與索引，逐群組核對總位移。維持 P2 雙語欄位、表格及閱讀順序。 | 待實作 |
+| P3-1 TXT-02 | 獨立合成 PDF 驗證嵌入 TrueType、CFF 輪廓與度量、字碼／CID／GID／Unicode 各自有出處、Identity-V 與正負 W2／DW2 位移、Type 3 CharProcs 的局部座標及圖形狀態恢復、ActualText 群組、不可見及重疊文字。明確診斷缺映射，保留連字、組合符號、全形空白及非 BMP 字元。逐字查核來源與索引，逐群組核對總位移。維持 P2 雙語欄位、表格及閱讀順序。 | PASS／GO |
 | P3-2 IMG-01 | 分別驗證 Image XObject 和 BI/ID/EI。以實際解碼邊界或可驗證資料長度判定終點，測試資料中有 EI 且後續運算子仍正確。測試 Gray、RGB、Indexed、Decode、JPEG、Flate、明確遮罩、色鍵、軟遮罩與不支援診斷。同一資產的多次放置須保留各自來源、矩陣及角點，驗證鏡射、縮放及旋轉。 | 待實作 |
 | P3-3 REN-01 | 逐像素或幾何對照驗證填色規則、描邊、圖形狀態、gs、一般透明度混合、文字與圖片遮罩、矩形與任意路徑裁切。核對巢狀 Form 的矩陣、BBox 及父狀態復原。以同一 Scene 順序重放，驗證直通 RGBA8、stride、背景及硬上限。T03 以非零 CropBox、UserUnit=2 及四方向比對 Original／Compatibility，可匹配基線 P95 ≤ 0.5 pt，超過 1 pt 逐筆審查並列未匹配數。 | 待實作 |
 | P3-4 應用整合 | 原入口沿 `Scene → RawPage → compatibility::project → layout → writer` 運作。按需重放及裁圖，證明透明度、點數尺寸及位置正確，核對 PNG、OOXML 部件、關聯與圖文來源。渲染、裁圖、編碼皆成功後方可移除區內文字。對各失敗點測試錯誤向上傳遞、既有目標保留及無不完整輸出。 | 待實作 |

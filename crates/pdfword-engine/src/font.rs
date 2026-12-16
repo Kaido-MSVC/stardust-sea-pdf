@@ -34,7 +34,7 @@ pub(crate) struct Font {
 pub(crate) struct Type3 {
     pub(crate) matrix: Matrix,
     pub(crate) bbox: [f64; 4],
-    pub(crate) dictionary: Rc<Value>,
+    pub(crate) dictionary: Rc<Dict>,
 }
 
 fn array_numbers<const N: usize>(value: &Value) -> Result<[f64; N]> {
@@ -135,13 +135,15 @@ impl Font {
 
     pub(crate) fn load(resolver: &mut Resolver<'_>, value: &Value) -> Result<Self> {
         let direct = resolver.direct_value(value)?;
-        let dict = direct.as_deref().unwrap_or(value).dict()?;
+        let Value::Dict(dict) = direct.as_deref().unwrap_or(value) else {
+            return Err(Error::Malformed);
+        };
         let mut font = Self::from_dict(resolver, dict)?;
         if required(dict, b"Subtype")?.name()? == b"Type3" {
             font.type3 = Some(Type3 {
                 matrix: Matrix(array_numbers(required(dict, b"FontMatrix")?)?),
                 bbox: array_numbers(required(dict, b"FontBBox")?)?,
-                dictionary: Rc::clone(direct.as_ref().ok_or(Error::Unsupported)?),
+                dictionary: Rc::clone(dict),
             });
         }
         Ok(font)

@@ -1,6 +1,7 @@
 //! PDF 直接物件與間接物件的位元組語法。
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::is_pdf_whitespace;
@@ -28,7 +29,7 @@ pub(crate) enum Value {
     Name(Vec<u8>),
     Bytes(Vec<u8>),
     Array(Vec<Value>),
-    Dict(Dict),
+    Dict(Rc<Dict>),
     Ref(ObjectRef),
 }
 
@@ -474,7 +475,7 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
                 if self.take()? != b'>' {
                     return Err(Error::Malformed);
                 }
-                return Ok(Value::Dict(dict));
+                return Ok(Value::Dict(Rc::new(dict)));
             }
             if self.peek() != Some(b'/') {
                 return Err(Error::Malformed);

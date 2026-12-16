@@ -85,6 +85,7 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
                 append_text(&projection, text, &mut page)?;
                 previous_text = Some(text);
             }
+            Event::TextClip(_) => return Err(Error::Unsupported),
             Event::Path(path) => {
                 previous_text = None;
                 if path.glyph_path {
@@ -141,7 +142,7 @@ fn collect_bounds(bounds: Rect, clip: Option<Rect>) -> Option<Rect> {
 }
 
 fn append_text(proj: &Projection, text: &Text, page: &mut RawPage) -> Result<()> {
-    if (text.mode == 3 && text.cluster.mapping != Mapping::ActualText)
+    if (matches!(text.mode, 3 | 7) && text.cluster.mapping != Mapping::ActualText)
         || (text.cluster.mapping == Mapping::ActualText && text.cluster.text.is_empty())
     {
         return Ok(());
@@ -167,9 +168,9 @@ fn append_text(proj: &Projection, text: &Text, page: &mut RawPage) -> Result<()>
     let size = coord(text.font_size * proj.geometry.unit)?;
     let source = text.cluster.source.ok_or(Error::Malformed)?;
     let paint = match text.mode {
-        0 | 3 => TextPaint::Fill,
-        1 => TextPaint::Stroke,
-        2 => TextPaint::FillStroke,
+        0 | 3 | 4 | 7 => TextPaint::Fill,
+        1 | 5 => TextPaint::Stroke,
+        2 | 6 => TextPaint::FillStroke,
         _ => return Err(Error::Unsupported),
     };
     let color = Some(rgba(if paint == TextPaint::Stroke {
