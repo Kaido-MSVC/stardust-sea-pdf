@@ -1432,3 +1432,71 @@ fn p3_jpeg_photo_resolves_progressive_pixels_in_source_row_order() {
     drop(scene);
     assert_eq!(document.buffer_usage().live, 0);
 }
+
+#[test]
+fn p3_scene_preserves_nested_nonrectangular_clips_and_opacity() {
+    use pdfword_engine::content::{ClipShape, Event, FillRule, PathSegment};
+
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(CATALOG, PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /ExtGState << /G << /ca .25 /CA .5 /BM /Normal >> >> >> >>");
+    let content = b"q /G gs 20 30 m 30 30 l 30 40 l h W* n q 21 31 m 30 31 l 30 39 l h W n 22 32 2 2 re B Q 22 32 2 2 re B Q 22 32 2 2 re B";
+    entries.push((
+        4,
+        pdf.stream(4, &format!("/Length {}", content.len()), content),
+        0,
+        'n',
+    ));
+    pdf.table(&entries, "/Size 5 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("裁切 PDF");
+    let scene = doc.read_scene(0).expect("保留兩層路徑裁切");
+    let [parent, child] = scene.clips.as_slice() else {
+        panic!("兩層裁切")
+    };
+    assert_eq!((parent.parent, child.parent), (None, Some(0)));
+    let ClipShape::Path(outer) = &parent.shape else {
+        panic!("路徑裁切")
+    };
+    assert_eq!(outer.fill_rule, FillRule::EvenOdd);
+    assert_eq!(
+        outer.segments(),
+        &[
+            PathSegment::Move([20., 30.]),
+            PathSegment::Line([30., 30.]),
+            PathSegment::Line([30., 40.]),
+            PathSegment::Close,
+        ]
+    );
+    let ClipShape::Path(inner) = &child.shape else {
+        panic!("路徑裁切")
+    };
+    assert_eq!(inner.fill_rule, FillRule::NonZero);
+    let [
+        Event::Path(deep),
+        Event::Path(shallow),
+        Event::Path(restored),
+    ] = scene.events.as_slice()
+    else {
+        panic!("父子裁切及復原後繪製");
+    };
+    assert_eq!(
+        [deep.clip_id, shallow.clip_id, restored.clip_id],
+        [Some(1), Some(0), None]
+    );
+    assert_eq!(
+        [deep.fill_alpha, shallow.fill_alpha, restored.fill_alpha],
+        [0.25, 0.25, 1.]
+    );
+    assert_eq!(
+        [
+            deep.stroke_alpha,
+            shallow.stroke_alpha,
+            restored.stroke_alpha
+        ],
+        [0.5, 0.5, 1.]
+    );
+    assert!(doc.buffer_usage().live > 0);
+    drop(scene);
+    assert_eq!(doc.buffer_usage().live, 0);
+}

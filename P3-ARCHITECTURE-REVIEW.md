@@ -1,5 +1,22 @@
 # P3 重大架構複審報告
 
+## P3-3 點陣化配置契約需要限定複審
+
+P3-1、P3-2 已通過，JPEG 同步及配置失敗方案已接入。此阻擋只涉及 P3-3 正式點陣重放。規格 §05 第 93–104 行要求重放容量納入文件共用預算，配置失敗須回傳可處理錯誤。ADR-002 對 tiny-skia 的批准以維持像素及預算契約為條件。
+
+| 固定來源 | 可達配置及影響 |
+|---|---|
+| tiny-skia-path 0.12.0 `path_builder.rs:55–58、112–115` | 路徑動詞與座標使用 `Vec::with_capacity` 及 `reserve`，無呼叫端向量接入或可失敗保留介面。屬字形、任意路徑與文字裁切的必要資料。 |
+| tiny-skia 0.12.0 `scan/path.rs:100–125`，`edge_builder.rs:63–81、180–193` | 一般填色從 `fill_path_impl` 建立邊線 Vec，初始容量 64，曲線切分及裁切會繼續 push。直接供應畫布仍會經此路徑。 |
+| tiny-skia 0.12.0 `alpha_runs.rs:27–30` | 反鋸齒掃描依列寬建立 runs 與 alpha 兩個向量。分帶可縮短暫存長度或存活期，內部配置依然存在。 |
+| tiny-skia-path 0.12.0 `stroker.rs:366–371` | 一般描邊內部保留內外輪廓的動詞及點位，公開描邊介面無法傳回這些配置錯誤。 |
+
+[PixmapMut 公開介面](https://docs.rs/tiny-skia/0.12.0/tiny_skia/struct.PixmapMut.html) 與 `Mask::from_vec` 可由呼叫端提供畫布及遮罩；已查閱固定版 [PathBuilder](https://docs.rs/crate/tiny-skia-path/0.12.0/source/src/path_builder.rs) 與 [stroker](https://docs.rs/tiny-skia-path/0.12.0/src/tiny_skia_path/stroker.rs.html)。核對本機 crates.io 封存與鎖定檔，tiny-skia 為 `47ffee5eaaf5527f630fb0e356b90ebdec84d5d18d937c5e440350f88c5a91ea`，tiny-skia-path 為 `edca365c3faccca67d06593c5980fa6c57687de727a03131735bb85f01fdeeb9`。
+
+只預扣工作量、採分帶或轉用呼叫端畫布，均未解決上述內部配置錯誤。要完成 REN-01 必須同時改動兩個第三方套件的路徑、描邊、邊線及反鋸齒暫存介面，或調整渲染架構。依 ADR-002 暫停正式點陣核心接入。限定複審需判定同版修補能否逐項算清最壞容量、把配置錯誤傳到 Scene 重放入口，並保留分帶／整頁逐像素、取消與硬上限契約。原型已證明的正常像素結果保留，未測配置器拒絕新渲染器的請求。
+
+產品 Scene 已獨立保存任意路徑裁切、文字 ET 裁切、父狀態與填色／描邊透明度，新增 nested W／W*、q／Q、色值及預算歸還回歸。Windows Rust 1.85.0 鎖定離線 116/116。P3-3 正式重放仍 NO-GO。
+
 ## 248f6ed 後的 JPEG 配置契約
 
 [ADR-004 的逐項配置清冊與判定](ADR-004.md) 取代下方待確認事項。A 無法傳出內部配置錯誤。B 保留同版與同步工廠，針對原尺寸係數、循序與漸進列、EOI 補繪、平面、輸出、升頻列及兩處標頭加入可失敗保留。原型證據支持這些配置點，尚未支持完整解碼器。小型表格、容器及中繼資料的缺口仍阻擋產品。未重選相依或啟動 C。

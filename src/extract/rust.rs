@@ -79,6 +79,10 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
     for event in &scene.events {
         match event {
             Event::Text(text) => {
+                if text.clip_id.is_some() || !(opaque(text.fill_alpha) && opaque(text.stroke_alpha))
+                {
+                    return Err(Error::Unsupported);
+                }
                 if previous_text.is_some_and(|previous| same_text_paint(previous, text)) {
                     continue;
                 }
@@ -88,6 +92,10 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
             Event::TextClip(_) | Event::Image(_) => return Err(Error::Unsupported),
             Event::Path(path) => {
                 previous_text = None;
+                if path.clip_id.is_some() || !(opaque(path.fill_alpha) && opaque(path.stroke_alpha))
+                {
+                    return Err(Error::Unsupported);
+                }
                 if path.glyph_path {
                     continue;
                 }
@@ -98,6 +106,11 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
         }
     }
     Ok(page)
+}
+
+#[expect(clippy::float_cmp, reason = "相容投影只交付完全不透明的事件")]
+fn opaque(alpha: f64) -> bool {
+    alpha == 1.
 }
 
 #[expect(clippy::float_cmp, reason = "僅略過幾何及繪製狀態精確相同的相鄰文字")]
@@ -345,9 +358,13 @@ mod tests {
             fill: [0.; 3],
             stroke: [0.; 3],
             clip: Some(geometry.visible),
+            clip_id: None,
+            fill_alpha: 1.,
+            stroke_alpha: 1.,
         };
         let scene = Scene {
             geometry,
+            clips: Vec::new(),
             events: vec![
                 Event::Text(make_text(source)),
                 Event::Text(make_text(Source { op: 8, ..source })),

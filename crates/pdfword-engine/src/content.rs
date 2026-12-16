@@ -102,6 +102,9 @@ pub struct Path {
     pub dash: Vec<f64>,
     pub dash_phase: f64,
     pub clip: Option<[f64; 4]>,
+    pub clip_id: Option<usize>,
+    pub fill_alpha: f64,
+    pub stroke_alpha: f64,
 }
 
 /// 一個來源字碼及其頁面空間排版證據。
@@ -119,6 +122,9 @@ pub struct Text {
     pub fill: [f64; 3],
     pub stroke: [f64; 3],
     pub clip: Option<[f64; 4]>,
+    pub clip_id: Option<usize>,
+    pub fill_alpha: f64,
+    pub stroke_alpha: f64,
 }
 
 /// 依 PDF 繪製順序排列的輸出事件。
@@ -127,7 +133,7 @@ pub enum Event {
     Text(Text),
     Path(Path),
     /// 在 ET 生效，以非零繞行規則合併指定文字事件的輪廓，再與目前裁切相交。
-    TextClip(TextClip),
+    TextClip(Rc<TextClip>),
     /// 來源頁面中的圖片放置。
     Image(crate::image::Placement),
 }
@@ -143,11 +149,40 @@ impl TextClip {
     }
 }
 
+/// 一項裁切的幾何，與先前裁切取交集。
+#[derive(Debug)]
+pub enum ClipShape {
+    Path(ClipPath),
+    Text(Rc<TextClip>),
+}
+
+/// 路徑裁切保留原始曲線、子路徑和繞行規則。
+#[derive(Debug)]
+pub struct ClipPath {
+    pub fill_rule: FillRule,
+    segments: crate::buffers::ManagedVec<PathSegment>,
+}
+
+impl ClipPath {
+    /// 來源頁面座標中的精確路徑。
+    pub fn segments(&self) -> &[PathSegment] {
+        &self.segments
+    }
+}
+
+/// 單一裁切狀態。父索引指向同頁較早的狀態。
+#[derive(Debug)]
+pub struct ClipNode {
+    pub parent: Option<usize>,
+    pub shape: ClipShape,
+}
+
 /// 頁面座標下的文字及向量資料。
 #[derive(Debug)]
 pub struct Scene {
     pub geometry: Geometry,
     pub events: Vec<Event>,
+    pub clips: Vec<ClipNode>,
 }
 
 #[derive(Clone)]
@@ -193,6 +228,9 @@ struct Graphics {
     phase: f64,
     text: TextStyle,
     clip: Option<[f64; 4]>,
+    clip_id: Option<usize>,
+    fill_alpha: f64,
+    stroke_alpha: f64,
 }
 
 impl Default for Graphics {
@@ -210,6 +248,9 @@ impl Default for Graphics {
             phase: 0.,
             text: TextStyle::default(),
             clip: None,
+            clip_id: None,
+            fill_alpha: 1.,
+            stroke_alpha: 1.,
         }
     }
 }
@@ -317,6 +358,7 @@ pub(crate) struct Interpreter<'r, 'pdf> {
     limits: Limits,
     page: u32,
     events: Vec<Event>,
+    clips: Vec<ClipNode>,
     fonts: HashMap<ObjectRef, Rc<Font>>,
     images: HashMap<crate::image::CacheKey, Rc<crate::image::ImageAsset>>,
     image_pixels: usize,
@@ -345,6 +387,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             limits,
             page,
             events: Vec::new(),
+            clips: Vec::new(),
             fonts: HashMap::new(),
             images: HashMap::new(),
             image_pixels: 0,
@@ -372,6 +415,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         Ok(Scene {
             geometry,
             events: std::mem::take(&mut self.events),
+            clips: std::mem::take(&mut self.clips),
         })
     }
 
@@ -487,7 +531,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
     }
 
     fn event(&mut self, event: Event) -> Result<()> {
-        if self.events.len() >= 500_000 {
+        if self.events.len() + self.clips.len() >= 500_000 {
             return Err(Error::Limit);
         }
         push(&mut self.events, event)
@@ -539,6 +583,32 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         }
     }
 
+    fn save_clip(&mut self, parent: Option<usize>, shape: ClipShape) -> Result<usize> {
+        if self.events.len() + self.clips.len() >= 500_000 {
+            return Err(Error::Limit);
+        }
+        let id = self.clips.len();
+        push(&mut self.clips, ClipNode { parent, shape })?;
+        Ok(id)
+    }
+
+    fn path_clip(&mut self, g: &mut Graphics, path: &PathBuilder, rule: FillRule) -> Result<()> {
+        if let Ok(rect) = path.clipping_rect() {
+            g.clip = Some(intersect(g.clip, rect));
+        } else {
+            let mut segments = crate::buffers::ManagedVec::new(&self.resolver.pool());
+            segments.extend_from_slice(&path.pieces)?;
+            g.clip_id = Some(self.save_clip(
+                g.clip_id,
+                ClipShape::Path(ClipPath {
+                    fill_rule: rule,
+                    segments,
+                }),
+            )?);
+        }
+        Ok(())
+    }
+
     fn paint(&mut self, op: &[u8], args: &[Value], frame: &mut Frame) -> Result<()> {
         empty(args)?;
         let mut path = std::mem::take(&mut frame.path);
@@ -546,7 +616,10 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         if matches!(op, b"s" | b"b" | b"b*") {
             path.add(PathSegment::Close)?;
         }
-        let clip_update = path.clip.map(|_| path.clipping_rect()).transpose()?;
+        let old_clip = (g.clip, g.clip_id);
+        if let Some(rule) = path.clip {
+            self.path_clip(g, &path, rule)?;
+        }
         if op != b"n" && !path.pieces.is_empty() {
             let stroke =
                 matches!(op, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*").then_some(g.stroke);
@@ -569,11 +642,11 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 miter_limit: g.miter,
                 dash: g.dash.to_vec(),
                 dash_phase: g.phase,
-                clip: g.clip,
+                clip: old_clip.0,
+                clip_id: old_clip.1,
+                fill_alpha: g.fill_alpha,
+                stroke_alpha: g.stroke_alpha,
             }))?;
-        }
-        if let Some(rect) = clip_update {
-            g.clip = Some(intersect(g.clip, rect));
         }
         Ok(())
     }
@@ -613,7 +686,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         let [l, b, r, t] = numbers(required(dict, b"BBox")?.array()?)?;
         let mut rectangle = PathBuilder::default();
         rectangle.rectangle(graphics.transform, [l, b, r - l, t - b])?;
-        graphics.clip = Some(intersect(graphics.clip, rectangle.clipping_rect()?));
+        self.path_clip(&mut graphics, &rectangle, FillRule::NonZero)?;
         let value = dict.get(b"Resources".as_slice());
         let direct = value
             .map(|v| self.resolver.direct_value(v))
@@ -743,12 +816,13 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             transform,
             corners,
             clip: graphics.clip,
+            clip_id: graphics.clip_id,
+            alpha: graphics.fill_alpha,
         }))?;
         self.image_pixels += count;
         Ok(())
     }
 
-    #[expect(clippy::float_cmp, reason = "透明度需精確等於完全不透明")]
     fn ext_state(&mut self, resources: &Dict, name: &[u8], graphics: &mut Graphics) -> Result<()> {
         resource(
             self.resolver,
@@ -760,7 +834,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                     for (key, val) in value.dict()? {
                         match key.as_slice() {
                             b"Type" | b"SA" | b"AIS" | b"TK" => {}
-                            b"ca" | b"CA" if val.number()? == 1. => {}
+                            b"ca" => graphics.fill_alpha = opacity(val.number()?)?,
+                            b"CA" => graphics.stroke_alpha = opacity(val.number()?)?,
                             b"BM" if matches!(val.name()?, b"Normal" | b"Compatible") => {}
                             b"SMask" if val.name()? == b"None" => {}
                             b"LW" => graphics.width = nonnegative(val.number()?)?,
@@ -775,6 +850,14 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 })
             },
         )
+    }
+}
+
+fn opacity(value: f64) -> Result<f64> {
+    if (0. ..=1.).contains(&value) {
+        Ok(value)
+    } else {
+        Err(Error::Malformed)
     }
 }
 
@@ -1136,7 +1219,11 @@ impl Interpreter<'_, '_> {
                 empty(args)?;
                 let text = frame.text.take().ok_or(Error::Malformed)?;
                 if !text.clip_glyphs.is_empty() {
-                    self.event(Event::TextClip(TextClip(text.clip_glyphs)))?;
+                    let clip = Rc::new(TextClip(text.clip_glyphs));
+                    frame.graphics.clip_id = Some(
+                        self.save_clip(frame.graphics.clip_id, ClipShape::Text(Rc::clone(&clip)))?,
+                    );
+                    self.event(Event::TextClip(clip))?;
                 }
             }
             b"Tf" => {
@@ -1415,6 +1502,9 @@ impl Interpreter<'_, '_> {
                 fill: graphics.fill,
                 stroke: graphics.stroke,
                 clip: graphics.clip,
+                clip_id: graphics.clip_id,
+                fill_alpha: graphics.fill_alpha,
+                stroke_alpha: graphics.stroke_alpha,
             }))?;
             if font.type3.is_some() && mode != 3 {
                 let mut local = graphics.clone();

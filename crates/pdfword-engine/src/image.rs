@@ -37,6 +37,8 @@ pub struct Placement {
     /// 左上、右上、右下、左下。鏡射會保留順序。
     pub corners: [[f64; 2]; 4],
     pub clip: Option<[f64; 4]>,
+    pub clip_id: Option<usize>,
+    pub alpha: f64,
 }
 
 fn lookup<T>(

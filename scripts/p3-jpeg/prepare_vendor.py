@@ -1,6 +1,7 @@
 """建立固定 JPEG 解碼器的產品來源，移除原型專用觀測。"""
 
 import shutil
+import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
@@ -118,4 +119,9 @@ rewrite(
             "        // Convert coefficients from a MCU row to samples.",
         )
     ),
+)
+
+# Keep the generated crate consistent with the workspace rustfmt check.
+subprocess.run(
+    ["rustfmt", "+stable", "--edition", "2021", str(out / "src/lib.rs")], check=True
 )
