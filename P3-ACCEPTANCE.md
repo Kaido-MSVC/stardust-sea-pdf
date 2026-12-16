@@ -19,6 +19,10 @@
 
 ## 子階段與放行條件
 
+接續 `f04477d` 的 P3-1 產品檢查點已接入 skrifa 0.44.0。合成 PDF 涵蓋嵌入 TrueType、OpenType/CFF、裸 CFF1、CID／GID 與 PDF 字寬、ActualText 保留繪製、Type 3 CharProc 與 FontMatrix。另驗多 FD 平移、CFF 取消及受管預扣失敗、相鄰精確重疊文字的投影去重。P3-1 仍須完成垂直文字端到端、直接 Type 3 字型字典、完整 Type 3 繪製模式及相容性驗收。現有原型及此批產品測試不能替代本表的完整條件。
+
+Windows MSVC 1.85.0 鎖定離線測試 108 項，六份 10 頁 P1 基線檢查通過。六份 DOCX 與保存的 P2 成品逐部件解壓後 30/30 相同，表格數為 1、3、3、1、3、0。產品格式、stable 嚴格 Clippy、1.85.0 doc 與 Release 通過。P2 保留證據 108/108 再核對通過。
+
 2026-12-16 開發檢查點。從乾淨的 `6ed9b29` 接續，產品原始碼及鎖定檔與 P2 受測提交 `9b18f85` 一致，實際重驗 P2 保留 manifest 的 108 份檔案大小及 SHA-256，全數相符。
 
 P3-1 已加入正式 Scene 的 Identity-V 位移及字形原點處理，包含 W2 陣列與區間、DW2 回退、TJ 垂直調距、來源位移及分離的 CID／Unicode。Windows MSVC Rust 1.85.0 鎖定離線測試通過 103 項（含既有 102 項），stable 嚴格 Clippy 通過。字型輪廓、GID、Type 3、正式文字投影及六份實檔回歸仍待驗收。此檢查點未新增相依。

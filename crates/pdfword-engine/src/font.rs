@@ -1,8 +1,14 @@
 //! 字碼、度量與 `ToUnicode` 對照。
 
+mod embedded;
+
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
+use crate::buffers::BufferPool;
+use crate::content::{GlyphOutline, Matrix};
 use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
 use crate::{Error, Mapping, Result};
@@ -13,12 +19,31 @@ pub(crate) struct Font {
     composite: bool,
     unicode: Cmap,
     win_ansi: bool,
-    differences: HashMap<u32, Option<char>>,
+    differences: HashMap<u32, Vec<u8>>,
     widths: Vec<Width>,
     default_width: f64,
     vertical: Option<VerticalMetrics>,
     pub(crate) ascent: f64,
     pub(crate) descent: f64,
+    embedded: Option<embedded::Embedded>,
+    outlines: RefCell<HashMap<u32, Rc<GlyphOutline>>>,
+    pub(crate) type3: Option<Type3>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Type3 {
+    pub(crate) matrix: Matrix,
+    pub(crate) bbox: [f64; 4],
+    pub(crate) dictionary: Rc<Value>,
+}
+
+fn array_numbers<const N: usize>(value: &Value) -> Result<[f64; N]> {
+    let values: &[Value; N] = value.array()?.try_into().map_err(|_| Error::Malformed)?;
+    let mut result = [0.; N];
+    for (number, value) in result.iter_mut().zip(values) {
+        *number = value.number()?;
+    }
+    Ok(result)
 }
 
 #[derive(Debug)]
@@ -109,18 +134,31 @@ impl Font {
     }
 
     pub(crate) fn load(resolver: &mut Resolver<'_>, value: &Value) -> Result<Self> {
-        with_value(resolver, value, |resolver, value| {
-            Self::from_dict(resolver, value.dict()?)
-        })
+        let direct = resolver.direct_value(value)?;
+        let dict = direct.as_deref().unwrap_or(value).dict()?;
+        let mut font = Self::from_dict(resolver, dict)?;
+        if required(dict, b"Subtype")?.name()? == b"Type3" {
+            font.type3 = Some(Type3 {
+                matrix: Matrix(array_numbers(required(dict, b"FontMatrix")?)?),
+                bbox: array_numbers(required(dict, b"FontBBox")?)?,
+                dictionary: Rc::clone(direct.as_ref().ok_or(Error::Unsupported)?),
+            });
+        }
+        Ok(font)
     }
 
     fn from_dict(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Self> {
-        let composite = match required(dict, b"Subtype")?.name()? {
+        let subtype = required(dict, b"Subtype")?.name()?;
+        let composite = match subtype {
             b"Type0" => true,
-            b"Type1" | b"TrueType" | b"MMType1" => false,
+            b"Type1" | b"TrueType" | b"MMType1" | b"Type3" => false,
             _ => return Err(Error::Unsupported),
         };
-        let name = required(dict, b"BaseFont")?.name()?.to_vec();
+        let name = match (field(dict, b"BaseFont"), subtype) {
+            (Some(name), _) => name.name()?.to_vec(),
+            (None, b"Type3") => b"Type3".to_vec(),
+            (None, _) => return Err(Error::Malformed),
+        };
         let unicode = match field(dict, b"ToUnicode") {
             Some(Value::Ref(id)) => load_cmap(resolver, *id, &mut Vec::new())?,
             Some(_) => return Err(Error::Malformed),
@@ -140,7 +178,7 @@ impl Font {
         } else {
             encoding(resolver, field(dict, b"Encoding"))?
         };
-        let metrics = if composite {
+        let (metrics, embedded) = if composite {
             with_value(
                 resolver,
                 required(dict, b"DescendantFonts")?,
@@ -149,12 +187,19 @@ impl Font {
                         return Err(Error::Malformed);
                     };
                     with_value(resolver, descendant, |resolver, value| {
-                        metrics(resolver, value.dict()?, Some(vertical))
+                        let dict = value.dict()?;
+                        Ok((
+                            metrics(resolver, dict, Some(vertical))?,
+                            embedded::Embedded::load(resolver, dict)?,
+                        ))
                     })
                 },
             )?
         } else {
-            metrics(resolver, dict, None)?
+            (
+                metrics(resolver, dict, None)?,
+                embedded::Embedded::load(resolver, dict)?,
+            )
         };
         Ok(Self {
             name,
@@ -167,6 +212,9 @@ impl Font {
             vertical: metrics.vertical,
             ascent: metrics.ascent,
             descent: metrics.descent,
+            embedded,
+            outlines: RefCell::default(),
+            type3: None,
         })
     }
 
@@ -185,16 +233,54 @@ impl Font {
             return (value.clone(), Mapping::ToUnicode);
         }
         if !self.composite {
-            let glyph = self
-                .differences
-                .get(&raw)
-                .copied()
-                .unwrap_or_else(|| self.win_ansi.then(|| win_ansi(raw)).flatten());
+            let glyph = self.encoding_character(raw);
             if let Some(glyph) = glyph {
                 return (glyph.to_string(), Mapping::Encoding);
             }
         }
         (String::new(), Mapping::Unknown)
+    }
+
+    fn encoding_character(&self, raw: u32) -> Option<char> {
+        match self.glyph_name(raw) {
+            Some(name) => glyph_name(name),
+            None => self.win_ansi.then(|| win_ansi(raw)).flatten(),
+        }
+    }
+
+    pub(crate) fn glyph_name(&self, raw: u32) -> Option<&[u8]> {
+        self.differences.get(&raw).map(Vec::as_slice)
+    }
+
+    pub(crate) fn outline(
+        &self,
+        raw: u32,
+        pool: &Rc<BufferPool>,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Rc<GlyphOutline>>> {
+        let Some(embedded) = &self.embedded else {
+            return Ok(None);
+        };
+        let mut cache = self.outlines.borrow_mut();
+        if let Some(outline) = cache.get(&raw) {
+            return Ok(Some(Rc::clone(outline)));
+        }
+        let result = embedded.outline(
+            raw,
+            self.cid(raw),
+            self.encoding_character(raw),
+            self.glyph_name(raw),
+            pool,
+            cancel,
+        )?;
+        if let Some(outline) = &result {
+            if cache.len() >= 4096 {
+                return Err(Error::Limit);
+            }
+            cache.try_reserve(1).map_err(|_| Error::Limit)?;
+            cache.insert(raw, Rc::clone(outline));
+        }
+        Ok(result)
     }
 
     pub(crate) fn advance(&self, code: u32) -> f64 {
@@ -366,7 +452,7 @@ fn cid_widths<T, const N: usize>(
 fn encoding(
     resolver: &mut Resolver<'_>,
     value: Option<&Value>,
-) -> Result<(bool, HashMap<u32, Option<char>>)> {
+) -> Result<(bool, HashMap<u32, Vec<u8>>)> {
     let Some(value) = value else {
         return Ok((false, HashMap::new()));
     };
@@ -388,7 +474,11 @@ fn encoding(
                 } else {
                     let at = code.filter(|&n| n <= 255).ok_or(Error::Malformed)?;
                     differences.try_reserve(1).map_err(|_| Error::Limit)?;
-                    differences.insert(at, glyph_name(value.name()?));
+                    let name = value.name()?;
+                    if name.len() > 127 {
+                        return Err(Error::Limit);
+                    }
+                    differences.insert(at, name.to_vec());
                     code = Some(at + 1);
                 }
             }

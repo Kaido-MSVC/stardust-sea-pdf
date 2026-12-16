@@ -75,10 +75,21 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
         paths: Vec::new(),
         source_map: Vec::new(),
     };
+    let mut previous_text = None;
     for event in &scene.events {
         match event {
-            Event::Text(text) => append_text(&projection, text, &mut page)?,
+            Event::Text(text) => {
+                if previous_text.is_some_and(|previous| same_text_paint(previous, text)) {
+                    continue;
+                }
+                append_text(&projection, text, &mut page)?;
+                previous_text = Some(text);
+            }
             Event::Path(path) => {
+                previous_text = None;
+                if path.glyph_path {
+                    continue;
+                }
                 if let Some(path) = project_path(&projection, path)? {
                     append(&mut page.paths, path)?;
                 }
@@ -86,6 +97,28 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
         }
     }
     Ok(page)
+}
+
+#[expect(clippy::float_cmp, reason = "僅略過幾何及繪製狀態精確相同的相鄰文字")]
+fn same_text_paint(previous: &Text, text: &Text) -> bool {
+    text.cluster.mapping != Mapping::ActualText
+        && previous.cluster.mapping == text.cluster.mapping
+        && previous.cluster.text == text.cluster.text
+        && previous.cluster.cid == text.cluster.cid
+        && previous.cluster.code == text.cluster.code
+        && previous.font == text.font
+        && match (&previous.outline, &text.outline) {
+            (Some(left), Some(right)) => std::rc::Rc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+        && previous.glyph_transform == text.glyph_transform
+        && previous.origin == text.origin
+        && previous.bounds == text.bounds
+        && previous.mode == text.mode
+        && previous.fill == text.fill
+        && previous.stroke == text.stroke
+        && previous.clip == text.clip
 }
 
 fn append<T>(items: &mut Vec<T>, value: T) -> Result<()> {
@@ -108,7 +141,9 @@ fn collect_bounds(bounds: Rect, clip: Option<Rect>) -> Option<Rect> {
 }
 
 fn append_text(proj: &Projection, text: &Text, page: &mut RawPage) -> Result<()> {
-    if text.mode == 3 {
+    if (text.mode == 3 && text.cluster.mapping != Mapping::ActualText)
+        || (text.cluster.mapping == Mapping::ActualText && text.cluster.text.is_empty())
+    {
         return Ok(());
     }
     if text.cluster.mapping == Mapping::Unknown {
@@ -132,7 +167,7 @@ fn append_text(proj: &Projection, text: &Text, page: &mut RawPage) -> Result<()>
     let size = coord(text.font_size * proj.geometry.unit)?;
     let source = text.cluster.source.ok_or(Error::Malformed)?;
     let paint = match text.mode {
-        0 => TextPaint::Fill,
+        0 | 3 => TextPaint::Fill,
         1 => TextPaint::Stroke,
         2 => TextPaint::FillStroke,
         _ => return Err(Error::Unsupported),
@@ -289,7 +324,9 @@ mod tests {
             op: 7,
             offset: 40,
         };
-        let text = Text {
+        let make_text = |source| Text {
+            outline: None,
+            glyph_transform: Matrix([1., 0., 0., 1., 0., 0.]),
             cluster: Cluster {
                 source: Some(source),
                 code: vec![1],
@@ -310,10 +347,15 @@ mod tests {
         };
         let scene = Scene {
             geometry,
-            events: vec![Event::Text(text)],
+            events: vec![
+                Event::Text(make_text(source)),
+                Event::Text(make_text(Source { op: 8, ..source })),
+            ],
         };
         let original = project(&scene, Request::Original).expect("來源檢視可建立");
         let display = project(&scene, Request::Compatibility).expect("相容檢視可建立");
+        assert_eq!(original.source_map.len(), 1);
+        assert_eq!(display.source_map.len(), 1);
         assert_eq!(original.source_map[0].bounds, Rect::new(40., 58., 52., 78.));
         assert_eq!(
             display.source_map[0].bounds,

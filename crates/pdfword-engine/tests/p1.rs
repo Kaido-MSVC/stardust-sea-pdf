@@ -952,6 +952,144 @@ fn p3_identity_v_uses_pdf_origins_and_signed_vertical_displacements() {
 }
 
 #[test]
+fn p3_pdf_encoding_difference_resolves_bare_cff_and_opentype_glyph_names() {
+    use pdfword_engine::content::Event;
+    for (program, subtype, metric) in [
+        (
+            include_bytes!("fixtures/p3-font/simple.cff").as_slice(),
+            "Type1C",
+            500.,
+        ),
+        (
+            include_bytes!("fixtures/p3-font/test.otf").as_slice(),
+            "OpenType",
+            540.,
+        ),
+    ] {
+        let mut pdf = Pdf::new();
+        let mut entries = pdf.pages(CATALOG, PAGES, b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>");
+        let content = b"BT /F 10 Tf 1 0 0 1 50 70 Tm (A) Tj ET";
+        entries.extend([
+            (4, pdf.stream(4, &format!("/Length {}", content.len()), content), 0, 'n'),
+            (5, pdf.object(5, 0, b"<< /Subtype /Type1 /BaseFont /Test /Encoding << /Differences [65 /space] >> /FirstChar 65 /LastChar 65 /Widths [810] /FontDescriptor << /Ascent 800 /Descent -200 /FontFile3 6 0 R >> >>"), 0, 'n'),
+            (6, pdf.stream(6, &format!("/Subtype /{subtype} /Length {}", program.len()), program), 0, 'n'),
+        ]);
+        pdf.table(&entries, "/Size 7 /Root 1 0 R");
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("合成 PDF");
+        let scene = doc.read_scene(0).expect("幷取字型輪廓");
+        let [Event::Text(text)] = scene.events.as_slice() else {
+            panic!("需要文字事件")
+        };
+        let outline = text.outline.as_ref().expect("編碼指定的輪廓");
+        assert_eq!(outline.gid, 1);
+        assert_eq!(text.cluster.text, " ");
+        assert!((outline.advance.expect("字型度量") - metric).abs() < 1e-9);
+        assert!((text.cluster.advance_pt - 8.1).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn p3_type3_font_matrix_uses_translation_for_ink_only_and_restores_state() {
+    use pdfword_engine::content::{Event, PathSegment};
+
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(
+        CATALOG,
+        PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    let content = b"BT /F 10 Tf 1 0 0 1 50 70 Tm (AA) Tj ET 20 25 m 30 25 l S";
+    let proc = b"500 0 0 0 300 300 d1 0 0 m 100 100 l S";
+    entries.extend([
+        (4, pdf.stream(4, &format!("/Length {}", content.len()), content), 0, 'n'),
+        (5, pdf.object(5, 0, b"<< /Subtype /Type3 /FontMatrix [.002 0 0 .001 .1 .2] /FontBBox [0 0 300 300] /CharProcs << /A 6 0 R >> /Encoding << /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [500] >>"), 0, 'n'),
+        (6, pdf.stream(6, &format!("/Length {}", proc.len()), proc), 0, 'n'),
+    ]);
+    pdf.table(&entries, "/Size 7 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("開啟合成 PDF");
+    let scene = doc.read_scene(0).expect("執行兩次 CharProc");
+    let [
+        Event::Text(first),
+        Event::Path(ink),
+        Event::Text(second),
+        Event::Path(second_ink),
+        Event::Path(page_line),
+    ] = scene.events.as_slice()
+    else {
+        panic!("字形繪圖應留在各字碼之後");
+    };
+    assert_eq!(first.cluster.text, "A");
+    assert_eq!(first.origin, [50., 70.]);
+    assert_eq!(second.origin, [60., 70.]);
+    assert_eq!(
+        ink.segments,
+        [PathSegment::Move([51., 72.]), PathSegment::Line([53., 73.])]
+    );
+    assert_eq!(second_ink.segments[0], PathSegment::Move([61., 72.]));
+    assert!(ink.glyph_path && second_ink.glyph_path && !page_line.glyph_path);
+    assert_eq!(page_line.segments[0], PathSegment::Move([20., 25.]));
+}
+
+#[test]
+fn p3_embedded_outlines_keep_gid_and_pdf_advance_when_actual_text_replaces_unicode() {
+    use pdfword_engine::content::{Event, PathSegment};
+
+    for (program, kind, descriptor, stream) in [
+        (
+            include_bytes!("fixtures/p3-font/test.ttf").as_slice(),
+            "/CIDFontType2 /CIDToGIDMap 8 0 R",
+            "/FontFile2 7 0 R",
+            "",
+        ),
+        (
+            include_bytes!("fixtures/p3-font/cid.cff").as_slice(),
+            "/CIDFontType0",
+            "/FontFile3 7 0 R",
+            "/Subtype /CIDFontType0C",
+        ),
+    ] {
+        let mut pdf = Pdf::new();
+        let mut entries = pdf.pages(
+            CATALOG, PAGES,
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>",
+        );
+        let content = b"BT /F 10 Tf 1 0 0 1 50 70 Tm /Span << /ActualText <FEFF6F22> >> BDC <002A002A> Tj EMC ET";
+        let mut cid_map = [0u8; 86];
+        cid_map[85] = 1;
+        entries.extend([
+            (4, pdf.stream(4, &format!("/Length {}", content.len()), content), 0, 'n'),
+            (5, pdf.object(5, 0, b"<< /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H /DescendantFonts [6 0 R] >>"), 0, 'n'),
+            (6, pdf.object(6, 0, format!("<< /Subtype {kind} /W [42 [810]] /FontDescriptor << /Ascent 800 /Descent -200 {descriptor} >> >>").as_bytes()), 0, 'n'),
+            (7, pdf.stream(7, &format!("{stream} /Length {}", program.len()), program), 0, 'n'),
+            (8, pdf.stream(8, "/Length 86", &cid_map), 0, 'n'),
+        ]);
+        pdf.table(&entries, "/Size 9 /Root 1 0 R");
+        let cancel = AtomicBool::new(false);
+        let mut doc =
+            PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("開啟合成 PDF");
+        let scene = doc.read_scene(0).expect("解譯嵌入字型");
+        let [Event::Text(text), Event::Text(continuation)] = scene.events.as_slice() else {
+            panic!("ActualText 應保留兩個繪製事件");
+        };
+        let glyph = text.outline.as_ref().expect("第一個輪廓");
+        let second = continuation.outline.as_ref().expect("第二個輪廓");
+        assert!(std::rc::Rc::ptr_eq(glyph, second), "同頁同字型重用輪廓");
+        assert_eq!((text.cluster.cid, glyph.gid), (Some(42), 1));
+        assert_eq!(text.cluster.text, "漢");
+        assert_eq!(continuation.cluster.text, "");
+        assert!((text.cluster.advance_pt - 16.2).abs() < 1e-9);
+        assert!((continuation.origin[0] - 58.1).abs() < 1e-9);
+        assert!(glyph.segments().contains(&PathSegment::Line([100., 0.])));
+        assert_eq!(
+            text.glyph_transform.point([100., 0.]).expect("映射輪廓"),
+            [51., 70.]
+        );
+    }
+}
+
+#[test]
 fn p2_form_resources_and_budget_and_cycle() {
     use pdfword_engine::content::{Event, PathSegment};
     let mut pdf = Pdf::new();

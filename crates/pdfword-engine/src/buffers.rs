@@ -151,6 +151,12 @@ impl<T> ManagedVec<T> {
 }
 
 impl<T: Clone> ManagedVec<T> {
+    pub(crate) fn resize(&mut self, len: usize, value: T) -> Result<()> {
+        self.reserve_total(len)?;
+        self.items.resize(len, value);
+        Ok(())
+    }
+
     pub(crate) fn extend_from_slice(&mut self, items: &[T]) -> Result<()> {
         let needed = self
             .items

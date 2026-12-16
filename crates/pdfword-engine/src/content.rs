@@ -65,6 +65,22 @@ pub enum PathSegment {
     Close,
 }
 
+/// 嵌入字型的輪廓，座標以字型單位表示。
+#[derive(Debug)]
+pub struct GlyphOutline {
+    pub gid: u32,
+    pub units_per_em: f64,
+    pub advance: Option<f64>,
+    pub(crate) segments: crate::buffers::ManagedVec<PathSegment>,
+}
+
+impl GlyphOutline {
+    /// 字型座標中的路徑。
+    pub fn segments(&self) -> &[PathSegment] {
+        &self.segments
+    }
+}
+
 /// 影響填色及裁切的繞行規則。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FillRule {
@@ -75,6 +91,7 @@ pub enum FillRule {
 /// 已解譯的向量繪製事件。
 #[derive(Debug)]
 pub struct Path {
+    pub glyph_path: bool,
     pub segments: Vec<PathSegment>,
     pub stroke: Option<[f64; 3]>,
     pub fill: Option<([f64; 3], FillRule)>,
@@ -91,6 +108,8 @@ pub struct Path {
 #[derive(Debug)]
 pub struct Text {
     pub cluster: Cluster,
+    pub outline: Option<Rc<GlyphOutline>>,
+    pub glyph_transform: Matrix,
     pub font: Rc<[u8]>,
     pub transform: Matrix,
     pub font_size: f64,
@@ -147,6 +166,7 @@ impl Default for TextStyle {
 
 #[derive(Clone)]
 struct Graphics {
+    glyph_path: bool,
     transform: Matrix,
     fill: [f64; 3],
     stroke: [f64; 3],
@@ -163,6 +183,7 @@ struct Graphics {
 impl Default for Graphics {
     fn default() -> Self {
         Self {
+            glyph_path: false,
             transform: Matrix::IDENTITY,
             fill: [0.; 3],
             stroke: [0.; 3],
@@ -291,6 +312,12 @@ pub(crate) struct Interpreter<'r, 'pdf> {
 
 type Spans = [(usize, ObjectRef)];
 
+#[derive(Clone, Copy)]
+enum StreamKind {
+    Content,
+    CharProc,
+}
+
 impl<'r, 'pdf> Interpreter<'r, 'pdf> {
     pub(crate) fn new(resolver: &'r mut Resolver<'pdf>, limits: Limits, page: u32) -> Self {
         let cancel = resolver.cancel_flag();
@@ -321,7 +348,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             clip: Some(geometry.visible),
             ..Graphics::default()
         };
-        self.stream(data, spans, resources, graphics, 0)?;
+        self.stream(data, spans, resources, graphics, 0, StreamKind::Content)?;
         Ok(Scene {
             geometry,
             events: std::mem::take(&mut self.events),
@@ -335,6 +362,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         resources: &Dict,
         graphics: Graphics,
         invocation: u32,
+        kind: StreamKind,
     ) -> Result<()> {
         let mut meter = Meter::new(self.cancel, 64);
         let mut parser = Parser::new(data, 0, &mut meter).without_references();
@@ -344,6 +372,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         };
         let mut args = Vec::new();
         let mut last_operand = None;
+        let mut expect_metrics = matches!(kind, StreamKind::CharProc);
         loop {
             parser.skip()?;
             let Some(byte) = parser.peek() else {
@@ -406,11 +435,25 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 op: self.ops,
                 offset: u32::try_from(source_offset).map_err(|_| Error::Limit)?,
             };
-            self.apply(op, &args, resources, &mut frame, source)?;
+            if expect_metrics {
+                match op {
+                    b"d0" => {
+                        numbers::<2>(&args)?;
+                    }
+                    b"d1" => {
+                        numbers::<6>(&args)?;
+                    }
+                    _ => return Err(Error::Malformed),
+                }
+                expect_metrics = false;
+            } else {
+                self.apply(op, &args, resources, &mut frame, source)?;
+            }
             args.clear();
             last_operand = None;
         }
-        if !args.is_empty()
+        if expect_metrics
+            || !args.is_empty()
             || frame.text.is_some()
             || !frame.saved.is_empty()
             || !frame.marked.is_empty()
@@ -493,6 +536,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 },
             ));
             self.event(Event::Path(Path {
+                glyph_path: g.glyph_path,
                 segments: path.pieces,
                 stroke,
                 fill,
@@ -552,7 +596,14 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         let data = self.resolver.decode(&object)?;
         self.invocations = self.invocations.checked_add(1).ok_or(Error::Limit)?;
         push(&mut self.active_forms, id)?;
-        let done = self.stream(&data, &[(0, id)], local, graphics, self.invocations);
+        let done = self.stream(
+            &data,
+            &[(0, id)],
+            local,
+            graphics,
+            self.invocations,
+            StreamKind::Content,
+        );
         self.active_forms.pop();
         done
     }
@@ -818,15 +869,6 @@ impl Interpreter<'_, '_> {
         if !original.cluster.advance_pt.is_finite() {
             return Err(Error::InvalidGeometry);
         }
-        let mut written = first;
-        for index in first..self.events.len() {
-            if !matches!(&self.events[index], Event::Text(t) if t.cluster.mapping == Mapping::ActualText && t.cluster.text.is_empty())
-            {
-                self.events.swap(written, index);
-                written += 1;
-            }
-        }
-        self.events.truncate(written);
         Ok(())
     }
 }
@@ -858,6 +900,7 @@ fn actual_text(bytes: &[u8]) -> Result<String> {
 }
 
 impl Interpreter<'_, '_> {
+    #[expect(clippy::too_many_lines, reason = "集中解譯 PDF 文字運算子")]
     fn text(
         &mut self,
         op: &[u8],
@@ -929,13 +972,31 @@ impl Interpreter<'_, '_> {
                         empty(args)?;
                         text.shift(0., -style.leading)?;
                     }
-                    b"Tj" => self.show(only(args)?.bytes()?, &frame.graphics, text, source)?,
+                    b"Tj" => self.show(
+                        only(args)?.bytes()?,
+                        &frame.graphics,
+                        text,
+                        source,
+                        resources,
+                    )?,
                     b"TJ" => {
-                        self.show_array(only(args)?.array()?, &frame.graphics, text, source)?;
+                        self.show_array(
+                            only(args)?.array()?,
+                            &frame.graphics,
+                            text,
+                            source,
+                            resources,
+                        )?;
                     }
                     b"'" => {
                         text.shift(0., -style.leading)?;
-                        self.show(only(args)?.bytes()?, &frame.graphics, text, source)?;
+                        self.show(
+                            only(args)?.bytes()?,
+                            &frame.graphics,
+                            text,
+                            source,
+                            resources,
+                        )?;
                     }
                     b"\"" => {
                         let [word, character, string] = args else {
@@ -944,7 +1005,7 @@ impl Interpreter<'_, '_> {
                         style.word_space = word.number()?;
                         style.char_space = character.number()?;
                         text.shift(0., -style.leading)?;
-                        self.show(string.bytes()?, &frame.graphics, text, source)?;
+                        self.show(string.bytes()?, &frame.graphics, text, source, resources)?;
                     }
                     _ => return Err(Error::Unsupported),
                 }
@@ -959,10 +1020,11 @@ impl Interpreter<'_, '_> {
         graphics: &Graphics,
         text: &mut TextObject,
         mut source: Source,
+        resources: &Dict,
     ) -> Result<()> {
         for value in values {
             if let Value::Bytes(bytes) = value {
-                self.show(bytes, graphics, text, source)?;
+                self.show(bytes, graphics, text, source, resources)?;
                 source.offset = source
                     .offset
                     .checked_add(u32::try_from(bytes.len()).map_err(|_| Error::Limit)?)
@@ -1004,12 +1066,17 @@ impl Interpreter<'_, '_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "依同一字碼順序更新繪製事件及文字矩陣"
+    )]
     fn show(
         &mut self,
         bytes: &[u8],
         graphics: &Graphics,
         text: &mut TextObject,
         mut source: Source,
+        resources: &Dict,
     ) -> Result<()> {
         let mut remaining = bytes;
         let style = &graphics.text;
@@ -1024,15 +1091,24 @@ impl Interpreter<'_, '_> {
                 0.
             };
             let spacing = style.char_space + word;
-            let (step, glyph_offset) =
-                if let Some([advance_y, origin_x, origin_y]) = font.vertical_position(raw, width) {
-                    (
-                        [0., advance_y * scale + spacing],
-                        [-origin_x * scale * style.horizontal, -origin_y * scale],
-                    )
-                } else {
-                    ([(width * scale + spacing) * style.horizontal, 0.], [0., 0.])
-                };
+            let (step, glyph_offset) = if let Some(type3) = &font.type3 {
+                let [a, b, ..] = type3.matrix.0;
+                (
+                    [
+                        (width * a * style.size + spacing) * style.horizontal,
+                        width * b * style.size,
+                    ],
+                    [0., 0.],
+                )
+            } else if let Some([advance_y, origin_x, origin_y]) = font.vertical_position(raw, width)
+            {
+                (
+                    [0., advance_y * scale + spacing],
+                    [-origin_x * scale * style.horizontal, -origin_y * scale],
+                )
+            } else {
+                ([(width * scale + spacing) * style.horizontal, 0.], [0., 0.])
+            };
             let baseline = graphics
                 .transform
                 .compose(text.matrix)?
@@ -1069,8 +1145,33 @@ impl Interpreter<'_, '_> {
                 return Err(Error::InvalidGeometry);
             }
             let top = transform.point([0., style.size])?;
+            let outline = font.outline(raw, &self.resolver.pool(), self.cancel)?;
+            let units = outline
+                .as_ref()
+                .map_or(1000., |outline| outline.units_per_em);
+            let glyph_scale = if font.type3.is_some() {
+                style.size
+            } else {
+                style.size / units
+            };
+            let mut glyph_transform = transform.compose(Matrix([
+                glyph_scale * style.horizontal,
+                0.,
+                0.,
+                glyph_scale,
+                0.,
+                0.,
+            ]))?;
+            let bounds = if let Some(type3) = &font.type3 {
+                glyph_transform = glyph_transform.compose(type3.matrix)?;
+                Some(self::bounds(glyph_transform, type3.bbox)?)
+            } else {
+                bounds
+            };
             self.event(Event::Text(Text {
                 cluster,
+                outline,
+                glyph_transform,
                 font: Rc::clone(&style.font_name),
                 transform,
                 font_size: (top[0] - origin[0]).hypot(top[1] - origin[1]),
@@ -1081,6 +1182,12 @@ impl Interpreter<'_, '_> {
                 stroke: graphics.stroke,
                 clip: graphics.clip,
             }))?;
+            if font.type3.is_some() && style.rendering != 3 {
+                let mut local = graphics.clone();
+                local.transform = glyph_transform;
+                local.glyph_path = true;
+                self.char_proc(font, raw, resources, local)?;
+            }
             source.offset = source
                 .offset
                 .checked_add(u32::try_from(length).map_err(|_| Error::Limit)?)
@@ -1092,6 +1199,58 @@ impl Interpreter<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    fn char_proc(
+        &mut self,
+        font: &Font,
+        code: u32,
+        fallback: &Dict,
+        graphics: Graphics,
+    ) -> Result<()> {
+        let type3 = font.type3.as_ref().ok_or(Error::Malformed)?;
+        let dict = type3.dictionary.dict()?;
+        let name = font.glyph_name(code).unwrap_or(b".notdef");
+        let id = with_value(self.resolver, required(dict, b"CharProcs")?, |_, value| {
+            let procs = value.dict()?;
+            procs
+                .get(name)
+                .or_else(|| procs.get(b".notdef".as_slice()))
+                .ok_or(Error::Unsupported)?
+                .reference()
+        })?;
+        let object = self.resolver.dereference(id)?;
+        let id = object.id;
+        if self.active_forms.contains(&id) {
+            return Err(Error::Malformed);
+        }
+        if self.active_forms.len() >= self.limits.form_depth.min(32) {
+            return Err(Error::Limit);
+        }
+        let resources = dict.get(b"Resources".as_slice());
+        let direct = resources
+            .map(|value| self.resolver.direct_value(value))
+            .transpose()?
+            .flatten();
+        let local = direct
+            .as_deref()
+            .or(resources)
+            .map(Value::dict)
+            .transpose()?
+            .unwrap_or(fallback);
+        let data = self.resolver.decode(&object)?;
+        self.invocations = self.invocations.checked_add(1).ok_or(Error::Limit)?;
+        push(&mut self.active_forms, id)?;
+        let result = self.stream(
+            &data,
+            &[(0, id)],
+            local,
+            graphics,
+            self.invocations,
+            StreamKind::CharProc,
+        );
+        self.active_forms.pop();
+        result
     }
 }
 
