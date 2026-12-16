@@ -21,7 +21,11 @@ pub(crate) struct Object<'a> {
     raw: Option<&'a [u8]>,
 }
 
-impl Object<'_> {
+impl<'a> Object<'a> {
+    pub(crate) fn bytes(&self) -> Result<&'a [u8]> {
+        self.raw.ok_or(Error::Malformed)
+    }
+
     pub(crate) fn has_stream(&self) -> bool {
         self.raw.is_some()
     }
@@ -285,6 +289,15 @@ impl<'a> Resolver<'a> {
             &self.pool,
             self.meter.cancel,
         )
+    }
+
+    pub(crate) fn stream_limit(&self) -> usize {
+        self.budget.limits.stream
+    }
+
+    pub(crate) fn charge_image(&mut self, encoded: usize, pixels: usize) -> Result<()> {
+        self.budget.charge_encoded(encoded, self.meter.cancel)?;
+        self.budget.charge(&mut 0, pixels, self.meter.cancel)
     }
 
     pub(crate) fn buffer_usage(&self) -> BufferUsage {

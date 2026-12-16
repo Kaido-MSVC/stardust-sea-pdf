@@ -1,0 +1,142 @@
+//! 可供產品入口使用的 JPEG 預算與像素移交。
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::buffers::{DecoderBudget, ManagedVec};
+use crate::syntax::resolver::Resolver;
+use crate::{Error, Result};
+
+mod preflight;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Boundary {
+    Exact,
+    Inline,
+}
+
+pub(crate) struct Pixels {
+    pub(crate) shape: [usize; 2],
+    pub(crate) consumed: usize,
+    pub(crate) data: ManagedVec<u8>,
+}
+
+struct CheckedReader<'a> {
+    remaining: &'a [u8],
+    cancel: &'a AtomicBool,
+}
+
+impl Read for CheckedReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let chunk = output.len().min(4096);
+        self.remaining.read(&mut output[..chunk])
+    }
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn classify(error: jpeg_decoder::Error, cancel: &AtomicBool) -> Error {
+    match error {
+        jpeg_decoder::Error::Allocation(site) => Error::Allocation(site),
+        jpeg_decoder::Error::Size => Error::Limit,
+        jpeg_decoder::Error::Unsupported(_) => Error::Unsupported,
+        jpeg_decoder::Error::Io(reason)
+            if reason.kind() == io::ErrorKind::TimedOut && cancel.load(Ordering::Relaxed) =>
+        {
+            Error::Cancelled
+        }
+        _ => Error::Malformed,
+    }
+}
+
+/// 解碼 Image `XObject` 的完整串流，或內嵌圖從 SOI 到 EOI 的前綴。
+pub(crate) fn decode(
+    bytes: &[u8],
+    source: [usize; 2],
+    channels: usize,
+    resolver: &mut Resolver<'_>,
+    boundary: Boundary,
+    available_pixels: usize,
+) -> Result<Pixels> {
+    let cancel = resolver.cancel_flag();
+    check_cancel(cancel)?;
+    let limit = resolver.stream_limit();
+    if boundary == Boundary::Exact && bytes.len() > limit {
+        return Err(Error::Limit);
+    }
+    let bytes = &bytes[..bytes.len().min(limit)];
+    let plan =
+        preflight::inspect(bytes, source, cancel, boundary).map_err(|reason| match reason {
+            preflight::Error::Limit => Error::Limit,
+            preflight::Error::Cancelled => Error::Cancelled,
+            preflight::Error::Malformed => Error::Malformed,
+            preflight::Error::Unsupported => Error::Unsupported,
+        })?;
+    if plan.channels != channels {
+        return Err(Error::Malformed);
+    }
+    let [w, h] = plan.output;
+    let area = w.checked_mul(h).ok_or(Error::Limit)?;
+    let expected = area.checked_mul(channels).ok_or(Error::Limit)?;
+    if area > available_pixels {
+        return Err(Error::Limit);
+    }
+    resolver.charge_image(plan.consumed, expected)?;
+    let encoded = bytes.get(..plan.consumed).ok_or(Error::Malformed)?;
+    let reservation = plan
+        .reserve
+        .checked_add(encoded.len())
+        .ok_or(Error::Limit)?;
+    let lease = DecoderBudget::reserve(&resolver.pool(), reservation)?;
+    let decoded = {
+        check_cancel(cancel)?;
+        let mut decoder = jpeg_decoder::Decoder::new(CheckedReader {
+            remaining: encoded,
+            cancel,
+        });
+        decoder.read_info().map_err(|e| classify(e, cancel))?;
+        check_cancel(cancel)?;
+        let info = decoder.info().ok_or(Error::Malformed)?;
+        if [usize::from(info.width), usize::from(info.height)] != source
+            || info.pixel_format.pixel_bytes() != channels
+        {
+            return Err(Error::Malformed);
+        }
+        let w = u16::try_from(w).map_err(|_| Error::Limit)?;
+        let h = u16::try_from(h).map_err(|_| Error::Limit)?;
+        let request = if source[0] >= source[1] {
+            (w, u16::MAX)
+        } else {
+            (u16::MAX, h)
+        };
+        if decoder
+            .scale(request.0, request.1)
+            .map_err(|e| classify(e, cancel))?
+            != (w, h)
+        {
+            return Err(Error::Malformed);
+        }
+        check_cancel(cancel)?;
+        decoder.set_max_decoding_buffer_size(expected);
+        decoder.decode().map_err(|e| classify(e, cancel))?
+    };
+    check_cancel(cancel)?;
+    if decoded.len() != expected || decoded.capacity() > plan.output_capacity {
+        return Err(Error::Limit);
+    }
+    let data = lease.into_pixels(decoded)?;
+    check_cancel(cancel)?;
+    Ok(Pixels {
+        shape: plan.output,
+        consumed: plan.consumed,
+        data,
+    })
+}

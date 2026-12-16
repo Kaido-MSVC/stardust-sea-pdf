@@ -155,6 +155,40 @@ fn copy_palette<'a>(
     Ok(crate::filters::Decoded::Owned(output))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Packed,
+    Jpeg,
+}
+
+fn encoding(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Encoding> {
+    let jpeg = lookup(resolver, dict, b"Filter", |v| match v {
+        Value::Name(name) => Ok(name == b"DCTDecode"),
+        Value::Array(items) if items.len() == 1 => Ok(items[0].name()? == b"DCTDecode"),
+        _ => Ok(false),
+    })?
+    .unwrap_or(false);
+    if jpeg
+        && lookup(resolver, dict, b"DecodeParms", |v| match v {
+            Value::Null => Ok(false),
+            Value::Array(items) if matches!(items.as_slice(), [Value::Null]) => Ok(false),
+            Value::Dict(dict) if dict.is_empty() => Ok(false),
+            _ => Ok(true),
+        })?
+        .unwrap_or(false)
+    {
+        return Err(Error::Unsupported);
+    }
+    if jpeg && field(dict, b"F").is_some() {
+        return Err(Error::Unsupported);
+    }
+    Ok(if jpeg {
+        Encoding::Jpeg
+    } else {
+        Encoding::Packed
+    })
+}
+
 struct ImageSpec<'a> {
     width: usize,
     height: usize,
@@ -162,6 +196,7 @@ struct ImageSpec<'a> {
     color: Color<'a>,
     decode: [[f64; 2]; 3],
     mask_key: Option<[[u16; 2]; 3]>,
+    encoding: Encoding,
     max: u16,
 }
 
@@ -172,13 +207,16 @@ impl<'a> ImageSpec<'a> {
         resources: &Dict,
         kind: Kind,
     ) -> Result<Self> {
+        let encoding = encoding(resolver, dict)?;
         let width = lookup(resolver, dict, b"Width", Value::unsigned)?.ok_or(Error::Malformed)?;
         let height = lookup(resolver, dict, b"Height", Value::unsigned)?.ok_or(Error::Malformed)?;
         let area = width.checked_mul(height).ok_or(Error::Limit)?;
         if area == 0 {
             return Err(Error::Malformed);
         }
-        if area > MAX_SOURCE_PIXELS || width.max(height) > MAX_EDGE {
+        if area > MAX_SOURCE_PIXELS
+            || (encoding == Encoding::Packed && width.max(height) > MAX_EDGE)
+        {
             return Err(Error::Limit);
         }
         let stencil = matches!(kind, Kind::Stencil);
@@ -196,6 +234,11 @@ impl<'a> ImageSpec<'a> {
         } else {
             color_space(resolver, required(dict, b"ColorSpace")?, resources)?
         };
+        if encoding == Encoding::Jpeg
+            && (stencil || bpc != 8 || matches!(color, Color::Indexed { .. }))
+        {
+            return Err(Error::Unsupported);
+        }
         if matches!(kind, Kind::SoftMask) && !matches!(color, Color::Gray) {
             return Err(Error::Unsupported);
         }
@@ -247,8 +290,73 @@ impl<'a> ImageSpec<'a> {
             color,
             decode,
             mask_key,
+            encoding,
             max,
         })
+    }
+
+    fn target(&self) -> Result<[usize; 2]> {
+        if self.encoding == Encoding::Packed {
+            return Ok([self.width, self.height]);
+        }
+        let d = [1, 2, 4, 8]
+            .into_iter()
+            .find(|&d| self.width.max(self.height).div_ceil(d) <= MAX_EDGE)
+            .ok_or(Error::Limit)?;
+        Ok([self.width.div_ceil(d), self.height.div_ceil(d)])
+    }
+
+    fn target_pixels(&self) -> Result<usize> {
+        let [width, height] = self.target()?;
+        width.checked_mul(height).ok_or(Error::Limit)
+    }
+
+    fn unpack_jpeg(
+        mut self,
+        resolver: &mut Resolver<'_>,
+        bytes: &[u8],
+        boundary: crate::jpeg::Boundary,
+        available: usize,
+    ) -> Result<(ImageAsset, usize)> {
+        let pixels = crate::jpeg::decode(
+            bytes,
+            [self.width, self.height],
+            self.color.count(),
+            resolver,
+            boundary,
+            available,
+        )?;
+        if pixels.shape != self.target()? {
+            return Err(Error::Malformed);
+        }
+        [self.width, self.height] = pixels.shape;
+        let asset = self.unpack(&pixels.data, resolver, Kind::Color, [0.; 3])?;
+        Ok((asset, pixels.consumed))
+    }
+
+    fn decode_object(
+        self,
+        resolver: &mut Resolver<'a>,
+        object: &Object<'a>,
+        kind: Kind,
+        paint: [f64; 3],
+        available: usize,
+    ) -> Result<ImageAsset> {
+        if self.target_pixels()? > available {
+            return Err(Error::Limit);
+        }
+        if self.encoding == Encoding::Jpeg {
+            return self
+                .unpack_jpeg(
+                    resolver,
+                    object.bytes()?,
+                    crate::jpeg::Boundary::Exact,
+                    available,
+                )
+                .map(|(asset, _)| asset);
+        }
+        let raw = resolver.decode_samples(object, self.stride() * self.height, self.height)?;
+        self.unpack(&raw, resolver, kind, paint)
     }
 
     fn stride(&self) -> usize {
@@ -402,8 +510,16 @@ pub(crate) fn load_inline(
         Kind::Color
     };
     let spec = ImageSpec::read(resolver, dict, resources, kind)?;
-    if spec.width * spec.height > remaining_pixels {
+    if spec.target_pixels()? > remaining_pixels {
         return Err(Error::Limit);
+    }
+    if spec.encoding == Encoding::Jpeg {
+        return spec.unpack_jpeg(
+            resolver,
+            bytes,
+            crate::jpeg::Boundary::Inline,
+            remaining_pixels,
+        );
     }
     let expected = spec.stride().checked_mul(spec.height).ok_or(Error::Limit)?;
     let (raw, consumed) = resolver.decode_inline_image(dict, bytes, expected, spec.height)?;
@@ -453,7 +569,7 @@ pub(crate) fn load<'a>(
         Kind::Color
     };
     let spec = ImageSpec::read(resolver, dict, resources, kind)?;
-    let area = spec.width * spec.height;
+    let area = spec.target_pixels()?;
     let remaining = remaining_pixels.checked_sub(area).ok_or(Error::Limit)?;
     let mask = if let Some((reference, mask_kind)) = mask(resolver, dict)? {
         if image_mask {
@@ -473,23 +589,16 @@ pub(crate) fn load<'a>(
             return Err(Error::Unsupported);
         }
         let mask_spec = ImageSpec::read(resolver, mask_dict, resources, mask_kind)?;
-        if mask_spec.width * mask_spec.height > remaining {
+        if mask_spec.target_pixels()? > remaining {
             return Err(Error::Limit);
         }
         Some((mask, mask_kind, mask_spec))
     } else {
         None
     };
-    let stream = resolver.decode_samples(object, spec.stride() * spec.height, spec.height)?;
-    let mut asset = spec.unpack(&stream, resolver, kind, paint)?;
-    drop(stream);
+    let mut asset = spec.decode_object(resolver, object, kind, paint, remaining_pixels)?;
     if let Some((mask, mask_kind, mask_spec)) = mask {
-        let stream = resolver.decode_samples(
-            &mask,
-            mask_spec.stride() * mask_spec.height,
-            mask_spec.height,
-        )?;
-        let mask = mask_spec.unpack(&stream, resolver, mask_kind, [1.; 3])?;
+        let mask = mask_spec.decode_object(resolver, &mask, mask_kind, [1.; 3], remaining)?;
         asset.mask_pixels = mask.width * mask.height;
         for (y, row) in asset.rgba.chunks_exact_mut(asset.width * 4).enumerate() {
             resolver.check_cancel()?;

@@ -6,8 +6,12 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+jpeg-decoder = { version = "=0.3.2", path = "../../vendor/jpeg-decoder", default-features = false, features = ["platform_independent"] }
 flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 skrifa = { version = "=0.44.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+jpeg-decoder = { version = "=0.3.2", path = "../../vendor/jpeg-decoder", default-features = false, features = ["platform_independent", "allocation-probe"] }
 
 [lints]
 workspace = true

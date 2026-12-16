@@ -8,6 +8,7 @@ pub mod document;
 mod filters;
 mod font;
 pub mod image;
+mod jpeg;
 pub mod syntax;
 
 pub use buffers::{BufferUsage, MAX_MANAGED_BYTES};
@@ -18,6 +19,7 @@ pub const MAX_INPUT_BYTES: usize = 128 << 20;
 pub enum Error {
     Password,
     Cancelled,
+    Allocation(&'static str),
     Malformed,
     Unsupported,
     Limit,

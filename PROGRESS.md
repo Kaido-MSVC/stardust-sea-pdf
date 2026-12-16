@@ -1,5 +1,13 @@
 # Stardust Sea PDF 開發進度
 
+## P3-2 IMG-01 產品驗收
+
+ADR-004 的擴充原型在 Windows 與 Ubuntu 各通過 55 筆流程及全部 25 個配置注入點後，正式納入 jpeg-decoder 0.3.2。產品唯讀借用解碼前的資料，先比對 PDF 尺寸、完整掃描、來源及目標像素，依文件共用池預扣受管容量。失敗後釋放同步 Decoder，保存配置階段錯誤。成功移交按像素實際容量計入，轉 RGBA 與遮罩共存時各自計費。標記範圍、APP／ICC 容量與解碼器來源見 [ADR-004](ADR-004.md) 及 [建置矩陣](P3-BUILD-MATRIX.md)。
+
+產品測試經正式入口驗證 JPEG XObject、內嵌 JPEG 終點、1/2 IDCT、漸進照片、旋轉角點、配置失敗後重讀及預算歸還。其餘倍率、末次讀取後取消及任意中繼資料上限由同版本雙平台原型驗證。Gray／RGB／Indexed、Flate、Decode、明確遮罩、色鍵、軟遮罩及共享放置使用正式 Scene。支援 ADR 核准的 8 位元 JPEG 子集。ICC 描述檔有容量限制，其色彩管理與非預設 JPEG DecodeParms 不在本批驗收。
+
+Windows MSVC Rust 1.85.0 鎖定離線 115/115，stable 嚴格 Clippy、1.85.0 Release 與文件建置完成。六份舊 PDF 重轉的 DOCX 30/30 個解壓部件一致。一般產品功能圖只含 `platform_independent`，配置注入功能僅測試使用。既有 RustSec 快照 `e6a4960` 對 registry 控制組嚴格掃描零命中。產品逐檔 SHA-256 見 [雜湊](scripts/p3-jpeg/evidence/production-sha256.txt)。P3-2 PASS／GO，完整 Windows／Ubuntu 候選驗收仍依 P3-6 執行。
+
 ## P3-2 非 JPEG 資產檢查點
 
 正式 Scene 已產生 Gray、RGB、Indexed 等像素資產與個別放置事件。驗證 Decode、色鍵及兩種遮罩，核對重複放置共用資產、來源、旋轉與鏡射角點。內嵌原始取樣及 Flate 分別以計算長度和 zlib 終點辨識資料結束。原始與壓縮資料內的空白加 EI 測例皆保留完整像素及後續路徑。像素和調色盤使用文件受管緩衝區，頁面目標像素含遮罩，快取命中依放置再次計數。
@@ -12,7 +20,7 @@ Windows MSVC Rust 1.85.0 鎖定離線通過 111/111，含原有 108 項。新增
 
 六份基線 PDF 共 10 頁，來源 SHA-256 與 P1 探查相符。六份 DOCX 逐個解壓部件比對皆相同，共 30/30，表格數依基線順序為 1、3、3、1、3、0。P2 manifest 的 108 份保留證據重新核對大小及 SHA-256 全數相符。stable 格式與嚴格 Clippy、1.85.0 Release 與文件建置通過。
 
-P3-1 TXT-02 通過。一般字型的模式 4–7 保留輪廓與 ET 裁切事件，其像素重放屬於 P3-3。含實際文字裁切的頁面在相容投影明確回報 Unsupported。Type 3 依 ISO 32000-1 §9.3.6 執行 CharProc，只在模式 3 隱藏繪製。JPEG 正式接入仍受 ADR-004 驗收管制。
+P3-1 TXT-02 通過。一般字型的模式 4–7 保留輪廓與 ET 裁切事件，其像素重放屬於 P3-3。含實際文字裁切的頁面在相容投影明確回報 Unsupported。Type 3 依 ISO 32000-1 §9.3.6 執行 CharProc，只在模式 3 隱藏繪製。JPEG 的放行及接入結果見最新 P3-2 紀錄。
 
 ## 2026-12-16　JPEG 配置複審
 

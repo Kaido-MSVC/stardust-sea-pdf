@@ -3,13 +3,18 @@
 The PDF reader uses flate2's Rust backend for bounded zlib decompression.
 The application uses quick-xml, rawzip and the same flate2 Rust backend for DOCX output.
 The PDF reader also uses skrifa for embedded font outlines. read-fonts is used
-through skrifa's raw interface.
+through skrifa's raw interface. The PDF reader uses jpeg-decoder 0.3.2
+with local changes documented in ADR-003 and ADR-004. The upstream
+license files are retained under vendor/jpeg-decoder and the MIT option applies.
 The versions below are locked for the Windows x64 MSVC workspace. The
 copyright notices come from the licenses shipped with those crate versions.
 
 ## MIT
 
 ```text
+jpeg-decoder 0.3.2
+Copyright (c) 2016 The jpeg-decoder Developers
+
 flate2 1.1.10
 Copyright (c) 2014-2026 Alex Crichton
 

@@ -1343,3 +1343,92 @@ fn p3_image_indexed_decode_masks_and_shared_placements() {
     assert_eq!(soft_masked.asset.rgba(), &[255, 0, 0, 128, 0, 0, 0, 0]);
     assert_eq!(stencilled.asset.rgba(), &[0, 0, 0, 0, 100, 100, 100, 255]);
 }
+
+#[test]
+fn p3_jpeg_xobject_and_inline_scale_and_return_budget_after_fault() {
+    use pdfword_engine::content::Event;
+
+    let jpeg = include_bytes!("fixtures/p3-image/half.jpg");
+    let mut content = b"/J Do BI /W 3001 /H 8 /CS /RGB /BPC 8 /F /DCT ID ".to_vec();
+    content.extend_from_slice(jpeg);
+    content.extend_from_slice(b" EI 10 20 1 1 re f");
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(
+        CATALOG,
+        PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /J 5 0 R >> >> >>",
+    );
+    entries.extend([
+        (4, pdf.stream(4, &format!("/Length {}", content.len()), &content), 0, 'n'),
+        (5, pdf.stream(5, &format!("/Length {} /Subtype /Image /Width 3001 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", jpeg.len()), jpeg), 0, 'n'),
+    ]);
+    pdf.table(&entries, "/Size 6 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let mut document = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("JPEG PDF");
+    jpeg_decoder::inject(7);
+    let error = document.read_scene(0).expect_err("注入輸出配置失敗");
+    jpeg_decoder::inject(0);
+    assert_eq!(error.code, Error::Allocation("output"));
+    assert_eq!(document.buffer_usage().live, 0);
+    let scene = document.read_scene(0).expect("失敗後重讀場景");
+    let [Event::Image(xobject), Event::Image(inline), Event::Path(_)] = scene.events.as_slice()
+    else {
+        panic!("兩種 JPEG 入口應讀完並保留後續路徑");
+    };
+    assert_eq!((xobject.asset.width, xobject.asset.height), (1501, 4));
+    assert_eq!(xobject.asset.rgba(), inline.asset.rgba());
+    assert!(inline.asset.rgba().chunks_exact(4).all(|rgba| {
+        rgba.iter()
+            .zip([200, 100, 50, 255])
+            .all(|(actual, wanted)| actual.abs_diff(wanted) <= 3)
+    }));
+    assert_eq!(document.buffer_usage().live, 2 * 1501 * 4 * 4);
+    drop(scene);
+    assert_eq!(document.buffer_usage().live, 0);
+}
+
+#[test]
+fn p3_jpeg_photo_resolves_progressive_pixels_in_source_row_order() {
+    use pdfword_engine::content::Event;
+
+    let jpeg = include_bytes!("fixtures/p3-image/photo.jpg");
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(
+        CATALOG,
+        PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /J 5 0 R >> >> >>",
+    );
+    entries.extend([
+        (4, pdf.stream(4, "/Length 33", b"q 0 50 -100 0 200 300 cm /J Do Q "), 0, 'n'),
+        (5, pdf.stream(5, &format!("/Length {} /Subtype /Image /Width 512 /Height 512 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", jpeg.len()), jpeg), 0, 'n'),
+    ]);
+    pdf.table(&entries, "/Size 6 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let mut document = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("照片 PDF");
+    let scene = document.read_scene(0).expect("漸進式 JPEG");
+    let [Event::Image(placement)] = scene.events.as_slice() else {
+        panic!("一張照片")
+    };
+    assert_eq!(
+        placement.corners,
+        [[100., 300.], [100., 350.], [200., 350.], [200., 300.]]
+    );
+    for (x, y, expected) in [
+        (0, 0, [156, 152, 151, 255]),
+        (40, 100, [7, 4, 23, 255]),
+        (256, 20, [212, 203, 208, 255]),
+        (381, 333, [0, 0, 0, 255]),
+        (511, 510, [2, 1, 6, 255]),
+    ] {
+        let offset = (y * 512 + x) * 4;
+        let actual = &placement.asset.rgba()[offset..][..4];
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(actual, wanted)| actual.abs_diff(wanted) <= 3)
+        );
+    }
+    drop(scene);
+    assert_eq!(document.buffer_usage().live, 0);
+}

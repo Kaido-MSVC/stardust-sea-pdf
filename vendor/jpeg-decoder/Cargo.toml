@@ -1,0 +1,15 @@
+[package]
+name = "jpeg-decoder"
+version = "0.3.2"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/image-rs/jpeg-decoder"
+publish = false
+
+[features]
+default = []
+platform_independent = []
+allocation-probe = []
+rayon = []
+nightly_aarch64_neon = []

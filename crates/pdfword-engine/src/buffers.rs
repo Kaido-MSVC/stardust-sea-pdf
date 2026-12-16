@@ -78,6 +78,42 @@ impl BufferPool {
     }
 }
 
+/// 預先扣除解碼器的總容量上限。成功後只保留實際像素容量。
+pub(crate) struct DecoderBudget {
+    bytes: usize,
+    pool: Rc<BufferPool>,
+}
+
+impl DecoderBudget {
+    pub(crate) fn reserve(pool: &Rc<BufferPool>, bytes: usize) -> Result<Self> {
+        pool.acquire(bytes)?;
+        Ok(Self {
+            bytes,
+            pool: Rc::clone(pool),
+        })
+    }
+
+    pub(crate) fn into_pixels(mut self, items: Vec<u8>) -> Result<ManagedVec<u8>> {
+        let charged = items.capacity();
+        let Some(rest) = self.bytes.checked_sub(charged) else {
+            drop(items);
+            return Err(Error::Limit);
+        };
+        self.bytes = rest;
+        Ok(ManagedVec {
+            items,
+            charged,
+            pool: Rc::clone(&self.pool),
+        })
+    }
+}
+
+impl Drop for DecoderBudget {
+    fn drop(&mut self) {
+        self.pool.release(self.bytes);
+    }
+}
+
 /// 依容量計入 [`BufferPool`] 的 `Vec`。不會縮減容量，因此計數只在成長及釋放時變動。
 #[derive(Debug)]
 pub(crate) struct ManagedVec<T> {
@@ -185,6 +221,7 @@ impl<T> DerefMut for ManagedVec<T> {
 
 impl<T> Drop for ManagedVec<T> {
     fn drop(&mut self) {
+        drop(mem::take(&mut self.items));
         self.pool.release(self.charged);
     }
 }

@@ -45,6 +45,7 @@ impl fmt::Display for ReadError {
             Error::Limit => "超出解析資源上限",
             Error::Render => "無法繪製頁面",
             Error::InvalidGeometry => "PDF 頁框或座標無效",
+            Error::Allocation(_) => "JPEG 配置失敗",
             Error::PageIndex => "頁面索引無效",
         };
         write!(f, "{reason}（{:?}/{:?}", self.stage, self.code)?;
