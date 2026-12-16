@@ -1,5 +1,9 @@
 # Stardust Sea PDF 開發進度
 
+## 2026-12-16　JPEG 工作生命週期複審完成
+
+從乾淨的 `999d996` 接續。[ADR-003](ADR-003.md) 採用 0.3.2 的同步工作者最小修補。工作生命週期、預算契約、取消與錯誤、P3-2 正式實作均 GO。Windows 與 Ubuntu Rust 1.85.0 各通過 25 項原型案例，客體正常關機。詳見[原型證據](P3-BUILD-MATRIX.md)及[限制](P3-ACCEPTANCE.md)。本輪僅變更文件及獨立原型。P3-1 仍待完成，其後依既定順序接入 JPEG。P3 正式產品尚未通過。
+
 ## 2026-12-16　P3-1 垂直度量檢查點
 
 正式 Scene 已支援 Identity-V 的 W2／DW2 度量、垂直原點及 TJ 調距。Windows Rust 1.85.0 鎖定離線測試 103/103，stable 嚴格 Clippy 通過。P2 保留證據 108/108 通過大小與 SHA-256 核對。未新增相依。P3-1 其餘字型及驗收項目仍待完成。P3-2 的 JPEG 工作生命週期需 [Astra 架構複審](P3-ARCHITECTURE-REVIEW.md) 後才可接入。

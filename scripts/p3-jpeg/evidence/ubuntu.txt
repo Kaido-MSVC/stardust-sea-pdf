@@ -1,0 +1,61 @@
+Ubuntu 24.04.5 LTS
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+host: x86_64-unknown-linux-gnu
+P3_PROBE_START=jpeg
+Cargo.lock: OK
+Cargo.toml: OK
+codec/Cargo.toml: OK
+codec/LICENSE-APACHE: OK
+codec/LICENSE-MIT: OK
+codec/src/arch/mod.rs: OK
+codec/src/arch/neon.rs: OK
+codec/src/arch/ssse3.rs: OK
+codec/src/arch/wasm.rs: OK
+codec/src/decoder/lossless.rs: OK
+codec/src/decoder.rs: OK
+codec/src/error.rs: OK
+codec/src/huffman.rs: OK
+codec/src/idct.rs: OK
+codec/src/lib.rs: OK
+codec/src/marker.rs: OK
+codec/src/parser.rs: OK
+codec/src/upsampler.rs: OK
+codec/src/worker/immediate.rs: OK
+codec/src/worker/mod.rs: OK
+codec/src/worker/multithreaded.rs: OK
+codec/src/worker/rayon.rs: OK
+gray.jpg: OK
+half.jpg: OK
+large.jpg: OK
+probe.rs: OK
+progressive.jpg: OK
+rgb.jpg: OK
+gray Normal 32x16 reserve=1050656 coeff=0 rows=2 live=0 lag=None
+rgb Normal 64x32 reserve=1067200 coeff=0 rows=12 live=0 lag=None
+half Normal 1501x4 reserve=1280138 coeff=0 rows=3 live=0 lag=None
+progressive Normal 2048x1024 reserve=36057088 coeff=25165824 rows=384 live=0 lag=None
+progressive Before skipped live=0
+progressive ShortBudget skipped live=0
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(596.9µs)
+progressive Truncated 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=None
+progressive Invalid 2048x1024 reserve=36057088 coeff=0 rows=0 live=0 lag=None
+progressive Last 2048x1024 reserve=36057088 coeff=25165824 rows=384 live=0 lag=Some(198.9597ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(46.7µs)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(35.5µs)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(38.4µs)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(37µs)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(36.1µs)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(36.4µs)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(37.4µs)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(41.8µs)
+large Normal 3000x3000 reserve=42142576 coeff=0 rows=1125 live=0 lag=None
+large Before skipped live=0
+large ShortBudget skipped live=0
+large During 3000x3000 reserve=42142576 coeff=0 rows=561 live=0 lag=Some(160.2µs)
+large Truncated 3000x3000 reserve=42142576 coeff=0 rows=747 live=0 lag=None
+large Invalid 3000x3000 reserve=42142576 coeff=0 rows=0 live=0 lag=None
+large Last 3000x3000 reserve=42142576 coeff=0 rows=1125 live=0 lag=Some(738.5889ms)
+PASS decoder/worker/rows/max_row_bytes=[0, 0, 4343, 192000]
+P3_PROBE_RESULT=jpeg:0
+P3_PROBE_EXIT=0
+[  482.558710] reboot: Power down

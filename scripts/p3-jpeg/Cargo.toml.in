@@ -1,0 +1,16 @@
+[package]
+name = "jpeg-lifetime"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace]
+exclude = ["codec"]
+
+[[bin]]
+name = "probe"
+path = "probe.rs"
+
+[dependencies]
+jpeg-decoder = { path = "codec", version = "=0.3.2", default-features = false, features = ["platform_independent"] }

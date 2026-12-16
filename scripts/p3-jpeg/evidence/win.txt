@@ -1,0 +1,26 @@
+gray Normal 32x16 reserve=1050656 coeff=0 rows=2 live=0 lag=None
+rgb Normal 64x32 reserve=1067200 coeff=0 rows=12 live=0 lag=None
+half Normal 1501x4 reserve=1280138 coeff=0 rows=3 live=0 lag=None
+progressive Normal 2048x1024 reserve=36057088 coeff=25165824 rows=384 live=0 lag=None
+progressive Before skipped live=0
+progressive ShortBudget skipped live=0
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.5111ms)
+progressive Truncated 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=None
+progressive Invalid 2048x1024 reserve=36057088 coeff=0 rows=0 live=0 lag=None
+progressive Last 2048x1024 reserve=36057088 coeff=25165824 rows=384 live=0 lag=Some(18.7985ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.5379ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.5476ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.5046ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.5309ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.5728ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.4506ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.4903ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.5274ms)
+large Normal 3000x3000 reserve=42142576 coeff=0 rows=1125 live=0 lag=None
+large Before skipped live=0
+large ShortBudget skipped live=0
+large During 3000x3000 reserve=42142576 coeff=0 rows=561 live=0 lag=Some(709.2µs)
+large Truncated 3000x3000 reserve=42142576 coeff=0 rows=747 live=0 lag=None
+large Invalid 3000x3000 reserve=42142576 coeff=0 rows=0 live=0 lag=None
+large Last 3000x3000 reserve=42142576 coeff=0 rows=1125 live=0 lag=Some(70.934ms)
+PASS decoder/worker/rows/max_row_bytes=[0, 0, 4343, 192000]

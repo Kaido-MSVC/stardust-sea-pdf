@@ -1,5 +1,56 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-16　JPEG 同步工作驗收
+
+Windows x64 MSVC 及 Ubuntu 24.04.5 x64 GNU 均為 rustc 1.85.0 (4d91de4e4)，Release、--locked --offline。兩平台各 25/25，獨立驗證程式由 SOF 重算尺寸、取樣與預扣，核對 28 個輸入及兩份結果。原始紀錄摘要見 [Windows](scripts/p3-jpeg/evidence/win.txt) 與 [Ubuntu](scripts/p3-jpeg/evidence/ubuntu.txt)。
+
+| 樣本 | 來源 → IDCT 結果 | 預扣位元組 | Decoder 係數容量 | 正常分量列數 |
+|---|---|---:|---:|---:|
+| Gray | 32×16 → 32×16 | 1,050,656 | 0 | 2 |
+| 4:4:4 | 64×32 → 64×32 | 1,067,200 | 0 | 12 |
+| 4:2:2 | 3001×8 → 1501×4 | 1,280,138 | 0 | 3 |
+| 4:2:0 漸進 | 4096×2048 → 2048×1024 | 36,057,088 | 25,165,824 | 384 |
+| 4:2:0 循序 | 6000² → 3000² | 42,142,576 | 0 | 1125 |
+
+五次正常解碼逐像素核對固定色，容差 3。後兩圖各加六例，涵蓋解碼前取消、預算少一位元組、中途取消、截斷、無效標頭與末次讀取取消。漸進圖再連續八次中途取消。每平台累計 4343 次分量列處理，最大單列 192000 位元組，均在解碼呼叫端。循序圖在 561 列時取消、747 列時截斷。漸進圖中途取消及截斷尚未產生工作列，已持有 25,165,824 位元組係數。每例結束時 live 為零，最終 Decoder 與工作者存活計數均為零。
+
+| 取消信號至丟棄結果並歸還預扣 | Windows | Ubuntu QEMU TCG |
+|---|---:|---:|
+| 漸進中途，9 次最大值 | 1.573 ms | 0.597 ms |
+| 循序中途 | 0.709 ms | 0.160 ms |
+| 漸進末次讀取 | 18.799 ms | 198.960 ms |
+| 循序末次讀取 | 70.934 ms | 738.589 ms |
+
+末次讀取包含 EOI，兩種解碼均傳回像素，提交數為零。計時含測試觀測與釋放。TCG 時間僅供此次模擬環境參考，所有數值均為樣本觀測。客體 44.03 秒完成編譯，P3_PROBE_RESULT=jpeg:0、P3_PROBE_EXIT=0、reboot: Power down，QEMU 離開 0。原始紀錄 target/jpeg-win.log SHA-256 為 `3ab191e4169c611bee62bb66faae122c91175d5396a719c9a38c65572bb0cdbf`，target/jpeg-ubuntu.log 為 `e239404e23b77d9bdb02611ca6daad85c7168ef178aa6f08a9cde6508cd92789`。
+
+## JPEG 同步原型重現方式
+
+基準 `999d996`。使用 [ADR-003](ADR-003.md) 的固定來源和 [scripts/p3-jpeg](scripts/p3-jpeg)。原型 Rust 2024，MSRV 1.85.0。上游 crate 為 Rust 2021、MSRV 1.61，原型只啟用 platform_independent，傳遞相依為零。工作區產品鎖定檔未納入此原型。
+
+在專案根目錄用 PowerShell 7 執行。輸出需使用新位置，既有證據請先保留。沿用 P3-0 的五份 JFIF 與 P2 的離線工具鏈。prepare.py 核對上游封存後只取出執行所需來源、清單及兩份授權，套用同步修補及觀測點。整套輸入 28 檔的 SHA256SUMS 本身須符合 `c964c29fd545505af1e8a82e99dd5a0da8b9fec97672d22b47beda8eb0ba0d97`。Cargo.lock 的 SHA-256 為 `fdd9bb2fe69e1e60f8a58dd9e13594c525ee468eb6ce47600d87c93779926520`。
+
+~~~powershell
+$archive = (Get-Item "$env:USERPROFILE/.cargo/registry/cache/*/jpeg-decoder-0.3.2.crate").FullName
+py -3.14 scripts/p3-jpeg/prepare.py $archive target/p3-preflight/review target/jpeg-data
+if ($LASTEXITCODE) { throw '輸入核對失敗' }
+Push-Location target/jpeg-data
+try {
+    cargo +1.85.0 run --release --locked --offline --target-dir ../p3-preflight/build 2>&1 | Tee-Object ../jpeg-win.log
+    if ($LASTEXITCODE) { throw 'Windows 驗證失敗' }
+} finally {
+    Pop-Location
+}
+pwsh -NoProfile -File scripts/p3-jpeg/guest.ps1
+if ($LASTEXITCODE) { throw '客體驗證失敗' }
+py -3.14 scripts/p3-jpeg/verify.py target/jpeg-data target/jpeg-win.log target/jpeg-ubuntu.log
+~~~
+
+本次 Windows 初次準備時，Cargo 把路徑相依當成工作區成員，離線解析缺少上游開發用 criterion。已在原型工作區排除 codec 成員，僅使用其函式庫。Windows 從 target/jpeg-check 執行，與客體媒體 target/jpeg-data 的 28 份輸入逐一比對相同。重現時可共用後者。客體腳本沿用 P3-0 的 adr-seed/user-data，改為核對輸入後執行 JPEG Release。既有 QEMU 使用 TCG、4 vCPU、4096 MiB、無網卡、guest-runtime.qcow2 暫存快照、唯讀媒體和 /usr/bin/gcc。客體安裝僅在快照內，程式以 nobody 在 2 GiB 工作限制下執行。序列紀錄的網路等待逾時及停用 serial-getty 與離線、專用序列輸出的設定相符。
+
+Windows 原型 rustfmt 檢查通過。stable Clippy 使用 --no-deps --release --offline --locked -- -D warnings 檢查原型，固定版路徑相依另有 8 則舊 asmjs 條件警告。cargo-audit 0.22.2 以本機 RustSec `e6a4960f44887d97ef7978baf51dbfcb12c89ef2` 對含原版 jpeg-decoder 的 scripts/p3-review/Cargo.lock 執行 --no-fetch --deny warnings，1651 則通報，零命中。此項只涵蓋 registry 控制組及該快照，修補差異由本次原始碼複審涵蓋。
+
+## 以下為 P3-0 歷史矩陣
+
 2026-12-16。基準 92d54ac，正式產品 9b18f85，產品 Cargo.lock SHA-256 為 5DC0E917F17A7371CD31768F3E6DC77D0B6D81994D5F3651CC5B9360AC1FAB25。原型 [scripts/p3-review](scripts/p3-review) 是獨立、禁止發布的 Rust 2024 工作區。兩平台均使用 rustc 1.85.0 (4d91de4e4)、相同的鎖定圖，無需調高 MSRV。
 
 | 環境 | 鎖定離線建置 | 實際執行 |
