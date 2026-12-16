@@ -43,6 +43,13 @@ def prepare(dest):
     expected = json.loads((HERE / "patched-sha256.json").read_text())
     if actual != expected:
         raise ValueError("patched tree checksum mismatch")
+    subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--unsafe-paths",
+                    str(HERE / "dash.patch")], cwd=dest, check=True)
+    expected.update(json.loads((HERE / "dash-sha256.json").read_text()))
+    actual = {p.relative_to(dest).as_posix(): digest(p.read_bytes())
+              for name in UPSTREAM for p in sorted((dest / name).rglob("*")) if p.is_file()}
+    if actual != expected:
+        raise ValueError("final patched tree checksum mismatch")
 
 if __name__ == "__main__":
     prepare(Path(sys.argv[1]).resolve())

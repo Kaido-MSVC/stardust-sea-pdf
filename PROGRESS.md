@@ -1,5 +1,9 @@
 # Stardust Sea PDF 開發進度
 
+## ADR-005 方案 B 最終檢查點
+
+接續 66795dd 完成受管虛線與描邊控制組對照。方案 B 最終 NO-GO，正式 P3-3 重放 NO-GO。P1、P2、P3-1、P3-2 維持 PASS／GO。P2 清單 108 份 SHA-256 全相符。原型、完整兩段差異、雜湊與重現程序見 [raster-b](scripts/p3-review/raster-b/)。
+
 ## P3-3 方案 B 原型檢查點
 
 接續 6fa6dd9 完成填色及遮罩子集、整頁逐列交付、文件池轉接及受管拒絕原型。虛線和描邊仍有未受管配置，完整接入 NO-GO。P1、P2、P3-1、P3-2 維持 PASS／GO，P2 清單 108 份 SHA-256 核對全相符。固定版補丁與重現資料在 [raster-b](scripts/p3-review/raster-b/)。

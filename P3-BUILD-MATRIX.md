@@ -1,6 +1,60 @@
 # P3-0 建置與執行矩陣
 
 
+## ADR-005 最終雙平台驗證
+
+本輪在 66795dd 的 [raster-b](scripts/p3-review/raster-b/) 上追加虛線配置修補。原型先比對同版 Registry 的虛線路徑，逐動詞比對座標位元，再用原有輪廓描邊器走實線及虛線。3 種端帽 × 4 種接角 × 2 種線型 × 4 方向 × 2 種 AA 狀態，共 192 組。每組都含曲線、尖角、閉合曲線或折線、非矩形裁切、半透明 Multiply，逐位元組比較完整 RGBA8。未量測專屬的 cubic cusp 分支是否每組命中，也未以這些案例冒充可失敗描邊或細線的正式像素驗收。
+
+| 平台 | 結果 |
+|---|---|
+| Windows x64 MSVC | Rust 1.85.0 Release、locked、offline。既有 stable fmt、Clippy -D warnings 通過。192 組零差異，虛線 21 次配置及 222 次取消 |
+| Ubuntu 24.04.5 x64 | 既有 QEMU，Rust 1.85.0 x86_64-unknown-linux-gnu。Release、locked、offline、同版 rustfmt 及嚴格 Clippy 通過。輸出與 Windows 一致，P3_PROBE_RESULT=raster:0、P3_PROBE_EXIT=0，正常關機。首次啟動在檢出命令未展開 --stroke 後中止，該次未列為驗收。 |
+
+```powershell
+pwsh -NoProfile -File scripts/p3-review/raster-b/stage.ps1 -Destination target/raster-adr005-final
+$env:CARGO_TARGET_DIR = (Resolve-Path target/p3-preflight/build).Path
+rustfmt --edition 2024 --check --config skip_children=true scripts/p3-review/raster-b/probe.rs scripts/p3-review/raster-b/stroke-probe.rs
+cargo clippy --release --locked --offline --manifest-path target/raster-adr005-final/Cargo.toml -- -D warnings
+cargo +1.85.0 run --release --locked --offline --manifest-path target/raster-adr005-final/Cargo.toml -- --stroke
+pwsh -NoProfile -File scripts/p3-review/raster-b/guest.ps1
+```
+
+參照先前紀錄保留八組整頁、280 次配置及 9,734 次取消成功紀錄。新原型覆蓋虛線間隔、量測點、Segment、輸出、最終動詞及點容量，可溢位拒絕且失敗／取消時保留原輸出、額度返回同一基準，並以原池重試。標準輸出如下。
+
+```text
+STROKE_ORACLE cases=192 diff=0
+PASS dash allocations=21 checkpoints=222 assets=82882 peak=256701
+```
+
+82,882 bytes 為正式 BufferPool 中持有的既有 PDF 測例、字型測例與實際照片的原始 bytes。256,701 bytes 是同池的受管容量峰值，涵蓋原型虛線、填色及遮罩。這些 PDF／TTF 樣本是合成測例。照片為既有 NASA 公有領域來源。這一峰值未包含上游非受管描邊、對照組及真實 PDF 的產品解析與解碼。未執行 OS 拒絕配置或全程序 OOM。
+
+### 描邊容量與實際 PDF 補充量測
+
+使用 [growth-probe.rs](scripts/p3-review/raster-b/growth-probe.rs) 取代另一個暫存工作區的 probe.rs，透過同一鎖定檔與 Rust 1.85.0 Release offline 執行，參數不含 --stroke。其非共線返折 cubic 控制點為 (28,70)、(75,30)、(51,28)、(52,72)，中點導數為零。輸入 2 個動詞、4 個點，Round 端帽及接角、寬 4.25。解析度比例 1、4、16、64 分別輸出 70／110、70／108、72／112、78／124 個動詞／點。即使比例 1 的輸出下限也超過外輪廓 3 倍初始保留。此測量只給輸出大小下限，未把輪廓長度當配置峰值。
+
+使用同版產品引擎在 Windows 逐頁試讀六份既有實際表單，共 10 頁。只使用唯讀資料路徑，沒有複製實檔到客體或提交。觀察到 Scene 同時存活的文件受管容量最大 **3,073,728 bytes**，產品文件池單一文件峰值最大 **18,730,675 bytes**。Scene 釋放後各頁回到 0 bytes。六份成功實檔有文字和向量，圖片事件均為 0。另試讀既有圖片 PDF fixture，該頁回傳 Unsupported，沒有當作零圖片的成功證據。未將此組解析量測與原型容量相加冒充共用峰值。
+
+```powershell
+cargo +1.85.0 build -p pdfword-engine --lib --release --locked --offline
+rustc +1.85.0 --edition 2024 -C opt-level=3 -L dependency=target/release/deps --extern pdfword_engine=target/release/libpdfword_engine.rlib -o target/raster-document-probe.exe scripts/p3-review/raster-b/document-probe.rs
+$files = Get-ChildItem 'D:/projects/pdfword/pdf-test' -File -Filter '*.pdf' | Sort-Object Name
+& ./target/raster-document-probe.exe @($files.FullName)
+```
+
+### 封存與安全證據
+
+| 項目 | SHA-256 |
+|---|---|
+| 上游兩個 0.12.0 封存及第一段補丁 | 沿用下節鎖定雜湊 |
+| dash.patch | `1b3206b2c9548272818c0c833faab8f1e7d0da9900d78a6dfccfbd7cdabc36cc` |
+| dash-sha256.json | `ad572195e0cd21da283ea583b4ff6ad896a9911ab7164d0fdb744a19d71cf316` |
+| probe.rs | `d7d8db353f6e96b2061b12be8806fc834d06fe83c26a826bd7c6611f1bd68cc0` |
+| stroke-probe.rs | `65f446d35ca06e598b576379d8f6dabd7990b94665f8e0b3361fdefa61b6177d` |
+| 原型 Cargo.lock | `8e330580307734606b057cac2a28cd4c1c73a92f8dd65ac6899c795590fd63b6` |
+
+客體啟動前重建原始封存與完整兩段補丁。通過上游封存與最終樹 220 檔雜湊核對。鎖定圖與既有通知相同，沒有新 Registry 相依。BSD-3-Clause 上游 LICENSE 與原著作權保留。Registry 控制組執行 `cargo audit --no-fetch --deny warnings --file scripts/p3-review/raster/Cargo.lock --json`，RustSec e6a4960f44887d97ef7978baf51dbfcb12c89ef2，1651 則，零命中、零警告。結果適用固定快照與原版控制組。
+
+
 ## 方案 B 受管整頁原型矩陣
 
 基準為 6fa6dd9。[原型工作區](scripts/p3-review/raster-b/)同時連結 registry tiny-skia／tiny-skia-path 0.12.0 與兩份改名補丁。畫布完整渲染一次，成功後才逐列輸出。先前八組分帶反例仍在下節。

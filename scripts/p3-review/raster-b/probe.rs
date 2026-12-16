@@ -312,7 +312,14 @@ fn render(doc: &Document, r: usize, aa: bool, output: &mut [u8; BYTES]) -> Rende
     Ok(())
 }
 
+#[path = "stroke-probe.rs"]
+mod stroke_probe;
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--stroke") {
+        stroke_probe::run();
+        return;
+    }
     let doc = Document::new(256 << 20);
     let mut assets: ManagedVec<u8> = ManagedVec::new(&doc.pool);
     assets.reserve_total(ASSETS).unwrap();

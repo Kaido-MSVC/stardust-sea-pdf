@@ -4,7 +4,11 @@ $dir = 'scripts/p3-review/raster-b'
 python "$dir/prepare.py" $Destination
 if ($LASTEXITCODE) { throw '固定版補丁重建失敗' }
 Copy-Item "$dir/Cargo.toml.in" "$Destination/Cargo.toml"
-Copy-Item "$dir/Cargo.lock","$dir/probe.rs" $Destination
+Copy-Item "$dir/Cargo.lock","$dir/probe.rs","$dir/stroke-probe.rs" $Destination
+$assets = New-Item -ItemType Directory "$Destination/stroke-assets"
+Copy-Item 'crates/pdfword-engine/tests/fixtures/p3-font/vertical.pdf',
+    'crates/pdfword-engine/tests/fixtures/p3-font/test.ttf',
+    'crates/pdfword-engine/tests/fixtures/p3-image/photo.jpg' $assets
 $pool = [IO.File]::ReadAllText((Resolve-Path 'crates/pdfword-engine/src/buffers.rs'))
 $pool = $pool.Substring(0, $pool.IndexOf('#[cfg(test)]')).Replace([string][char]13, '')
 $adapter = @'

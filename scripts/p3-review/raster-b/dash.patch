@@ -1,0 +1,647 @@
+--- a/tiny-skia-path/src/dash.rs
++++ b/tiny-skia-path/src/dash.rs
+@@ -6,6 +6,8 @@
+ 
+ // This module is a mix of SkDashPath, SkDashPathEffect, SkContourMeasure and SkPathMeasure.
+ 
++use crate::budget::{Budget, Buffer, RenderError};
++use crate::BoundedPath;
+ use alloc::vec::Vec;
+ 
+ use arrayref::array_ref;
+@@ -163,11 +165,68 @@
+     /// Returns `None` when more than 1_000_000 dashes had to be produced
+     /// or when the final path has an invalid bounding box.
+     pub fn dash(&self, dash: &StrokeDash, resolution_scale: f32) -> Option<Path> {
+-        dash_impl(self, dash, resolution_scale)
+-    }
+-}
+-
+-fn dash_impl(src: &Path, dash: &StrokeDash, res_scale: f32) -> Option<Path> {
++        let mut builder = PathBuilder::new();
++        dash_impl(self, dash, resolution_scale, None, &mut builder).ok()?;
++        builder.finish()
++    }
++    /// Expands dashes while charging contour measurement and emitted commands.
++    pub fn try_dash_bounded<'a>(
++        &self,
++        dash: &StrokeDash,
++        resolution_scale: f32,
++        budget: &'a dyn Budget,
++    ) -> Result<Option<BoundedPath<'a>>, RenderError> {
++        budget.checkpoint()?;
++        let mut commands = Buffer::new(Some(budget));
++        dash_impl(self, dash, resolution_scale, Some(budget), &mut commands)?;
++        if commands.len() < 2 {
++            return Ok(None);
++        }
++        BoundedPath::build_optional(&commands, crate::Transform::identity(), budget)
++    }
++}
++
++trait DashSink {
++    fn emit(&mut self, segment: PathSegment) -> Result<(), RenderError>;
++    fn last_point(&self) -> Option<Point>;
++}
++impl DashSink for PathBuilder {
++    fn emit(&mut self, segment: PathSegment) -> Result<(), RenderError> {
++        match segment {
++            PathSegment::MoveTo(p) => self.move_to(p.x, p.y),
++            PathSegment::LineTo(p) => self.line_to(p.x, p.y),
++            PathSegment::QuadTo(p, q) => self.quad_to_pt(p, q),
++            PathSegment::CubicTo(p, q, r) => self.cubic_to_pt(p, q, r),
++            PathSegment::Close => self.close(),
++        }
++        Ok(())
++    }
++    fn last_point(&self) -> Option<Point> {
++        PathBuilder::last_point(self)
++    }
++}
++impl DashSink for Buffer<'_, PathSegment> {
++    fn emit(&mut self, segment: PathSegment) -> Result<(), RenderError> {
++        self.push(segment, "dash output")
++    }
++    fn last_point(&self) -> Option<Point> {
++        match *self.last()? {
++            PathSegment::MoveTo(p)
++            | PathSegment::LineTo(p)
++            | PathSegment::QuadTo(_, p)
++            | PathSegment::CubicTo(_, _, p) => Some(p),
++            PathSegment::Close => None,
++        }
++    }
++}
++
++fn dash_impl(
++    src: &Path,
++    dash: &StrokeDash,
++    res_scale: f32,
++    budget: Option<&dyn Budget>,
++    pb: &mut impl DashSink,
++) -> Result<(), RenderError> {
+     // We do not support the `cull_path` branch here.
+     // Skia has a lot of code for cases when a path contains only a single zero-length line
+     // or when a path is a rect. Not sure why.
+@@ -180,9 +239,9 @@
+         x % 2 == 0
+     }
+ 
+-    let mut pb = PathBuilder::new();
+     let mut dash_count = 0.0;
+-    for contour in ContourMeasureIter::new(src, res_scale) {
++    let mut contours = ContourMeasureIter::new(src, res_scale);
++    while let Some(contour) = contours.try_next(budget)? {
+         let mut skip_first_segment = contour.is_closed;
+         let mut added_segment = false;
+         let length = contour.length;
+@@ -199,7 +258,7 @@
+         const MAX_DASH_COUNT: usize = 1000000;
+         dash_count += length * (dash.array.len() >> 1) as f32 / dash.interval_len.get();
+         if dash_count > MAX_DASH_COUNT as f32 {
+-            return None;
++            return Err(RenderError::Limit);
+         }
+ 
+         // Using double precision to avoid looping indefinitely due to single precision rounding
+@@ -208,11 +267,14 @@
+         let mut d_len = dash.first_len;
+ 
+         while distance < length {
++            if let Some(budget) = budget {
++                budget.checkpoint()?;
++            }
+             debug_assert!(d_len >= 0.0);
+             added_segment = false;
+             if is_even(index) && !skip_first_segment {
+                 added_segment = true;
+-                contour.push_segment(distance, distance + d_len, true, &mut pb);
++                contour.push_segment(distance, distance + d_len, true, pb)?;
+             }
+ 
+             distance += d_len;
+@@ -233,11 +295,11 @@
+ 
+         // extend if we ended on a segment and we need to join up with the (skipped) initial segment
+         if contour.is_closed && is_even(dash.first_index) && dash.first_len >= 0.0 {
+-            contour.push_segment(0.0, dash.first_len, !added_segment, &mut pb);
+-        }
+-    }
+-
+-    pb.finish()
++            contour.push_segment(0.0, dash.first_len, !added_segment, pb)?;
++        }
++    }
++
++    Ok(())
+ }
+ 
+ const MAX_T_VALUE: u32 = 0x3FFFFFFF;
+@@ -259,13 +321,12 @@
+             tolerance: CHEAP_DIST_LIMIT * res_scale.invert(),
+         }
+     }
+-}
+-
+-impl Iterator for ContourMeasureIter<'_> {
+-    type Item = ContourMeasure;
+ 
+     // If it encounters a zero-length contour, it is skipped.
+-    fn next(&mut self) -> Option<Self::Item> {
++    fn try_next<'b>(
++        &mut self,
++        budget: Option<&'b dyn Budget>,
++    ) -> Result<Option<ContourMeasure<'b>>, RenderError> {
+         // Note:
+         // as we accumulate distance, we have to check that the result of +=
+         // actually made it larger, since a very small delta might be > 0, but
+@@ -273,24 +334,33 @@
+         //
+         // We do this check below, and in compute_quad_segs and compute_cubic_segs
+ 
+-        let mut contour = ContourMeasure::default();
++        let mut contour = ContourMeasure {
++            points: Buffer::new(budget),
++            segments: Buffer::new(budget),
++            length: 0.0,
++            is_closed: false,
++            budget,
++        };
+ 
+         let mut point_index = 0;
+         let mut distance = 0.0;
+         let mut have_seen_close = false;
+         let mut prev_p = Point::zero();
+         while let Some(seg) = self.iter.next() {
++            if let Some(budget) = budget {
++                budget.checkpoint()?;
++            }
+             match seg {
+                 PathSegment::MoveTo(p0) => {
+-                    contour.points.push(p0);
++                    contour.points.push(p0, "dash points")?;
+                     prev_p = p0;
+                 }
+                 PathSegment::LineTo(p0) => {
+                     let prev_d = distance;
+-                    distance = contour.compute_line_seg(prev_p, p0, distance, point_index);
++                    distance = contour.compute_line_seg(prev_p, p0, distance, point_index)?;
+ 
+                     if distance > prev_d {
+-                        contour.points.push(p0);
++                        contour.points.push(p0, "dash points")?;
+                         point_index += 1;
+                     }
+ 
+@@ -307,11 +377,11 @@
+                         MAX_T_VALUE,
+                         point_index,
+                         self.tolerance,
+-                    );
++                    )?;
+ 
+                     if distance > prev_d {
+-                        contour.points.push(p0);
+-                        contour.points.push(p1);
++                        contour.points.push(p0, "dash points")?;
++                        contour.points.push(p1, "dash points")?;
+                         point_index += 2;
+                     }
+ 
+@@ -329,12 +399,12 @@
+                         MAX_T_VALUE,
+                         point_index,
+                         self.tolerance,
+-                    );
++                    )?;
+ 
+                     if distance > prev_d {
+-                        contour.points.push(p0);
+-                        contour.points.push(p1);
+-                        contour.points.push(p2);
++                        contour.points.push(p0, "dash points")?;
++                        contour.points.push(p1, "dash points")?;
++                        contour.points.push(p2, "dash points")?;
+                         point_index += 3;
+                     }
+ 
+@@ -352,7 +422,7 @@
+         }
+ 
+         if !distance.is_finite() {
+-            return None;
++            return Err(RenderError::Geometry);
+         }
+ 
+         if have_seen_close {
+@@ -363,10 +433,10 @@
+                 first_pt,
+                 distance,
+                 point_index,
+-            );
++            )?;
+ 
+             if distance > prev_d {
+-                contour.points.push(first_pt);
++                contour.points.push(first_pt, "dash points")?;
+             }
+         }
+ 
+@@ -374,9 +444,9 @@
+         contour.is_closed = have_seen_close;
+ 
+         if contour.points.is_empty() {
+-            None
++            Ok(None)
+         } else {
+-            Some(contour)
++            Ok(Some(contour))
+         }
+     }
+ }
+@@ -405,22 +475,22 @@
+     }
+ }
+ 
+-#[derive(Default, Debug)]
+-struct ContourMeasure {
+-    segments: Vec<Segment>,
+-    points: Vec<Point>,
++struct ContourMeasure<'a> {
++    budget: Option<&'a dyn Budget>,
++    segments: Buffer<'a, Segment>,
++    points: Buffer<'a, Point>,
+     length: f32,
+     is_closed: bool,
+ }
+ 
+-impl ContourMeasure {
++impl ContourMeasure<'_> {
+     fn push_segment(
+         &self,
+         mut start_d: f32,
+         mut stop_d: f32,
+         start_with_move_to: bool,
+-        pb: &mut PathBuilder,
+-    ) {
++        pb: &mut impl DashSink,
++    ) -> Result<(), RenderError> {
+         if start_d < 0.0 {
+             start_d = 0.0;
+         }
+@@ -431,22 +501,22 @@
+ 
+         if !(start_d <= stop_d) {
+             // catch NaN values as well
+-            return;
++            return Ok(());
+         }
+ 
+         if self.segments.is_empty() {
+-            return;
++            return Ok(());
+         }
+ 
+         let (seg_index, mut start_t) = match self.distance_to_segment(start_d) {
+             Some(v) => v,
+-            None => return,
++            None => return Ok(()),
+         };
+         let mut seg = self.segments[seg_index];
+ 
+         let (stop_seg_index, stop_t) = match self.distance_to_segment(stop_d) {
+             Some(v) => v,
+-            None => return,
++            None => return Ok(()),
+         };
+         let stop_seg = self.segments[stop_seg_index];
+ 
+@@ -460,7 +530,7 @@
+                 Some(&mut p),
+                 None,
+             );
+-            pb.move_to(p.x, p.y);
++            pb.emit(PathSegment::MoveTo(p))?;
+         }
+ 
+         if seg.point_index == stop_seg.point_index {
+@@ -470,17 +540,20 @@
+                 start_t,
+                 stop_t,
+                 pb,
+-            );
++            )?;
+         } else {
+             let mut new_seg_index = seg_index;
+             loop {
++                if let Some(budget) = self.budget {
++                    budget.checkpoint()?;
++                }
+                 segment_to(
+                     &self.points[seg.point_index..],
+                     seg.kind,
+                     start_t,
+                     NormalizedF32::ONE,
+                     pb,
+-                );
++                )?;
+ 
+                 let old_point_index = seg.point_index;
+                 loop {
+@@ -504,8 +577,9 @@
+                 NormalizedF32::ZERO,
+                 stop_t,
+                 pb,
+-            );
+-        }
++            )?;
++        }
++        Ok(())
+     }
+ 
+     fn distance_to_segment(&self, distance: f32) -> Option<(usize, NormalizedF32)> {
+@@ -545,22 +619,28 @@
+         p1: Point,
+         mut distance: f32,
+         point_index: usize,
+-    ) -> f32 {
++    ) -> Result<f32, RenderError> {
++        if let Some(budget) = self.budget {
++            budget.checkpoint()?;
++        }
+         let d = p0.distance(p1);
+         debug_assert!(d >= 0.0);
+         let prev_d = distance;
+         distance += d;
+         if distance > prev_d {
+             debug_assert!(point_index < self.points.len());
+-            self.segments.push(Segment {
+-                distance,
+-                point_index,
+-                t_value: MAX_T_VALUE,
+-                kind: SegmentType::Line,
+-            });
+-        }
+-
+-        distance
++            self.segments.push(
++                Segment {
++                    distance,
++                    point_index,
++                    t_value: MAX_T_VALUE,
++                    kind: SegmentType::Line,
++                },
++                "dash segments",
++            )?;
++        }
++
++        Ok(distance)
+     }
+ 
+     fn compute_quad_segs(
+@@ -573,7 +653,10 @@
+         max_t: u32,
+         point_index: usize,
+         tolerance: f32,
+-    ) -> f32 {
++    ) -> Result<f32, RenderError> {
++        if let Some(budget) = self.budget {
++            budget.checkpoint()?;
++        }
+         if t_span_big_enough(max_t - min_t) != 0 && quad_too_curvy(p0, p1, p2, tolerance) {
+             let mut tmp = [Point::zero(); 5];
+             let half_t = (min_t + max_t) >> 1;
+@@ -588,7 +671,7 @@
+                 half_t,
+                 point_index,
+                 tolerance,
+-            );
++            )?;
+             distance = self.compute_quad_segs(
+                 tmp[2],
+                 tmp[3],
+@@ -598,23 +681,26 @@
+                 max_t,
+                 point_index,
+                 tolerance,
+-            );
++            )?;
+         } else {
+             let d = p0.distance(p2);
+             let prev_d = distance;
+             distance += d;
+             if distance > prev_d {
+                 debug_assert!(point_index < self.points.len());
+-                self.segments.push(Segment {
+-                    distance,
+-                    point_index,
+-                    t_value: max_t,
+-                    kind: SegmentType::Quad,
+-                });
+-            }
+-        }
+-
+-        distance
++                self.segments.push(
++                    Segment {
++                        distance,
++                        point_index,
++                        t_value: max_t,
++                        kind: SegmentType::Quad,
++                    },
++                    "dash segments",
++                )?;
++            }
++        }
++
++        Ok(distance)
+     }
+ 
+     fn compute_cubic_segs(
+@@ -628,7 +714,10 @@
+         max_t: u32,
+         point_index: usize,
+         tolerance: f32,
+-    ) -> f32 {
++    ) -> Result<f32, RenderError> {
++        if let Some(budget) = self.budget {
++            budget.checkpoint()?;
++        }
+         if t_span_big_enough(max_t - min_t) != 0 && cubic_too_curvy(p0, p1, p2, p3, tolerance) {
+             let mut tmp = [Point::zero(); 7];
+             let half_t = (min_t + max_t) >> 1;
+@@ -648,7 +737,7 @@
+                 half_t,
+                 point_index,
+                 tolerance,
+-            );
++            )?;
+             distance = self.compute_cubic_segs(
+                 tmp[3],
+                 tmp[4],
+@@ -659,23 +748,26 @@
+                 max_t,
+                 point_index,
+                 tolerance,
+-            );
++            )?;
+         } else {
+             let d = p0.distance(p3);
+             let prev_d = distance;
+             distance += d;
+             if distance > prev_d {
+                 debug_assert!(point_index < self.points.len());
+-                self.segments.push(Segment {
+-                    distance,
+-                    point_index,
+-                    t_value: max_t,
+-                    kind: SegmentType::Cubic,
+-                });
+-            }
+-        }
+-
+-        distance
++                self.segments.push(
++                    Segment {
++                        distance,
++                        point_index,
++                        t_value: max_t,
++                        kind: SegmentType::Cubic,
++                    },
++                    "dash segments",
++                )?;
++            }
++        }
++
++        Ok(distance)
+     }
+ }
+ 
+@@ -752,29 +844,29 @@
+     seg_kind: SegmentType,
+     start_t: NormalizedF32,
+     stop_t: NormalizedF32,
+-    pb: &mut PathBuilder,
+-) {
++    pb: &mut impl DashSink,
++) -> Result<(), RenderError> {
+     debug_assert!(start_t <= stop_t);
+ 
+     if start_t == stop_t {
+         if let Some(pt) = pb.last_point() {
+             // If the dash as a zero-length on segment, add a corresponding zero-length line.
+             // The stroke code will add end caps to zero length lines as appropriate.
+-            pb.line_to(pt.x, pt.y);
+-        }
+-
+-        return;
++            pb.emit(PathSegment::LineTo(pt))?;
++        }
++
++        return Ok(());
+     }
+ 
+     match seg_kind {
+         SegmentType::Line => {
+             if stop_t == NormalizedF32::ONE {
+-                pb.line_to(points[1].x, points[1].y);
++                pb.emit(PathSegment::LineTo(points[1]))?;
+             } else {
+-                pb.line_to(
++                pb.emit(PathSegment::LineTo(Point::from_xy(
+                     interp(points[0].x, points[1].x, stop_t),
+                     interp(points[0].y, points[1].y, stop_t),
+-                );
++                )))?;
+             }
+         }
+         SegmentType::Quad => {
+@@ -782,22 +874,22 @@
+             let mut tmp1 = [Point::zero(); 5];
+             if start_t == NormalizedF32::ZERO {
+                 if stop_t == NormalizedF32::ONE {
+-                    pb.quad_to_pt(points[1], points[2]);
++                    pb.emit(PathSegment::QuadTo(points[1], points[2]))?;
+                 } else {
+                     let stop_t = NormalizedF32Exclusive::new_bounded(stop_t.get());
+                     path_geometry::chop_quad_at(points, stop_t, &mut tmp0);
+-                    pb.quad_to_pt(tmp0[1], tmp0[2]);
++                    pb.emit(PathSegment::QuadTo(tmp0[1], tmp0[2]))?;
+                 }
+             } else {
+                 let start_tt = NormalizedF32Exclusive::new_bounded(start_t.get());
+                 path_geometry::chop_quad_at(points, start_tt, &mut tmp0);
+                 if stop_t == NormalizedF32::ONE {
+-                    pb.quad_to_pt(tmp0[3], tmp0[4]);
++                    pb.emit(PathSegment::QuadTo(tmp0[3], tmp0[4]))?;
+                 } else {
+                     let new_t = (stop_t.get() - start_t.get()) / (1.0 - start_t.get());
+                     let new_t = NormalizedF32Exclusive::new_bounded(new_t);
+                     path_geometry::chop_quad_at(&tmp0[2..], new_t, &mut tmp1);
+-                    pb.quad_to_pt(tmp1[1], tmp1[2]);
++                    pb.emit(PathSegment::QuadTo(tmp1[1], tmp1[2]))?;
+                 }
+             }
+         }
+@@ -806,26 +898,27 @@
+             let mut tmp1 = [Point::zero(); 7];
+             if start_t == NormalizedF32::ZERO {
+                 if stop_t == NormalizedF32::ONE {
+-                    pb.cubic_to_pt(points[1], points[2], points[3]);
++                    pb.emit(PathSegment::CubicTo(points[1], points[2], points[3]))?;
+                 } else {
+                     let stop_t = NormalizedF32Exclusive::new_bounded(stop_t.get());
+                     path_geometry::chop_cubic_at2(array_ref![points, 0, 4], stop_t, &mut tmp0);
+-                    pb.cubic_to_pt(tmp0[1], tmp0[2], tmp0[3]);
++                    pb.emit(PathSegment::CubicTo(tmp0[1], tmp0[2], tmp0[3]))?;
+                 }
+             } else {
+                 let start_tt = NormalizedF32Exclusive::new_bounded(start_t.get());
+                 path_geometry::chop_cubic_at2(array_ref![points, 0, 4], start_tt, &mut tmp0);
+                 if stop_t == NormalizedF32::ONE {
+-                    pb.cubic_to_pt(tmp0[4], tmp0[5], tmp0[6]);
++                    pb.emit(PathSegment::CubicTo(tmp0[4], tmp0[5], tmp0[6]))?;
+                 } else {
+                     let new_t = (stop_t.get() - start_t.get()) / (1.0 - start_t.get());
+                     let new_t = NormalizedF32Exclusive::new_bounded(new_t);
+                     path_geometry::chop_cubic_at2(array_ref![tmp0, 3, 4], new_t, &mut tmp1);
+-                    pb.cubic_to_pt(tmp1[1], tmp1[2], tmp1[3]);
+-                }
+-            }
+-        }
+-    }
++                    pb.emit(PathSegment::CubicTo(tmp1[1], tmp1[2], tmp1[3]))?;
++                }
++            }
++        }
++    }
++    Ok(())
+ }
+ 
+ fn t_span_big_enough(t_span: u32) -> u32 {
+--- a/tiny-skia-path/src/path_builder.rs
++++ b/tiny-skia-path/src/path_builder.rs
+@@ -443,6 +443,11 @@
+         transform: crate::Transform,
+         budget: &'a dyn crate::budget::Budget,
+     ) -> Result<Self, crate::budget::RenderError> {
++        Self::build_optional(segments, transform, budget)?.ok_or(crate::budget::RenderError::Geometry)
++    }
++    pub(crate) fn build_optional(
++        segments: &[crate::PathSegment], transform: crate::Transform, budget: &'a dyn crate::budget::Budget,
++    ) -> Result<Option<Self>, crate::budget::RenderError> {
+         use crate::budget::{Buffer, RenderError};
+         use crate::PathSegment::*;
+         budget.checkpoint()?;
+@@ -466,9 +471,10 @@
+                 Close => builder.close(),
+             }
+         }
++        if builder.len() < 2 { return Ok(None); }
+         let path = builder.finish().and_then(|path| path.transform(transform))
+             .ok_or(RenderError::Geometry)?;
+-        Ok(Self { path, _verbs: verb_charge, _points: point_charge })
++        Ok(Some(Self { path, _verbs: verb_charge, _points: point_charge }))
+     }
+ 
+     /// Borrows the device-space path while its buffers remain charged.
