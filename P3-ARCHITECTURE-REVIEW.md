@@ -1,5 +1,13 @@
 # P3 重大架構複審報告
 
+## 正式整合前補充：JPEG 工作生命週期複審
+
+2026-12-16，依 ADR-002 核對本機 Cargo 快取中固定版 `jpeg-decoder 0.3.2` 原始碼與版本文件。Windows／Ubuntu 的既定旗標 `platform_independent` 不排除原生 Rust 執行緒。在 `src/decoder.rs` 的 `select_worker`，目前比較輸出寬度平方與 `128 × 128`。對高於門檻的 8 位元循序或漸進工作，`src/worker/mod.rs` 在未開 Rayon 的原生目標選擇 `MpscWorker`。
+
+`src/worker/multithreaded.rs` 的 `create_worker` 使用無固定容量的 `mpsc::channel`，`AppendRow` 會移交係數向量。`spawn_worker_thread` 未保存 `JoinHandle`。若讀取在列已入列之後取消，`decode` 可提早傳回，工作端仍可繼續消化已排入的列，直到收件端發現通道斷開。解碼器的銷毀與取消後丟棄結果都未提供工作完成通知。公開 `Decoder` 介面也沒有控制工作類型或等待所有背景工作結束的方法。 [固定版本 API](https://docs.rs/jpeg-decoder/0.3.2/jpeg_decoder/struct.Decoder.html)
+
+係數及訊息的潛在峰值可另外按列數及分量推算，但現行 API 無法證明何時能安全歸還這筆預扣。持續保留預算直到文件結束也跨不過文件生命週期，削減輸出尺寸避開工作者則會改變 ADR-002 的縮放規則。正式路徑暫停。請 Astra 核定可控的同步解碼方案，或同版受控修補以提供有界佇列、取消與工作完成合約，再依原三項像素上限及 256 MiB 受管預算重驗。這是原始碼確認的整合缺口，尚無正式產品的配置或取消量測。
+
 2026-12-16，接續 92d54ac。比較 9b18f85 至複審起點僅有八份文件異動。本次只增加驗證程式和文件，正式原始碼與根 Cargo.lock 沿用 P2。詳見 [ADR-002](ADR-002.md)、[建置矩陣及重現步驟](P3-BUILD-MATRIX.md)。
 
 | 決策 | 判定 | 放行範圍 |

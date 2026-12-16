@@ -902,6 +902,56 @@ fn p2_scene_keeps_text_path_order_and_source_across_fragments() {
 }
 
 #[test]
+fn p3_identity_v_uses_pdf_origins_and_signed_vertical_displacements() {
+    use pdfword_engine::content::Event;
+
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(
+        CATALOG,
+        PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    let content =
+        b"BT /F 10 Tf 50 Tz 1 Tc 99 Tw 1 0 0 1 100 200 Tm [<0041> 200 <004200200043>] TJ ET";
+    let cmap = b"1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0041> <D83DDE00> endbfchar";
+    entries.extend([
+        (4, pdf.stream(4, &format!("/Length {}", content.len()), content), 0, 'n'),
+        (5, pdf.object(5, 0, b"<< /Subtype /Type0 /BaseFont /Example /Encoding /Identity-V /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>"), 0, 'n'),
+        (6, pdf.object(6, 0, b"<< /Subtype /CIDFontType2 /DW 600 /W [32 [800]] /DW2 [800 -1100] /W2 [65 [-900 200 700] 66 66 300 400 500] /FontDescriptor << /Ascent 800 /Descent -200 >> >>"), 0, 'n'),
+        (7, pdf.stream(7, &format!("/Length {}", cmap.len()), cmap), 0, 'n'),
+    ]);
+    pdf.table(&entries, "/Size 8 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let mut doc =
+        PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("可讀取合成 PDF");
+    let scene = doc.read_scene(0).expect("支援 Identity-V");
+    let [
+        Event::Text(first),
+        Event::Text(second),
+        Event::Text(space),
+        Event::Text(last),
+    ] = scene.events.as_slice()
+    else {
+        panic!("應按來源順序交付四個字碼");
+    };
+    assert_eq!(first.origin, [99., 193.]);
+    assert_eq!(second.origin, [98., 185.]);
+    assert_eq!(space.origin, [98., 186.]);
+    assert_eq!(last.origin, [98.5, 176.]);
+    assert!((first.cluster.advance_pt - 8.).abs() < 1e-9);
+    assert!((second.cluster.advance_pt - 4.).abs() < 1e-9);
+    assert!((space.cluster.advance_pt - 10.).abs() < 1e-9);
+    assert_eq!(first.cluster.text, "😀");
+    assert_eq!(space.cluster.cid, Some(32));
+    assert!(space.cluster.text.is_empty(), "不得以 CID 猜測 Unicode");
+    assert_eq!(
+        last.cluster.source.expect("保留來源").offset
+            - first.cluster.source.expect("保留來源").offset,
+        6
+    );
+}
+
+#[test]
 fn p2_form_resources_and_budget_and_cycle() {
     use pdfword_engine::content::{Event, PathSegment};
     let mut pdf = Pdf::new();

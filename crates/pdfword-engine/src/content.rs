@@ -968,9 +968,14 @@ impl Interpreter<'_, '_> {
                     .checked_add(u32::try_from(bytes.len()).map_err(|_| Error::Limit)?)
                     .ok_or(Error::Limit)?;
             } else {
-                let spacing =
-                    -value.number()? / 1000. * graphics.text.size * graphics.text.horizontal;
-                text.matrix = text.matrix.compose(Matrix::translate(spacing, 0.))?;
+                let font = graphics.text.font.as_ref().ok_or(Error::Malformed)?;
+                let spacing = -value.number()? / 1000. * graphics.text.size;
+                let offset = if font.is_vertical() {
+                    Matrix::translate(0., spacing)
+                } else {
+                    Matrix::translate(spacing * graphics.text.horizontal, 0.)
+                };
+                text.matrix = text.matrix.compose(offset)?;
             }
         }
         Ok(())
@@ -1011,20 +1016,32 @@ impl Interpreter<'_, '_> {
         let font = style.font.as_ref().ok_or(Error::Malformed)?;
         while !remaining.is_empty() {
             let (length, raw) = font.read_code(remaining)?;
-            let advance = font.advance(raw) * style.size / 1000.;
+            let scale = style.size / 1000.;
+            let width = font.advance(raw);
             let word = if length == 1 && raw == 32 {
                 style.word_space
             } else {
                 0.
             };
-            let tx = (advance + style.char_space + word) * style.horizontal;
-            let transform = graphics
+            let spacing = style.char_space + word;
+            let (step, glyph_offset) =
+                if let Some([advance_y, origin_x, origin_y]) = font.vertical_position(raw, width) {
+                    (
+                        [0., advance_y * scale + spacing],
+                        [-origin_x * scale * style.horizontal, -origin_y * scale],
+                    )
+                } else {
+                    ([(width * scale + spacing) * style.horizontal, 0.], [0., 0.])
+                };
+            let baseline = graphics
                 .transform
                 .compose(text.matrix)?
                 .compose(Matrix::translate(0., style.rise))?;
+            let transform =
+                baseline.compose(Matrix::translate(glyph_offset[0], glyph_offset[1]))?;
             let origin = transform.point([0., 0.])?;
-            let end = transform.point([tx, 0.])?;
-            let width = advance * style.horizontal;
+            let end = transform.point(step)?;
+            let width = width * scale * style.horizontal;
             let y0 = font.descent * style.size / 1000.;
             let y1 = font.ascent * style.size / 1000.;
             let bounds = if y1 > y0 {
@@ -1069,7 +1086,7 @@ impl Interpreter<'_, '_> {
                 .checked_add(u32::try_from(length).map_err(|_| Error::Limit)?)
                 .ok_or(Error::Limit)?;
             remaining = &remaining[length..];
-            text.matrix = text.matrix.compose(Matrix::translate(tx, 0.))?;
+            text.matrix = text.matrix.compose(Matrix::translate(step[0], step[1]))?;
             if self.events.len() % 1024 == 0 {
                 cancelled(self.cancel)?;
             }

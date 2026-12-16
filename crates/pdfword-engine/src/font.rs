@@ -16,24 +16,25 @@ pub(crate) struct Font {
     differences: HashMap<u32, Option<char>>,
     widths: Vec<Width>,
     default_width: f64,
+    vertical: Option<VerticalMetrics>,
     pub(crate) ascent: f64,
     pub(crate) descent: f64,
 }
 
 #[derive(Debug)]
-enum Width {
-    Run(u32, Vec<f64>),
-    Range(u32, u32, f64),
+enum Width<T = f64> {
+    Run(u32, Vec<T>),
+    Range(u32, u32, T),
 }
 
-impl Width {
+impl<T: Copy> Width<T> {
     fn first(&self) -> u32 {
         match self {
             Self::Run(first, _) | Self::Range(first, _, _) => *first,
         }
     }
 
-    fn at(&self, code: u32) -> Option<f64> {
+    fn at(&self, code: u32) -> Option<T> {
         match self {
             Self::Run(first, widths) => widths
                 .get(usize::try_from(code.checked_sub(*first)?).ok()?)
@@ -41,6 +42,19 @@ impl Width {
             Self::Range(first, last, width) => (*first..=*last).contains(&code).then_some(*width),
         }
     }
+}
+
+fn lookup_width<T: Copy>(widths: &[Width<T>], code: u32) -> Option<T> {
+    let index = widths
+        .partition_point(|width| width.first() <= code)
+        .checked_sub(1)?;
+    widths[index].at(code)
+}
+
+#[derive(Debug)]
+struct VerticalMetrics {
+    widths: Vec<Width<[f64; 3]>>,
+    default: [f64; 2],
 }
 
 #[derive(Debug, Default)]
@@ -80,6 +94,17 @@ impl Font {
             + self.widths.capacity() * size_of::<Width>()
             + self.name.capacity()
             + self.differences.capacity() * 16
+            + self.vertical.as_ref().map_or(0, |vertical| {
+                vertical.widths.capacity() * size_of::<Width<[f64; 3]>>()
+                    + vertical
+                        .widths
+                        .iter()
+                        .map(|width| match width {
+                            Width::Run(_, values) => values.capacity() * size_of::<[f64; 3]>(),
+                            Width::Range(..) => 0,
+                        })
+                        .sum::<usize>()
+            })
             + 256
     }
 
@@ -101,10 +126,16 @@ impl Font {
             Some(_) => return Err(Error::Malformed),
             None => Cmap::default(),
         };
-        let (win_ansi, differences) = if composite {
-            if required(dict, b"Encoding")?.name()? != b"Identity-H" {
-                return Err(Error::Unsupported);
+        let vertical = if composite {
+            match required(dict, b"Encoding")?.name()? {
+                b"Identity-H" => false,
+                b"Identity-V" => true,
+                _ => return Err(Error::Unsupported),
             }
+        } else {
+            false
+        };
+        let (win_ansi, differences) = if composite {
             (false, HashMap::new())
         } else {
             encoding(resolver, field(dict, b"Encoding"))?
@@ -118,12 +149,12 @@ impl Font {
                         return Err(Error::Malformed);
                     };
                     with_value(resolver, descendant, |resolver, value| {
-                        metrics(resolver, value.dict()?, true)
+                        metrics(resolver, value.dict()?, Some(vertical))
                     })
                 },
             )?
         } else {
-            metrics(resolver, dict, false)?
+            metrics(resolver, dict, None)?
         };
         Ok(Self {
             name,
@@ -133,6 +164,7 @@ impl Font {
             differences,
             widths: metrics.widths,
             default_width: metrics.default_width,
+            vertical: metrics.vertical,
             ascent: metrics.ascent,
             descent: metrics.descent,
         })
@@ -166,26 +198,39 @@ impl Font {
     }
 
     pub(crate) fn advance(&self, code: u32) -> f64 {
-        self.widths
-            .partition_point(|width| width.first() <= code)
-            .checked_sub(1)
-            .and_then(|index| self.widths[index].at(code))
-            .unwrap_or(self.default_width)
+        lookup_width(&self.widths, code).unwrap_or(self.default_width)
+    }
+
+    pub(crate) fn is_vertical(&self) -> bool {
+        self.vertical.is_some()
+    }
+
+    pub(crate) fn vertical_position(&self, code: u32, width: f64) -> Option<[f64; 3]> {
+        self.vertical.as_ref().map(|metrics| {
+            let [origin_y, advance_y] = metrics.default;
+            lookup_width(&metrics.widths, code).unwrap_or([advance_y, width / 2., origin_y])
+        })
     }
 }
 
 struct Metrics {
     widths: Vec<Width>,
     default_width: f64,
+    vertical: Option<VerticalMetrics>,
     ascent: f64,
     descent: f64,
 }
 
-#[expect(clippy::fn_params_excessive_bools, reason = "字寬依複合或簡單字型二分")]
-fn metrics(resolver: &mut Resolver<'_>, dict: &Dict, composite: bool) -> Result<Metrics> {
+fn metrics(
+    resolver: &mut Resolver<'_>,
+    dict: &Dict,
+    writing_mode: Option<bool>,
+) -> Result<Metrics> {
+    let composite = writing_mode.is_some();
     let mut result = Metrics {
         widths: Vec::new(),
         default_width: if composite { 1000.0 } else { 0.0 },
+        vertical: None,
         ascent: 0.0,
         descent: 0.0,
     };
@@ -204,8 +249,27 @@ fn metrics(resolver: &mut Resolver<'_>, dict: &Dict, composite: bool) -> Result<
         result.default_width = optional_number(dict, b"DW", 1000.0)?;
         if let Some(w) = field(dict, b"W") {
             with_value(resolver, w, |_, value| {
-                cid_widths(value.array()?, &mut result.widths)
+                cid_widths::<_, 1>(value.array()?, &mut result.widths, |[width]| width)
             })?;
+        }
+        if writing_mode == Some(true) {
+            let default = if let Some(value) = field(dict, b"DW2") {
+                with_value(resolver, value, |_, value| {
+                    let [origin, advance] = value.array()? else {
+                        return Err(Error::Malformed);
+                    };
+                    Ok([origin.number()?, advance.number()?])
+                })?
+            } else {
+                [880., -1000.]
+            };
+            let mut widths = Vec::new();
+            if let Some(value) = field(dict, b"W2") {
+                with_value(resolver, value, |_, value| {
+                    cid_widths::<_, 3>(value.array()?, &mut widths, |triplet| triplet)
+                })?;
+            }
+            result.vertical = Some(VerticalMetrics { widths, default });
         }
     } else if let Some(w) = field(dict, b"Widths") {
         let first = unsigned(required(dict, b"FirstChar")?)?;
@@ -247,23 +311,47 @@ fn width_values(values: &[Value]) -> Result<Vec<f64>> {
     Ok(widths)
 }
 
-fn cid_widths(values: &[Value], target: &mut Vec<Width>) -> Result<()> {
+fn cid_widths<T, const N: usize>(
+    values: &[Value],
+    target: &mut Vec<Width<T>>,
+    convert: impl Fn([f64; N]) -> T,
+) -> Result<()> {
+    let read = |mut values: std::slice::Iter<'_, Value>| {
+        let mut numbers = [0.; N];
+        for number in &mut numbers {
+            *number = values.next().ok_or(Error::Malformed)?.number()?;
+        }
+        Ok(convert(numbers))
+    };
     let mut values = values.iter();
     let mut next = 0;
     while let Some(first) = values.next() {
         let first = unsigned(first)?;
         let item = values.next().ok_or(Error::Malformed)?;
         let (last, width) = if let Value::Array(widths) = item {
-            let count = u32::try_from(widths.len()).map_err(|_| Error::Limit)?;
+            let chunks = widths.chunks_exact(N);
+            if !chunks.remainder().is_empty() {
+                return Err(Error::Malformed);
+            }
+            let count = u32::try_from(chunks.len()).map_err(|_| Error::Limit)?;
+            let mut metrics = Vec::new();
+            metrics
+                .try_reserve_exact(chunks.len())
+                .map_err(|_| Error::Limit)?;
+            for chunk in chunks {
+                metrics.push(read(chunk.iter())?);
+            }
             (
                 first
                     .checked_add(count.checked_sub(1).ok_or(Error::Malformed)?)
                     .ok_or(Error::Limit)?,
-                Width::Run(first, width_values(widths)?),
+                Width::Run(first, metrics),
             )
         } else {
             let last = unsigned(item)?;
-            let width = values.next().ok_or(Error::Malformed)?.number()?;
+            let range = values.as_slice().get(..N).ok_or(Error::Malformed)?;
+            let width = read(range.iter())?;
+            values = values.as_slice()[N..].iter();
             (last, Width::Range(first, last, width))
         };
         if first < next || last < first || last > 65535 {

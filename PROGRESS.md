@@ -1,5 +1,9 @@
 # Stardust Sea PDF 開發進度
 
+## 2026-12-16　P3-1 垂直度量檢查點
+
+正式 Scene 已支援 Identity-V 的 W2／DW2 度量、垂直原點及 TJ 調距。Windows Rust 1.85.0 鎖定離線測試 103/103，stable 嚴格 Clippy 通過。P2 保留證據 108/108 通過大小與 SHA-256 核對。未新增相依。P3-1 其餘字型及驗收項目仍待完成。P3-2 的 JPEG 工作生命週期需 [Astra 架構複審](P3-ARCHITECTURE-REVIEW.md) 後才可接入。
+
 ## 2026-12-16　P3-0 重大架構複審完成
 
 接續 92d54ac。P3-0 GO，核准從 P3-1 分階段實作，P3 產品尚未驗收。選用 skrifa 0.44.0、jpeg-decoder 0.3.2、tiny-skia 0.12.0 及應用層 png 0.18.1。維持 Rust 1.85.0、原有 Deflate 與 P2 產品鎖定檔。整合原型獨立於工作區。未加入產品相依，未修改參考專案，未啟動 P4。

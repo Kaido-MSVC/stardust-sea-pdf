@@ -1,5 +1,11 @@
 # Stardust Sea PDF P3 階段報告
 
+## 正式產品開發檢查點
+
+P3 **尚未通過**。P1、P2 維持既有 PASS／GO。本次從 `6ed9b29` 接續並逐筆驗證 P2 保留證據 108/108。Identity-V 的核心數值與來源契約已加入正式產品測試，Windows Rust 1.85.0 鎖定離線測試 103/103、stable 嚴格 Clippy 通過。P3-1 其餘項目尚未完成。P3-2 的 JPEG 工作生命週期需 [Astra 架構複審](P3-ARCHITECTURE-REVIEW.md)。P3-3 至 P3-6 未完成。
+
+尚無正式候選執行檔、候選 SHA-256、雙編輯器與跨平台產品回歸，P3 新路徑的 fuzz／ASan 及正式 Cloudflare Quick 尚未執行。
+
 ## 2026-12-16　重大架構複審後
 
 **P3-0 GO，P3 功能實作 GO。P3 正式產品尚未通過驗收。** PNG、JPEG、嵌入字型及渲染整合均放行分階段實作。核准的版本、限制、取消邊界與備案見 [ADR-002](ADR-002.md)。[跨平台矩陣](P3-BUILD-MATRIX.md)僅涵蓋獨立原型，未變更 P2 產品原始碼及根鎖定檔。下一階段 P3-1 尚未開始。
