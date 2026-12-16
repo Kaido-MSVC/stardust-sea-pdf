@@ -1,7 +1,7 @@
-﻿# 在專案根目錄執行，先依建置矩陣建立 target/jpeg-data。
-param([switch]$Allocation)
-$prefix = if ($Allocation) { 'jpeg4' } else { 'jpeg' }
-$rows = if ($Allocation) { 4379 } else { 4343 }
+# 在專案根目錄執行，先依建置矩陣建立 target/jpeg-data。
+param([switch]$Allocation, [switch]$Complete)
+$prefix = if ($Complete) { 'jpeg6' } elseif ($Allocation) { 'jpeg4' } else { 'jpeg' }
+$rows = if ($Complete) { 7271 } elseif ($Allocation) { 4379 } else { 4343 }
 $ErrorActionPreference = 'Stop'
 $validation = (Resolve-Path 'target/p2-local-validation').Path
 $target = (Resolve-Path 'target').Path
@@ -15,7 +15,7 @@ $body = $body.Replace('      expected=0', "      (cd /mnt/p3 && sha256sum -c SHA
 if (!$body.Contains('for crate in jpeg') -or !$body.Contains('sha256sum -c SHA256SUMS') -or
     !$body.Contains('run --release --locked --offline')) { throw '既有 P3 客體腳本不符' }
 [IO.File]::WriteAllText("$seed/user-data", $body.Replace("`r", ""))
-$instance = if ($Allocation) { 'jpeg4-lifecycle-248f6ed' } else { 'jpeg-lifecycle-999d996' }
+$instance = if ($Complete) { 'jpeg6-lifecycle-82aeaf4' } elseif ($Allocation) { 'jpeg4-lifecycle-248f6ed' } else { 'jpeg-lifecycle-999d996' }
 [IO.File]::WriteAllText("$seed/meta-data", "instance-id: $instance`n")
 foreach ($kind in 'data', 'seed') {
     $label = if ($kind -eq 'data') { 'P3DATA' } else { 'cidata' }
@@ -25,12 +25,12 @@ foreach ($kind in 'data', 'seed') {
 Push-Location $validation
 try {
     ./qemu/qemu-system-x86_64.exe -L qemu/share -accel tcg,thread=multi -cpu max -smp 4 -m 4096 `
-        -display none -nic none -monitor none -serial file:../$prefix-ubuntu.log -no-reboot `
+        -display none -nic none -monitor none -serial "file:../$prefix-ubuntu.log" -no-reboot `
         -drive file=guest-runtime.qcow2,if=virtio,format=qcow2,snapshot=on `
-        -drive file=../$prefix-seed.iso,if=virtio,format=raw,readonly=on `
+        -drive "file=../$prefix-seed.iso,if=virtio,format=raw,readonly=on" `
         -drive file=deps.iso,if=virtio,format=raw,readonly=on `
         -drive file=order-data.iso,if=virtio,format=raw,readonly=on `
-        -drive file=../$prefix-data.iso,if=virtio,format=raw,readonly=on
+        -drive "file=../$prefix-data.iso,if=virtio,format=raw,readonly=on"
     if ($LASTEXITCODE) { throw 'QEMU 執行失敗' }
 } finally {
     Pop-Location

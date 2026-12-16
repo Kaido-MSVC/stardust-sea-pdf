@@ -1,0 +1,1852 @@
+--- a/codec/src/decoder.rs
++++ b/codec/src/decoder.rs
+@@ -9,10 +9,7 @@
+ use crate::read_u8;
+ use crate::upsampler::Upsampler;
+ use crate::worker::{compute_image_parallel, PreferWorkerKind, RowData, Worker, WorkerScope};
+-use alloc::borrow::ToOwned;
+-use alloc::sync::Arc;
+ use alloc::vec::Vec;
+-use alloc::{format, vec};
+ use core::cmp;
+ use core::mem;
+ use core::ops::Range;
+@@ -102,9 +99,9 @@
+     reader: R,
+
+     frame: Option<FrameInfo>,
+-    dc_huffman_tables: Vec<Option<HuffmanTable>>,
+-    ac_huffman_tables: Vec<Option<HuffmanTable>>,
+-    quantization_tables: [Option<Arc<[u16; 64]>>; 4],
++    dc_huffman_tables: [Option<HuffmanTable>; 4],
++    ac_huffman_tables: [Option<HuffmanTable>; 4],
++    quantization_tables: [Option<[u16; 64]>; 4],
+
+     restart_interval: u16,
+
+@@ -115,6 +112,7 @@
+     is_mjpeg: bool,
+
+     icc_markers: Vec<IccChunk>,
++    metadata_bytes: usize,
+
+     exif_data: Option<Vec<u8>>,
+     xmp_data: Option<Vec<u8>>,
+@@ -136,8 +134,8 @@
+         Decoder {
+             reader,
+             frame: None,
+-            dc_huffman_tables: vec![None, None, None, None],
+-            ac_huffman_tables: vec![None, None, None, None],
++            dc_huffman_tables: [const { None }; 4],
++            ac_huffman_tables: [const { None }; 4],
+             quantization_tables: [None, None, None, None],
+             restart_interval: 0,
+             adobe_color_transform: None,
+@@ -145,6 +143,7 @@
+             is_jfif: false,
+             is_mjpeg: false,
+             icc_markers: Vec::new(),
++            metadata_bytes: 0,
+             exif_data: None,
+             xmp_data: None,
+             psir_data: None,
+@@ -215,36 +214,44 @@
+     }
+
+     /// Returns the embeded icc profile if the image contains one.
+-    pub fn icc_profile(&self) -> Option<Vec<u8>> {
++    pub fn icc_profile(&self) -> Result<Option<Vec<u8>>> {
+         let mut marker_present: [Option<&IccChunk>; 256] = [None; 256];
+         let num_markers = self.icc_markers.len();
+         if num_markers == 0 || num_markers >= 255 {
+-            return None;
++            return Ok(None);
+         }
+         // check the validity of the markers
+         for chunk in &self.icc_markers {
+             if usize::from(chunk.num_markers) != num_markers {
+                 // all the lengths must match
+-                return None;
++                return Ok(None);
+             }
+             if chunk.seq_no == 0 {
+-                return None;
++                return Ok(None);
+             }
+             if marker_present[usize::from(chunk.seq_no)].is_some() {
+                 // duplicate seq_no
+-                return None;
++                return Ok(None);
+             } else {
+                 marker_present[usize::from(chunk.seq_no)] = Some(chunk);
+             }
+         }
+
+-        // assemble them together by seq_no failing if any are missing
+-        let mut data = Vec::new();
+-        // seq_no's start at 1
+-        for &chunk in marker_present.get(1..=num_markers)? {
+-            data.extend_from_slice(&chunk?.data);
+-        }
+-        Some(data)
++        let chunks = &marker_present[1..=num_markers];
++        let mut total = 0usize;
++        for &chunk in chunks {
++            let Some(chunk) = chunk else { return Ok(None) };
++            total = total.checked_add(chunk.data.len()).ok_or(Error::Size)?;
++        }
++        let mut data = crate::vector(24, "icc profile", total)?;
++        for &chunk in chunks {
++            if let Some(chunk) = chunk {
++                for &byte in &chunk.data {
++                    data.push(byte);
++                }
++            }
++        }
++        Ok(Some(data))
+     }
+
+     /// Heuristic to avoid starting thread, synchronization if we expect a small amount of
+@@ -313,26 +320,15 @@
+             && (read_u8(&mut self.reader)? != 0xFF
+                 || Marker::from_u8(read_u8(&mut self.reader)?) != Some(Marker::SOI))
+         {
+-            return Err(Error::Format(
+-                "first two bytes are not an SOI marker".to_owned(),
+-            ));
++            return Err(Error::Invalid("first two bytes are not an SOI marker"));
+         }
+
+         let mut previous_marker = Marker::SOI;
+         let mut pending_marker = None;
+         let mut scans_processed = 0;
+-        let mut planes = vec![
+-            Vec::<u8>::new();
+-            self.frame
+-                .as_ref()
+-                .map_or(0, |frame| frame.components.len())
+-        ];
+-        let mut planes_u16 = vec![
+-            Vec::<u16>::new();
+-            self.frame
+-                .as_ref()
+-                .map_or(0, |frame| frame.components.len())
+-        ];
++        let count = self.frame.as_ref().map_or(0, |frame| frame.components.len());
++        let mut planes = crate::items(11, "planes", (0..count).map(|_| Vec::new()))?;
++        let mut planes_u16 = crate::items(12, "lossless headers", (0..count).map(|_| Vec::new()))?;
+
+         loop {
+             let marker = match pending_marker.take() {
+@@ -391,23 +387,23 @@
+                         return Ok(Vec::new());
+                     }
+
+-                    planes = vec![Vec::new(); component_count];
+-                    planes_u16 = vec![Vec::new(); component_count];
++                    planes = crate::items(11, "planes", (0..component_count).map(|_| Vec::new()))?;
++                    planes_u16 = crate::items(12, "lossless headers", (0..component_count).map(|_| Vec::new()))?;
+                 }
+
+                 // Scan header
+                 Marker::SOS => {
+                     if self.frame.is_none() {
+-                        return Err(Error::Format("scan encountered before frame".to_owned()));
+-                    }
+-
+-                    let frame = self.frame.clone().unwrap();
++                        return Err(Error::Invalid("scan encountered before frame"));
++                    }
++
++                    let frame = self.frame.as_ref().ok_or(Error::Size)?.try_clone()?;
+                     let scan = parse_sos(&mut self.reader, &frame)?;
+
+                     if frame.coding_process == CodingProcess::DctProgressive
+                         && self.coefficients.is_empty()
+                     {
+-                        crate::reserve(&mut self.coefficients, 9, "headers", frame.components.len())?;
++                        self.coefficients = crate::vector(9, "headers", frame.components.len())?;
+                         for c in &frame.components {
+                             let plane = crate::buffer(1, "coeff", &[
+                                 c.block_size.width as usize, c.block_size.height as usize, 64,
+@@ -498,7 +494,7 @@
+                                 unzigzagged_table[UNZIGZAG[j] as usize] = table[j];
+                             }
+
+-                            self.quantization_tables[i] = Some(Arc::new(unzigzagged_table));
++                            self.quantization_tables[i] = Some(unzigzagged_table);
+                         }
+                     }
+                 }
+@@ -507,19 +503,12 @@
+                     let is_baseline = self.frame.as_ref().map(|frame| frame.is_baseline);
+                     let (dc_tables, ac_tables) = parse_dht(&mut self.reader, is_baseline)?;
+
+-                    let current_dc_tables = mem::take(&mut self.dc_huffman_tables);
+-                    self.dc_huffman_tables = dc_tables
+-                        .into_iter()
+-                        .zip(current_dc_tables)
+-                        .map(|(a, b)| a.or(b))
+-                        .collect();
+-
+-                    let current_ac_tables = mem::take(&mut self.ac_huffman_tables);
+-                    self.ac_huffman_tables = ac_tables
+-                        .into_iter()
+-                        .zip(current_ac_tables)
+-                        .map(|(a, b)| a.or(b))
+-                        .collect();
++                    for (new, old) in dc_tables.into_iter().zip(&mut self.dc_huffman_tables)
++                        .chain(ac_tables.into_iter().zip(&mut self.ac_huffman_tables)) {
++                        if new.is_some() {
++                            *old = new;
++                        }
++                    }
+                 }
+                 // Arithmetic conditioning table-specification
+                 Marker::DAC => {
+@@ -531,11 +520,11 @@
+                 Marker::DRI => self.restart_interval = parse_dri(&mut self.reader)?,
+                 // Comment
+                 Marker::COM => {
+-                    let _comment = parse_com(&mut self.reader)?;
++                    parse_com(&mut self.reader, &mut self.metadata_bytes)?;
+                 }
+                 // Application data
+                 Marker::APP(..) => {
+-                    if let Some(data) = parse_app(&mut self.reader, marker)? {
++                    if let Some(data) = parse_app(&mut self.reader, marker, &mut self.metadata_bytes)? {
+                         match data {
+                             AppData::Adobe(color_transform) => {
+                                 self.adobe_color_transform = Some(color_transform)
+@@ -548,14 +537,22 @@
+                                 // JFIF headers anywhere APP0 markers are allowed.
+                                 /*
+                                 if previous_marker != Marker::SOI {
+-                                    return Err(Error::Format("the JFIF APP0 marker must come right after the SOI marker".to_owned()));
++                                    return Err(Error::Invalid("the JFIF APP0 marker must come right after the SOI marker"));
+                                 }
+                                 */
+
+                                 self.is_jfif = true;
+                             }
+                             AppData::Avi1 => self.is_mjpeg = true,
+-                            AppData::Icc(icc) => self.icc_markers.push(icc),
++                            AppData::Icc(icc) => {
++                                if self.icc_markers.is_empty() {
++                                    self.icc_markers = crate::vector(23, "icc headers", 254)?;
++                                }
++                                if self.icc_markers.len() >= 254 {
++                                    return Err(Error::Size);
++                                }
++                                self.icc_markers.push(icc);
++                            }
+                             AppData::Exif(data) => self.exif_data = Some(data),
+                             AppData::Xmp(data) => self.xmp_data = Some(data),
+                             AppData::Psir(data) => self.psir_data = Some(data),
+@@ -567,9 +564,7 @@
+                     // Some encoders emit a final RST marker after entropy-coded data, which
+                     // decode_scan does not take care of. So if we encounter one, we ignore it.
+                     if previous_marker != Marker::SOS {
+-                        return Err(Error::Format(
+-                            "RST found outside of entropy-coded data".to_owned(),
+-                        ));
++                        return Err(Error::Invalid("RST found outside of entropy-coded data"));
+                     }
+                 }
+
+@@ -578,9 +573,7 @@
+                     // Section B.2.1
+                     // "If a DNL segment (see B.2.5) is present, it shall immediately follow the first scan."
+                     if previous_marker != Marker::SOS || scans_processed != 1 {
+-                        return Err(Error::Format(
+-                            "DNL is only allowed immediately after the first scan".to_owned(),
+-                        ));
++                        return Err(Error::Invalid("DNL is only allowed immediately after the first scan"));
+                     }
+
+                     return Err(Error::Unsupported(UnsupportedFeature::DNL));
+@@ -595,10 +588,7 @@
+                 Marker::EOI => break,
+
+                 _ => {
+-                    return Err(Error::Format(format!(
+-                        "{:?} marker found where not allowed",
+-                        marker
+-                    )))
++                    return Err(Error::Invalid("marker found where not allowed"))
+                 }
+             }
+
+@@ -606,9 +596,7 @@
+         }
+
+         if self.frame.is_none() {
+-            return Err(Error::Format(
+-                "end of image encountered before frame".to_owned(),
+-            ));
++            return Err(Error::Invalid("end of image encountered before frame"));
+         }
+
+         let frame = self.frame.as_ref().unwrap();
+@@ -626,9 +614,7 @@
+         planes_u16: Vec<Vec<u16>>,
+     ) -> Result<Vec<u8>> {
+         if self.frame.is_none() {
+-            return Err(Error::Format(
+-                "end of image encountered before frame".to_owned(),
+-            ));
++            return Err(Error::Invalid("end of image encountered before frame"));
+         }
+
+         let frame = self.frame.as_ref().unwrap();
+@@ -640,9 +626,7 @@
+             .and_then(|m| m.checked_mul(frame.output_size.height.into()))
+             .map_or(true, |m| self.decoding_buffer_size_limit < m)
+         {
+-            return Err(Error::Format(
+-                "size of decoded image exceeds maximum allowed size".to_owned(),
+-            ));
++            return Err(Error::Invalid("size of decoded image exceeds maximum allowed size"));
+         }
+
+         // If we're decoding a progressive jpeg and a component is unfinished, render what we've got
+@@ -798,18 +782,15 @@
+     ) -> Result<(Option<Marker>, Option<Vec<Vec<u8>>>)> {
+         assert!(scan.component_indices.len() <= MAX_COMPONENTS);
+
+-        let components: Vec<Component> = scan
+-            .component_indices
+-            .iter()
+-            .map(|&i| frame.components[i].clone())
+-            .collect();
++        let components = crate::items(13, "scan components",
++            scan.component_indices.iter().map(|&i| frame.components[i].clone()))?;
+
+         // Verify that all required quantization tables has been set.
+         if components
+             .iter()
+             .any(|component| self.quantization_tables[component.quantization_table_index].is_none())
+         {
+-            return Err(Error::Format("use of unset quantization table".to_owned()));
++            return Err(Error::Invalid("use of unset quantization table"));
+         }
+
+         if self.is_mjpeg {
+@@ -827,9 +808,7 @@
+                 .iter()
+                 .any(|&i| self.dc_huffman_tables[i].is_none())
+         {
+-            return Err(Error::Format(
+-                "scan makes use of unset dc huffman table".to_owned(),
+-            ));
++            return Err(Error::Invalid("scan makes use of unset dc huffman table"));
+         }
+         if scan.spectral_selection.end > 1
+             && scan
+@@ -837,9 +816,7 @@
+                 .iter()
+                 .any(|&i| self.ac_huffman_tables[i].is_none())
+         {
+-            return Err(Error::Format(
+-                "scan makes use of unset ac huffman table".to_owned(),
+-            ));
++            return Err(Error::Invalid("scan makes use of unset ac huffman table"));
+         }
+
+         // Prepare the worker thread for the work to come.
+@@ -866,7 +843,7 @@
+         let mut mcus_left_until_restart = self.restart_interval;
+         let mut expected_rst_num = 0;
+         let mut eob_run = 0;
+-        let mut mcu_row_coefficients = vec![vec![]; components.len()];
++        let mut mcu_row_coefficients = crate::items(14, "row headers", components.iter().map(|_| Vec::new()))?;
+
+         if !is_progressive {
+             for (i, component) in components.iter().enumerate().filter(|&(i, _)| finished[i]) {
+@@ -878,19 +855,14 @@
+         // 4.8.2
+         // When reading from the stream, if the data is non-interleaved then an MCU consists of
+         // exactly one block (effectively a 1x1 sample).
+-        let (mcu_horizontal_samples, mcu_vertical_samples) = if is_interleaved {
+-            let horizontal = components
+-                .iter()
+-                .map(|component| component.horizontal_sampling_factor as u16)
+-                .collect::<Vec<_>>();
+-            let vertical = components
+-                .iter()
+-                .map(|component| component.vertical_sampling_factor as u16)
+-                .collect::<Vec<_>>();
+-            (horizontal, vertical)
+-        } else {
+-            (vec![1], vec![1])
+-        };
++        let mut mcu_horizontal_samples = [1; MAX_COMPONENTS];
++        let mut mcu_vertical_samples = [1; MAX_COMPONENTS];
++        if is_interleaved {
++            for (i, c) in components.iter().enumerate() {
++                mcu_horizontal_samples[i] = u16::from(c.horizontal_sampling_factor);
++                mcu_vertical_samples[i] = u16::from(c.vertical_sampling_factor);
++            }
++        }
+
+         // This also affects how many MCU values we read from stream. If it's a non-interleaved stream,
+         // the MCUs will be exactly the block count.
+@@ -918,10 +890,7 @@
+                         match huffman.take_marker(&mut self.reader)? {
+                             Some(Marker::RST(n)) => {
+                                 if n != expected_rst_num {
+-                                    return Err(Error::Format(format!(
+-                                        "found RST{} where RST{} was expected",
+-                                        n, expected_rst_num
+-                                    )));
++                                    return Err(Error::Invalid("unexpected restart marker index"));
+                                 }
+
+                                 huffman.reset();
+@@ -933,17 +902,11 @@
+                                 expected_rst_num = (expected_rst_num + 1) % 8;
+                                 mcus_left_until_restart = self.restart_interval;
+                             }
+-                            Some(marker) => {
+-                                return Err(Error::Format(format!(
+-                                    "found marker {:?} inside scan where RST{} was expected",
+-                                    marker, expected_rst_num
+-                                )))
++                            Some(_) => {
++                                return Err(Error::Invalid("found marker inside scan where RST was expected"))
+                             }
+                             None => {
+-                                return Err(Error::Format(format!(
+-                                    "no marker found where RST{} was expected",
+-                                    expected_rst_num
+-                                )))
++                                return Err(Error::Invalid("no marker found where RST was expected"))
+                             }
+                         }
+                     }
+@@ -1059,7 +1022,7 @@
+
+         if finished.iter().any(|&c| c) {
+             // Retrieve all the data from the worker thread.
+-            let mut data = vec![Vec::new(); frame.components.len()];
++            let mut data = crate::items(15, "scan result", frame.components.iter().map(|_| Vec::new()))?;
+
+             for (i, &component_index) in scan.component_indices.iter().enumerate() {
+                 if finished[i] {
+@@ -1098,9 +1061,7 @@
+             _ => {
+                 // Section F.1.2.1.1
+                 // Table F.1
+-                return Err(Error::Format(
+-                    "invalid DC difference magnitude category".to_owned(),
+-                ));
++                return Err(Error::Invalid("invalid DC difference magnitude category"));
+             }
+         };
+
+@@ -1229,7 +1190,7 @@
+                         value = -bit;
+                     }
+                 }
+-                _ => return Err(Error::Format("unexpected huffman code".to_owned())),
++                _ => return Err(Error::Invalid("unexpected huffman code")),
+             }
+
+             let range = Range {
+@@ -1277,11 +1238,11 @@
+             if *coefficient > 0 {
+                 *coefficient = coefficient
+                     .checked_add(bit)
+-                    .ok_or_else(|| Error::Format("Coefficient overflow".to_owned()))?;
++                    .ok_or_else(|| Error::Invalid("Coefficient overflow"))?;
+             } else {
+                 *coefficient = coefficient
+                     .checked_sub(bit)
+-                    .ok_or_else(|| Error::Format("Coefficient overflow".to_owned()))?;
++                    .ok_or_else(|| Error::Invalid("Coefficient overflow"))?;
+             }
+         }
+     }
+@@ -1296,7 +1257,7 @@
+     color_transform: ColorTransform,
+ ) -> Result<Vec<u8>> {
+     if data.is_empty() || data.iter().any(Vec::is_empty) {
+-        return Err(Error::Format("not all components have data".to_owned()));
++        return Err(Error::Invalid("not all components have data"));
+     }
+
+     if components.len() == 1 {
+@@ -1338,36 +1299,24 @@
+     match component_count {
+         3 => match color_transform {
+             ColorTransform::None => Ok(color_no_convert),
+-            ColorTransform::Grayscale => Err(Error::Format(
+-                "Invalid number of channels (3) for Grayscale data".to_string(),
+-            )),
++            ColorTransform::Grayscale => Err(Error::Invalid("Invalid number of channels (3) for Grayscale data")),
+             ColorTransform::RGB => Ok(color_convert_line_rgb),
+             ColorTransform::YCbCr => Ok(color_convert_line_ycbcr),
+-            ColorTransform::CMYK => Err(Error::Format(
+-                "Invalid number of channels (3) for CMYK data".to_string(),
+-            )),
+-            ColorTransform::YCCK => Err(Error::Format(
+-                "Invalid number of channels (3) for YCCK data".to_string(),
+-            )),
++            ColorTransform::CMYK => Err(Error::Invalid("Invalid number of channels (3) for CMYK data")),
++            ColorTransform::YCCK => Err(Error::Invalid("Invalid number of channels (3) for YCCK data")),
+             ColorTransform::JcsBgYcc => Err(Error::Unsupported(
+                 UnsupportedFeature::ColorTransform(ColorTransform::JcsBgYcc),
+             )),
+             ColorTransform::JcsBgRgb => Err(Error::Unsupported(
+                 UnsupportedFeature::ColorTransform(ColorTransform::JcsBgRgb),
+             )),
+-            ColorTransform::Unknown => Err(Error::Format("Unknown colour transform".to_string())),
++            ColorTransform::Unknown => Err(Error::Invalid("Unknown colour transform")),
+         },
+         4 => match color_transform {
+             ColorTransform::None => Ok(color_no_convert),
+-            ColorTransform::Grayscale => Err(Error::Format(
+-                "Invalid number of channels (4) for Grayscale data".to_string(),
+-            )),
+-            ColorTransform::RGB => Err(Error::Format(
+-                "Invalid number of channels (4) for RGB data".to_string(),
+-            )),
+-            ColorTransform::YCbCr => Err(Error::Format(
+-                "Invalid number of channels (4) for YCbCr data".to_string(),
+-            )),
++            ColorTransform::Grayscale => Err(Error::Invalid("Invalid number of channels (4) for Grayscale data")),
++            ColorTransform::RGB => Err(Error::Invalid("Invalid number of channels (4) for RGB data")),
++            ColorTransform::YCbCr => Err(Error::Invalid("Invalid number of channels (4) for YCbCr data")),
+             ColorTransform::CMYK => Ok(color_convert_line_cmyk),
+             ColorTransform::YCCK => Ok(color_convert_line_ycck),
+
+@@ -1377,7 +1326,7 @@
+             ColorTransform::JcsBgRgb => Err(Error::Unsupported(
+                 UnsupportedFeature::ColorTransform(ColorTransform::JcsBgRgb),
+             )),
+-            ColorTransform::Unknown => Err(Error::Format("Unknown colour transform".to_string())),
++            ColorTransform::Unknown => Err(Error::Invalid("Unknown colour transform")),
+         },
+         _ => panic!(),
+     }
+--- a/codec/src/error.rs
++++ b/codec/src/error.rs
+@@ -43,6 +43,8 @@
+     /// The image is not formatted properly. The string contains detailed information about the
+     /// error.
+     Format(String),
++    /// Invalid JPEG structure with a non-allocating diagnostic.
++    Invalid(&'static str),
+     /// The image makes use of a JPEG feature not (currently) supported by this library.
+     Unsupported(UnsupportedFeature),
+     /// An I/O error occurred while decoding the image.
+@@ -56,6 +58,7 @@
+         match *self {
+             Error::Size => f.write_str("buffer size"),
+             Error::Allocation(site) => f.write_str(site),
++            Error::Invalid(desc) => write!(f, "invalid JPEG format: {}", desc),
+             Error::Format(ref desc) => write!(f, "invalid JPEG format: {}", desc),
+             Error::Unsupported(ref feat) => write!(f, "unsupported JPEG feature: {:?}", feat),
+             Error::Io(ref err) => err.fmt(f),
+--- a/codec/src/huffman.rs
++++ b/codec/src/huffman.rs
+@@ -1,7 +1,3 @@
+-use alloc::borrow::ToOwned;
+-use alloc::vec;
+-use alloc::vec::Vec;
+-use core::iter;
+ use std::io::Read;
+ use crate::read_u8;
+ use crate::error::{Error, Result};
+@@ -49,11 +45,12 @@
+                     self.consume_bits(i + 1);
+
+                     let index = (code + table.delta[i as usize]) as usize;
+-                    return Ok(table.values[index]);
++                    return table.values[..table.value_count].get(index).copied()
++                        .ok_or(Error::Invalid("invalid Huffman symbol index"));
+                 }
+             }
+
+-            Err(Error::Format("failed to decode huffman code".to_owned()))
++            Err(Error::Invalid("failed to decode huffman code"))
+         }
+     }
+
+@@ -144,7 +141,7 @@
+                     }
+
+                     match next_byte {
+-                        0x00 => return Err(Error::Format("FF 00 found where marker was expected".to_owned())),
++                        0x00 => return Err(Error::Invalid("FF 00 found where marker was expected")),
+                         _    => self.marker = Some(Marker::from_u8(next_byte).unwrap()),
+                     }
+
+@@ -179,7 +176,8 @@
+ }
+
+ pub struct HuffmanTable {
+-    values: Vec<u8>,
++    values: [u8; 256],
++    value_count: usize,
+     delta: [i32; 16],
+     maxcode: [i32; 16],
+
+@@ -189,7 +187,13 @@
+
+ impl HuffmanTable {
+     pub fn new(bits: &[u8; 16], values: &[u8], class: HuffmanTableClass) -> Result<HuffmanTable> {
++        let count = bits.iter().map(|&n| usize::from(n)).sum::<usize>();
++        if !(1..=256).contains(&count) || values.len() != count {
++            return Err(Error::Size);
++        }
+         let (huffcode, huffsize) = derive_huffman_codes(bits)?;
++        let mut symbols = [0; 256];
++        symbols[..count].copy_from_slice(values);
+
+         // Section F.2.2.3
+         // Figure F.15
+@@ -209,7 +213,7 @@
+         // Build a lookup table for faster decoding.
+         let mut lut = [(0u8, 0u8); 1 << LUT_BITS];
+
+-        for (i, &size) in huffsize.iter().enumerate().filter(|&(_, &size)| size <= LUT_BITS) {
++        for (i, &size) in huffsize[..count].iter().enumerate().filter(|&(_, &size)| size <= LUT_BITS) {
+             let bits_remaining = LUT_BITS - size;
+             let start = (huffcode[i] << bits_remaining) as usize;
+
+@@ -243,7 +247,8 @@
+         };
+
+         Ok(HuffmanTable {
+-            values: values.to_vec(),
++            values: symbols,
++            value_count: count,
+             delta,
+             maxcode,
+             lut,
+@@ -253,28 +258,28 @@
+ }
+
+ // Section C.2
+-fn derive_huffman_codes(bits: &[u8; 16]) -> Result<(Vec<u16>, Vec<u8>)> {
+-    // Figure C.1
+-    let huffsize = bits.iter()
+-                       .enumerate()
+-                       .fold(Vec::new(), |mut acc, (i, &value)| {
+-                           acc.extend(iter::repeat((i + 1) as u8).take(value as usize));
+-                           acc
+-                       });
+-
+-    // Figure C.2
+-    let mut huffcode = vec![0u16; huffsize.len()];
++fn derive_huffman_codes(bits: &[u8; 16]) -> Result<([u16; 256], [u8; 256])> {
++    // Figure C.1. HuffmanTable::new validates the sum before this call.
++    let mut huffsize = [0u8; 256];
++    let mut len = 0;
++    for (i, &count) in bits.iter().enumerate() {
++        let end = len + usize::from(count);
++        huffsize[len..end].fill((i + 1) as u8);
++        len = end;
++    }
++    // Figure C.2.
++    let mut huffcode = [0u16; 256];
+     let mut code_size = huffsize[0];
+     let mut code = 0u32;
+
+-    for (i, &size) in huffsize.iter().enumerate() {
++    for (i, &size) in huffsize[..len].iter().enumerate() {
+         while code_size < size {
+             code <<= 1;
+             code_size += 1;
+         }
+
+         if code >= (1u32 << size) {
+-            return Err(Error::Format("bad huffman code length".to_owned()));
++            return Err(Error::Invalid("bad huffman code length"));
+         }
+
+         huffcode[i] = code as u16;
+--- a/codec/src/lib.rs
++++ b/codec/src/lib.rs
+@@ -122,7 +122,9 @@
+         return Err(Error::Size);
+     }
+     let mut v = Vec::new();
+-    reserve(&mut v, id, site, n)?;
++    if n != 0 {
++        reserve(&mut v, id, site, n)?;
++    }
+     if v.capacity() != n {
+         return Err(Error::Size);
+     }
+@@ -143,3 +145,34 @@
+     assert!(matches!(buffer::<i16>(1, "size", &[usize::MAX, 2]), Err(Error::Size)));
+     assert!(matches!(copy_row(1, "end", &[], usize::MAX, 1), Err(Error::Size)));
+ }
++
++fn vector<T>(id: usize, site: &'static str, n: usize) -> error::Result<Vec<T>> {
++    let mut v = Vec::new();
++    if n != 0 {
++        reserve(&mut v, id, site, n)?;
++    }
++    if v.capacity() != n {
++        return Err(Error::Size);
++    }
++    Ok(v)
++}
++
++fn items<T>(id: usize, site: &'static str, items: impl ExactSizeIterator<Item = T>) -> error::Result<Vec<T>> {
++    let mut v = vector(id, site, items.len())?;
++    for item in items {
++        v.push(item);
++    }
++    Ok(v)
++}
++
++/// Conservative simultaneous JPEG container capacity, excluding pixel and metadata payloads.
++pub const fn container_bytes(channels: usize) -> usize {
++    use core::mem::size_of;
++    channels * (3 * size_of::<parser::Component>() + 3 * size_of::<usize>()
++        + 9 * size_of::<Vec<u8>>() + upsampler::UPSAMPLER_COMPONENT_BYTES)
++}
++
++/// Maximum number and capacity of ICC segment descriptors.
++pub const fn icc_descriptor_bytes() -> usize {
++    254 * core::mem::size_of::<parser::IccChunk>()
++}
+--- a/codec/src/parser.rs
++++ b/codec/src/parser.rs
+@@ -1,5 +1,3 @@
+-use alloc::borrow::ToOwned;
+-use alloc::{format, vec};
+ use alloc::vec::Vec;
+ use core::ops::{self, Range};
+ use std::io::{self, Read};
+@@ -46,7 +44,6 @@
+ }
+
+
+-#[derive(Clone)]
+ pub struct FrameInfo {
+     pub is_baseline: bool,
+     pub is_differential: bool,
+@@ -117,6 +114,20 @@
+ }
+
+ impl FrameInfo {
++    pub fn try_clone(&self) -> Result<Self> {
++        Ok(Self {
++            components: crate::items(16, "frame copy", self.components.iter().cloned())?,
++            is_baseline: self.is_baseline,
++            is_differential: self.is_differential,
++            coding_process: self.coding_process,
++            entropy_coding: self.entropy_coding,
++            precision: self.precision,
++            image_size: self.image_size,
++            output_size: self.output_size,
++            mcu_size: self.mcu_size,
++        })
++    }
++
+     pub(crate) fn update_idct_size(&mut self, idct_size: usize) -> Result<()> {
+         for component in &mut self.components {
+             component.dct_scale = idct_size;
+@@ -140,7 +151,7 @@
+     let length = usize::from(read_u16_from_be(reader)?);
+
+     if length < 2 {
+-        return Err(Error::Format(format!("encountered {:?} with invalid length {}", marker, length)));
++        return Err(Error::Invalid("invalid marker length"));
+     }
+
+     Ok(length - 2)
+@@ -162,7 +173,7 @@
+     let length = read_length(reader, marker)?;
+
+     if length <= 6 {
+-        return Err(Error::Format("invalid length in SOF".to_owned()));
++        return Err(Error::Invalid("invalid length in SOF"));
+     }
+
+     let is_baseline = marker == SOF(0);
+@@ -189,12 +200,12 @@
+         8 => {},
+         12 => {
+             if is_baseline {
+-                return Err(Error::Format("12 bit sample precision is not allowed in baseline".to_owned()));
++                return Err(Error::Invalid("12 bit sample precision is not allowed in baseline"));
+             }
+         },
+         _ => {
+             if coding_process != CodingProcess::Lossless || precision > 16 {
+-                return Err(Error::Format(format!("invalid precision {} in frame header", precision)))
++                return Err(Error::Invalid("invalid precision in frame header"))
+             }
+         },
+     }
+@@ -210,30 +221,30 @@
+     }
+
+     if width == 0 {
+-        return Err(Error::Format("zero width in frame header".to_owned()));
++        return Err(Error::Invalid("zero width in frame header"));
+     }
+
+     let component_count = read_u8(reader)?;
+
+     if component_count == 0 {
+-        return Err(Error::Format("zero component count in frame header".to_owned()));
++        return Err(Error::Invalid("zero component count in frame header"));
+     }
+     if coding_process == CodingProcess::DctProgressive && component_count > 4 {
+-        return Err(Error::Format("progressive frame with more than 4 components".to_owned()));
++        return Err(Error::Invalid("progressive frame with more than 4 components"));
+     }
+
+     if length != 6 + 3 * component_count as usize {
+-        return Err(Error::Format("invalid length in SOF".to_owned()));
+-    }
+-
+-    let mut components: Vec<Component> = Vec::with_capacity(component_count as usize);
++        return Err(Error::Invalid("invalid length in SOF"));
++    }
++
++    let mut components: Vec<Component> = crate::vector(17, "frame components", component_count as usize)?;
+
+     for _ in 0 .. component_count {
+         let identifier = read_u8(reader)?;
+
+         // Each component's identifier must be unique.
+         if components.iter().any(|c| c.identifier == identifier) {
+-            return Err(Error::Format(format!("duplicate frame component identifier {}", identifier)));
++            return Err(Error::Invalid("duplicate frame component identifier"));
+         }
+
+         let byte = read_u8(reader)?;
+@@ -241,16 +252,16 @@
+         let vertical_sampling_factor = byte & 0x0f;
+
+         if horizontal_sampling_factor == 0 || horizontal_sampling_factor > 4 {
+-            return Err(Error::Format(format!("invalid horizontal sampling factor {}", horizontal_sampling_factor)));
++            return Err(Error::Invalid("invalid horizontal sampling factor"));
+         }
+         if vertical_sampling_factor == 0 || vertical_sampling_factor > 4 {
+-            return Err(Error::Format(format!("invalid vertical sampling factor {}", vertical_sampling_factor)));
++            return Err(Error::Invalid("invalid vertical sampling factor"));
+         }
+
+         let quantization_table_index = read_u8(reader)?;
+
+         if quantization_table_index > 3 || (coding_process == CodingProcess::Lossless && quantization_table_index != 0) {
+-            return Err(Error::Format(format!("invalid quantization table index {}", quantization_table_index)));
++            return Err(Error::Invalid("invalid quantization table index"));
+         }
+
+         components.push(Component {
+@@ -284,7 +295,7 @@
+     if x == 0 || y == 0 {
+         // TODO Determine how this error is reached. Can we validate input
+         // earlier and error out then?
+-        return Err(Error::Format("invalid dimensions".to_owned()));
++        return Err(Error::Invalid("invalid dimensions"));
+     }
+     Ok((1 + ((x - 1) / y)) as u16)
+ }
+@@ -332,39 +343,39 @@
+ pub fn parse_sos<R: Read>(reader: &mut R, frame: &FrameInfo) -> Result<ScanInfo> {
+     let length = read_length(reader, SOS)?;
+     if 0 == length {
+-        return Err(Error::Format("zero length in SOS".to_owned()));
++        return Err(Error::Invalid("zero length in SOS"));
+     }
+
+     let component_count = read_u8(reader)?;
+
+     if component_count == 0 || component_count > 4 {
+-        return Err(Error::Format(format!("invalid component count {} in scan header", component_count)));
++        return Err(Error::Invalid("invalid component count in scan header"));
+     }
+
+     if length != 4 + 2 * component_count as usize {
+-        return Err(Error::Format("invalid length in SOS".to_owned()));
+-    }
+-
+-    let mut component_indices = Vec::with_capacity(component_count as usize);
+-    let mut dc_table_indices = Vec::with_capacity(component_count as usize);
+-    let mut ac_table_indices = Vec::with_capacity(component_count as usize);
++        return Err(Error::Invalid("invalid length in SOS"));
++    }
++
++    let mut component_indices = crate::vector(18, "scan indices", component_count as usize)?;
++    let mut dc_table_indices = crate::vector(19, "dc indices", component_count as usize)?;
++    let mut ac_table_indices = crate::vector(20, "ac indices", component_count as usize)?;
+
+     for _ in 0 .. component_count {
+         let identifier = read_u8(reader)?;
+
+         let component_index = match frame.components.iter().position(|c| c.identifier == identifier) {
+             Some(value) => value,
+-            None => return Err(Error::Format(format!("scan component identifier {} does not match any of the component identifiers defined in the frame", identifier))),
++            None => return Err(Error::Invalid("scan component identifier does not match any of the component identifiers defined in the frame")),
+         };
+
+         // Each of the scan's components must be unique.
+         if component_indices.contains(&component_index) {
+-            return Err(Error::Format(format!("duplicate scan component identifier {}", identifier)));
++            return Err(Error::Invalid("duplicate scan component identifier"));
+         }
+
+         // "... the ordering in the scan header shall follow the ordering in the frame header."
+         if component_index < *component_indices.iter().max().unwrap_or(&0) {
+-            return Err(Error::Format("the scan component order does not follow the order in the frame header".to_owned()));
++            return Err(Error::Invalid("the scan component order does not follow the order in the frame header"));
+         }
+
+         let byte = read_u8(reader)?;
+@@ -372,10 +383,10 @@
+         let ac_table_index = byte & 0x0f;
+
+         if dc_table_index > 3 || (frame.is_baseline && dc_table_index > 1) {
+-            return Err(Error::Format(format!("invalid dc table index {}", dc_table_index)));
++            return Err(Error::Invalid("invalid dc table index"));
+         }
+         if ac_table_index > 3 || (frame.is_baseline && ac_table_index > 1) {
+-            return Err(Error::Format(format!("invalid ac table index {}", ac_table_index)));
++            return Err(Error::Invalid("invalid ac table index"));
+         }
+
+         component_indices.push(component_index);
+@@ -388,7 +399,7 @@
+     }).fold(0, ops::Add::add);
+
+     if component_count > 1 && blocks_per_mcu > 10 {
+-        return Err(Error::Format("scan with more than one component and more than 10 blocks per MCU".to_owned()));
++        return Err(Error::Invalid("scan with more than one component and more than 10 blocks per MCU"));
+     }
+
+     // Also utilized as 'Predictor' in lossless coding, as MEAN in JPEG-LS etc.
+@@ -406,38 +417,36 @@
+     let point_transform = successive_approximation_low;
+
+     if point_transform >= frame.precision {
+-        return Err(Error::Format(
+-            "invalid point transform, must be less than the frame precision".to_owned(),
+-        ));
++        return Err(Error::Invalid("invalid point transform, must be less than the frame precision"));
+     }
+
+     if frame.coding_process == CodingProcess::DctProgressive {
+         predictor_selection = Predictor::NoPrediction;
+         if spectral_selection_end > 63 || spectral_selection_start > spectral_selection_end ||
+                 (spectral_selection_start == 0 && spectral_selection_end != 0) {
+-            return Err(Error::Format(format!("invalid spectral selection parameters: ss={}, se={}", spectral_selection_start, spectral_selection_end)));
++            return Err(Error::Invalid("invalid spectral selection parameters"));
+         }
+         if spectral_selection_start != 0 && component_count != 1 {
+-            return Err(Error::Format("spectral selection scan with AC coefficients can't have more than one component".to_owned()));
++            return Err(Error::Invalid("spectral selection scan with AC coefficients can't have more than one component"));
+         }
+
+         if successive_approximation_high > 13 || successive_approximation_low > 13 {
+-            return Err(Error::Format(format!("invalid successive approximation parameters: ah={}, al={}", successive_approximation_high, successive_approximation_low)));
++            return Err(Error::Invalid("invalid successive approximation parameters"));
+         }
+
+         // Section G.1.1.1.2
+         // "Each scan which follows the first scan for a given band progressively improves
+         //     the precision of the coefficients by one bit, until full precision is reached."
+         if successive_approximation_high != 0 && successive_approximation_high != successive_approximation_low + 1 {
+-            return Err(Error::Format("successive approximation scan with more than one bit of improvement".to_owned()));
++            return Err(Error::Invalid("successive approximation scan with more than one bit of improvement"));
+         }
+     }
+     else if frame.coding_process == CodingProcess::Lossless {
+         if spectral_selection_end != 0 {
+-            return Err(Error::Format("spectral selection end shall be zero in lossless scan".to_owned()));
++            return Err(Error::Invalid("spectral selection end shall be zero in lossless scan"));
+         }
+         if successive_approximation_high != 0 {
+-            return Err(Error::Format("successive approximation high shall be zero in lossless scan".to_owned()));
++            return Err(Error::Invalid("successive approximation high shall be zero in lossless scan"));
+         }
+         predictor_selection = match spectral_selection_start {
+             0 => Predictor::NoPrediction,
+@@ -449,7 +458,7 @@
+             6 => Predictor::RaRbRc3,
+             7 => Predictor::RaRb,
+             _ => {
+-                return Err(Error::Format(format!("invalid predictor selection value: {}", spectral_selection_start)));
++                return Err(Error::Invalid("invalid predictor selection value:"));
+             },
+         };
+     }
+@@ -459,10 +468,10 @@
+             spectral_selection_end = 63;
+         }
+         if spectral_selection_start != 0 || spectral_selection_end != 63 {
+-            return Err(Error::Format("spectral selection is not allowed in non-progressive scan".to_owned()));
++            return Err(Error::Invalid("spectral selection is not allowed in non-progressive scan"));
+         }
+         if successive_approximation_high != 0 || successive_approximation_low != 0 {
+-            return Err(Error::Format("successive approximation is not allowed in non-progressive scan".to_owned()));
++            return Err(Error::Invalid("successive approximation is not allowed in non-progressive scan"));
+         }
+     }
+
+@@ -501,13 +510,13 @@
+         // libjpeg allows this behavior though, and there are images in the wild using it. So to
+         // match libjpeg's behavior we are deviating from the JPEG spec here.
+         if precision > 1 {
+-            return Err(Error::Format(format!("invalid precision {} in DQT", precision)));
++            return Err(Error::Invalid("invalid precision in DQT"));
+         }
+         if index > 3 {
+-            return Err(Error::Format(format!("invalid destination identifier {} in DQT", index)));
++            return Err(Error::Invalid("invalid destination identifier in DQT"));
+         }
+         if length < 65 + 64 * precision {
+-            return Err(Error::Format("invalid length in DQT".to_owned()));
++            return Err(Error::Invalid("invalid length in DQT"));
+         }
+
+         let mut table = [0u16; 64];
+@@ -521,7 +530,7 @@
+         }
+
+         if table.iter().any(|&val| val == 0) {
+-            return Err(Error::Format("quantization table contains element with a zero value".to_owned()));
++            return Err(Error::Invalid("quantization table contains element with a zero value"));
+         }
+
+         tables[index] = Some(table);
+@@ -533,10 +542,10 @@
+
+ // Section B.2.4.2
+ #[allow(clippy::type_complexity)]
+-pub fn parse_dht<R: Read>(reader: &mut R, is_baseline: Option<bool>) -> Result<(Vec<Option<HuffmanTable>>, Vec<Option<HuffmanTable>>)> {
++pub fn parse_dht<R: Read>(reader: &mut R, is_baseline: Option<bool>) -> Result<([Option<HuffmanTable>; 4], [Option<HuffmanTable>; 4])> {
+     let mut length = read_length(reader, DHT)?;
+-    let mut dc_tables = vec![None, None, None, None];
+-    let mut ac_tables = vec![None, None, None, None];
++    let mut dc_tables = [const { None }; 4];
++    let mut ac_tables = [const { None }; 4];
+
+     // Each DHT segment may contain multiple huffman tables.
+     while length > 17 {
+@@ -545,13 +554,13 @@
+         let index = (byte & 0x0f) as usize;
+
+         if class != 0 && class != 1 {
+-            return Err(Error::Format(format!("invalid class {} in DHT", class)));
++            return Err(Error::Invalid("invalid class in DHT"));
+         }
+         if is_baseline == Some(true) && index > 1 {
+-            return Err(Error::Format("a maximum of two huffman tables per class are allowed in baseline".to_owned()));
++            return Err(Error::Invalid("a maximum of two huffman tables per class are allowed in baseline"));
+         }
+         if index > 3 {
+-            return Err(Error::Format(format!("invalid destination identifier {} in DHT", index)));
++            return Err(Error::Invalid("invalid destination identifier in DHT"));
+         }
+
+         let mut counts = [0u8; 16];
+@@ -560,21 +569,22 @@
+         let size = counts.iter().map(|&val| val as usize).fold(0, ops::Add::add);
+
+         if size == 0 {
+-            return Err(Error::Format("encountered table with zero length in DHT".to_owned()));
++            return Err(Error::Invalid("encountered table with zero length in DHT"));
+         }
+         else if size > 256 {
+-            return Err(Error::Format("encountered table with excessive length in DHT".to_owned()));
++            return Err(Error::Invalid("encountered table with excessive length in DHT"));
+         }
+         else if size > length - 17 {
+-            return Err(Error::Format("invalid length in DHT".to_owned()));
+-        }
+-
+-        let mut values = vec![0u8; size];
+-        reader.read_exact(&mut values)?;
++            return Err(Error::Invalid("invalid length in DHT"));
++        }
++
++        let mut value_buffer = [0; 256];
++        let values = &mut value_buffer[..size];
++        reader.read_exact(values)?;
+
+         match class {
+-            0 => dc_tables[index] = Some(HuffmanTable::new(&counts, &values, HuffmanTableClass::DC)?),
+-            1 => ac_tables[index] = Some(HuffmanTable::new(&counts, &values, HuffmanTableClass::AC)?),
++            0 => dc_tables[index] = Some(HuffmanTable::new(&counts, values, HuffmanTableClass::DC)?),
++            1 => ac_tables[index] = Some(HuffmanTable::new(&counts, values, HuffmanTableClass::AC)?),
+             _ => unreachable!(),
+         }
+
+@@ -582,7 +592,7 @@
+     }
+
+     if length != 0 {
+-        return Err(Error::Format("invalid length in DHT".to_owned()));
++        return Err(Error::Invalid("invalid length in DHT"));
+     }
+
+     Ok((dc_tables, ac_tables))
+@@ -593,25 +603,28 @@
+     let length = read_length(reader, DRI)?;
+
+     if length != 2 {
+-        return Err(Error::Format("DRI with invalid length".to_owned()));
++        return Err(Error::Invalid("DRI with invalid length"));
+     }
+
+     Ok(read_u16_from_be(reader)?)
+ }
+
+ // Section B.2.4.5
+-pub fn parse_com<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
+-    let length = read_length(reader, COM)?;
+-    let mut buffer = vec![0u8; length];
+-
+-    reader.read_exact(&mut buffer)?;
+-
+-    Ok(buffer)
++pub fn parse_com<R: Read>(reader: &mut R, metadata_bytes: &mut usize) -> Result<()> {
++    let length = metadata_length(reader, COM, metadata_bytes)?;
++    skip_bytes(reader, length)
++}
++
++fn metadata_length<R: Read>(reader: &mut R, marker: Marker, used: &mut usize) -> Result<usize> {
++    const MAX_METADATA_BYTES: usize = 1024 * 1024;
++    let length = read_length(reader, marker)?;
++    *used = used.checked_add(length).filter(|&n| n <= MAX_METADATA_BYTES).ok_or(Error::Size)?;
++    Ok(length)
+ }
+
+ // Section B.2.4.6
+-pub fn parse_app<R: Read>(reader: &mut R, marker: Marker) -> Result<Option<AppData>> {
+-    let length = read_length(reader, marker)?;
++pub fn parse_app<R: Read>(reader: &mut R, marker: Marker, metadata_bytes: &mut usize) -> Result<Option<AppData>> {
++    let length = metadata_length(reader, marker, metadata_bytes)?;
+     let mut bytes_read = 0;
+     let mut result = None;
+
+@@ -632,19 +645,19 @@
+             }
+         }
+         APP(1) => {
+-            let mut buffer = vec![0u8; length];
++            let mut buffer = crate::buffer(21, "app payload", &[length])?;
+             reader.read_exact(&mut buffer)?;
+             bytes_read = buffer.len();
+
+             // https://web.archive.org/web/20190624045241if_/http://www.cipa.jp:80/std/documents/e/DC-008-Translation-2019-E.pdf
+             // 4.5.4 Basic Structure of JPEG Compressed Data
+             if length >= 6 && buffer[0..6] == *b"Exif\x00\x00" {
+-                result = Some(AppData::Exif(buffer[6..].to_vec()));
++                result = Some(AppData::Exif(crate::items(22, "app metadata copy", buffer[6..].iter().copied())?));
+             }
+             // XMP packet
+             // https://github.com/adobe/XMP-Toolkit-SDK/blob/main/docs/XMPSpecificationPart3.pdf
+             else if length >= 29 && buffer[0..29] == *b"http://ns.adobe.com/xap/1.0/\0" {
+-                result = Some(AppData::Xmp(buffer[29..].to_vec()));
++                result = Some(AppData::Xmp(crate::items(22, "app metadata copy", buffer[29..].iter().copied())?));
+             }
+         }
+         APP(2) => {
+@@ -656,7 +669,7 @@
+                 // http://www.color.org/ICC_Minor_Revision_for_Web.pdf
+                 // B.4 Embedding ICC profiles in JFIF files
+                 if buffer[0..12] == *b"ICC_PROFILE\0" {
+-                    let mut data = vec![0; length - bytes_read];
++                    let mut data = crate::buffer(21, "app payload", &[length - bytes_read])?;
+                     reader.read_exact(&mut data)?;
+                     bytes_read += data.len();
+                     result = Some(AppData::Icc(IccChunk {
+@@ -676,7 +689,7 @@
+                 // PSIR (Photoshop)
+                 // https://github.com/adobe/XMP-Toolkit-SDK/blob/main/docs/XMPSpecificationPart3.pdf
+                 if buffer[0..14] == *b"Photoshop 3.0\0" {
+-                    let mut data = vec![0; length - bytes_read];
++                    let mut data = crate::buffer(21, "app payload", &[length - bytes_read])?;
+                     reader.read_exact(&mut data)?;
+                     bytes_read += data.len();
+                     result = Some(AppData::Psir(data));
+@@ -695,7 +708,7 @@
+                         0 => AdobeColorTransform::Unknown,
+                         1 => AdobeColorTransform::YCbCr,
+                         2 => AdobeColorTransform::YCCK,
+-                        _ => return Err(Error::Format("invalid color transform in adobe app segment".to_owned())),
++                        _ => return Err(Error::Invalid("invalid color transform in adobe app segment")),
+                     };
+
+                     result = Some(AppData::Adobe(color_transform));
+--- a/codec/src/upsampler.rs
++++ b/codec/src/upsampler.rs
+@@ -1,4 +1,3 @@
+-use alloc::boxed::Box;
+ use alloc::vec::Vec;
+ use crate::error::{Error, Result, UnsupportedFeature};
+ use crate::parser::Component;
+@@ -9,17 +8,19 @@
+ }
+
+ struct UpsamplerComponent {
+-    upsampler: Box<dyn Upsample + Sync>,
++    upsampler: Sampling,
+     width: usize,
+     height: usize,
+     row_stride: usize,
+ }
++
++pub(crate) const UPSAMPLER_COMPONENT_BYTES: usize = core::mem::size_of::<UpsamplerComponent>();
+
+ impl Upsampler {
+     pub fn new(components: &[Component], output_width: u16, output_height: u16) -> Result<Upsampler> {
+         let h_max = components.iter().map(|c| c.horizontal_sampling_factor).max().unwrap();
+         let v_max = components.iter().map(|c| c.vertical_sampling_factor).max().unwrap();
+-        let mut upsampler_components = Vec::with_capacity(components.len());
++        let mut upsampler_components = crate::vector(25, "upsampler", components.len())?;
+
+         for component in components {
+             let upsampler = choose_upsampler((component.horizontal_sampling_factor,
+@@ -46,8 +47,7 @@
+
+     pub fn upsample_and_interleave_row(&self, component_data: &[Vec<u8>], row: usize, output_width: usize, output: &mut [u8], color_convert: fn(&[Vec<u8>], &mut [u8])) -> Result<()> {
+         let component_count = component_data.len();
+-        let mut line_buffers = Vec::new();
+-        crate::reserve(&mut line_buffers, 10, "line headers", component_count)?;
++        let mut line_buffers = crate::vector(10, "line headers", component_count)?;
+         for _ in 0..component_count {
+             line_buffers.push(crate::buffer(8, "line", &[self.line_buffer_size])?);
+         }
+@@ -55,7 +55,7 @@
+         debug_assert_eq!(component_count, self.components.len());
+
+         for (i, component) in self.components.iter().enumerate() {
+-            component.upsampler.upsample_row(&component_data[i],
++            component.upsampler.as_upsample().upsample_row(&component_data[i],
+                                              component.width,
+                                              component.height,
+                                              component.row_stride,
+@@ -78,23 +78,43 @@
+     vertical_scaling_factor: u8
+ }
+
++enum Sampling {
++    H1V1,
++    H2V1,
++    H1V2,
++    H2V2,
++    Generic(UpsamplerGeneric),
++}
++
++impl Sampling {
++    fn as_upsample(&self) -> &dyn Upsample {
++        match self {
++            Self::H1V1 => &UpsamplerH1V1,
++            Self::H2V1 => &UpsamplerH2V1,
++            Self::H1V2 => &UpsamplerH1V2,
++            Self::H2V2 => &UpsamplerH2V2,
++            Self::Generic(value) => value,
++        }
++    }
++}
++
+ fn choose_upsampler(sampling_factors: (u8, u8),
+                     max_sampling_factors: (u8, u8),
+                     output_width: u16,
+-                    output_height: u16) -> Result<Box<dyn Upsample + Sync>> {
++                    output_height: u16) -> Result<Sampling> {
+     let h1 = sampling_factors.0 == max_sampling_factors.0 || output_width == 1;
+     let v1 = sampling_factors.1 == max_sampling_factors.1 || output_height == 1;
+     let h2 = sampling_factors.0 * 2 == max_sampling_factors.0;
+     let v2 = sampling_factors.1 * 2 == max_sampling_factors.1;
+
+     if h1 && v1 {
+-        Ok(Box::new(UpsamplerH1V1))
++        Ok(Sampling::H1V1)
+     } else if h2 && v1 {
+-        Ok(Box::new(UpsamplerH2V1))
++        Ok(Sampling::H2V1)
+     } else if h1 && v2 {
+-        Ok(Box::new(UpsamplerH1V2))
++        Ok(Sampling::H1V2)
+     } else if h2 && v2 {
+-        Ok(Box::new(UpsamplerH2V2))
++        Ok(Sampling::H2V2)
+     } else if max_sampling_factors.0 % sampling_factors.0 != 0
+         || max_sampling_factors.1 % sampling_factors.1 != 0
+     {
+@@ -102,7 +122,7 @@
+             UnsupportedFeature::NonIntegerSubsamplingRatio,
+         ))
+     } else {
+-        Ok(Box::new(UpsamplerGeneric {
++        Ok(Sampling::Generic(UpsamplerGeneric {
+             horizontal_scaling_factor: max_sampling_factors.0 / sampling_factors.0,
+             vertical_scaling_factor: max_sampling_factors.1 / sampling_factors.1,
+         }))
+--- a/codec/src/worker/immediate.rs
++++ b/codec/src/worker/immediate.rs
+@@ -1,18 +1,16 @@
+-use alloc::vec;
+ use alloc::vec::Vec;
+ use core::mem;
+ use crate::decoder::MAX_COMPONENTS;
+ use crate::error::Result;
+ use crate::idct::dequantize_and_idct_block;
+-use crate::alloc::sync::Arc;
+ use crate::parser::Component;
+ use super::{RowData, Worker};
+
+ pub struct ImmediateWorker {
+     offsets: [usize; MAX_COMPONENTS],
+-    results: Vec<Vec<u8>>,
+-    components: Vec<Option<Component>>,
+-    quantization_tables: Vec<Option<Arc<[u16; 64]>>>,
++    results: [Vec<u8>; MAX_COMPONENTS],
++    components: [Option<Component>; MAX_COMPONENTS],
++    quantization_tables: [Option<[u16; 64]>; MAX_COMPONENTS],
+     _life: crate::Life,
+ }
+
+@@ -20,9 +18,9 @@
+     fn default() -> Self {
+         ImmediateWorker {
+             offsets: [0; MAX_COMPONENTS],
+-            results: vec![Vec::new(); MAX_COMPONENTS],
+-            components: vec![None; MAX_COMPONENTS],
+-            quantization_tables: vec![None; MAX_COMPONENTS],
++            results: [const { Vec::new() }; MAX_COMPONENTS],
++            components: [const { None }; MAX_COMPONENTS],
++            quantization_tables: [const { None }; MAX_COMPONENTS],
+             _life: crate::Life::new(1),
+         }
+     }
+--- a/codec/src/worker/mod.rs
++++ b/codec/src/worker/mod.rs
+@@ -11,14 +11,13 @@
+ use crate::parser::{Component, Dimensions};
+ use crate::upsampler::Upsampler;
+
+-use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ use core::cell::RefCell;
+
+ pub struct RowData {
+     pub index: usize,
+     pub component: Component,
+-    pub quantization_table: Arc<[u16; 64]>,
++    pub quantization_table: [u16; 64],
+ }
+
+ pub trait Worker {
+--- a/codec/src/worker/rayon.rs
++++ b/codec/src/worker/rayon.rs
+@@ -8,7 +8,6 @@
+ use crate::upsampler::Upsampler;
+ use crate::{decoder::MAX_COMPONENTS, parser::Dimensions};
+
+-use std::sync::Arc;
+
+ use super::{RowData, Worker};
+
+@@ -20,7 +19,7 @@
+     offsets: [usize; MAX_COMPONENTS],
+     results: [Vec<u8>; MAX_COMPONENTS],
+     components: [Option<Component>; MAX_COMPONENTS],
+-    quantization_tables: [Option<Arc<[u16; 64]>>; MAX_COMPONENTS],
++    quantization_tables: [Option<[u16; 64]>; MAX_COMPONENTS],
+ }
+
+ #[derive(Clone, Copy)]
+@@ -69,7 +68,7 @@
+     }
+
+     pub fn append_row_locked(
+-        quantization_table: Arc<[u16; 64]>,
++        quantization_table: [u16; 64],
+         metadata: ComponentMetadata,
+         data: Vec<i16>,
+         result_block: &mut [u8],
+--- a/probe.rs
++++ b/probe.rs
+@@ -1,8 +1,19 @@
+ //! 固定合成 JPEG 的同步工作及預算歸還驗證。
+ #![forbid(unsafe_code)]
++mod bridge;
++mod buffers;
++mod preflight;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Error {
++    Limit,
++}
++type Result<T> = std::result::Result<T, Error>;
++
+ use jpeg_decoder::{Decoder, snapshot};
+ use std::cell::Cell;
+ use std::io::{self, Read};
++use std::sync::atomic::AtomicBool;
+ use std::time::Instant;
+
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -15,6 +26,8 @@
+     Invalid,
+     ShortBudget,
+     Fail(usize, &'static str),
++    MetadataLimit,
++    Metadata,
+ }
+
+ struct Input<'a> {
+@@ -29,7 +42,7 @@
+             self.cancelled.set(Some(Instant::now()));
+         }
+         if self.cancelled.get().is_some() {
+-            return Err(io::Error::other("cancel"));
++            return Err(io::ErrorKind::TimedOut.into());
+         }
+         let n = buf.len().min(4096);
+         let read = self.bytes.read(&mut buf[..n])?;
+@@ -50,15 +63,7 @@
+     progressive: bool,
+ }
+
+-struct Lease<'a>(&'a Cell<usize>);
+-impl Drop for Lease<'_> {
+-    fn drop(&mut self) {
+-        assert_eq!(snapshot()[..2], [0, 0]);
+-        assert!(self.0.replace(0) > 0);
+-    }
+-}
+-
+-fn run(case: Case, mode: Mode, bytes: &[u8], live: &Cell<usize>) {
++fn run(case: Case, mode: Mode, bytes: &[u8], pool: &std::rc::Rc<buffers::BufferPool>) {
+     let Case {
+         width,
+         height,
+@@ -68,6 +73,11 @@
+         name,
+     } = case;
+     assert!(valid_source(width, height));
++    let planned = preflight::inspect(bytes, [width, height], &AtomicBool::new(false));
++    if mode == Mode::MetadataLimit {
++        assert!(matches!(planned, Err(preflight::Error::Limit)));
++        println!("PASS metadata preflight limit");
++    }
+     let d = [1, 2, 4, 8]
+         .into_iter()
+         .find(|&d| width.max(height).div_ceil(d) <= 3000)
+@@ -79,17 +89,14 @@
+     let coeff = if progressive { blocks * 128 } else { 0 };
+     let planes = blocks * (8 / d) * (8 / d);
+     let output = x * y * channels;
+-    let reserve = [
+-        coeff,
+-        planes,
+-        blocks_per_row * 256,
+-        output,
+-        channels * x * h,
+-        1 << 20,
+-    ]
+-    .into_iter()
+-    .try_fold(0usize, usize::checked_add)
+-    .expect("budget");
++    let reserve = if mode == Mode::MetadataLimit {
++        // Exercise the independent decoder limit too; production would stop at preflight.
++        256 << 20
++    } else {
++        let plan = planned.expect("bounded marker walk");
++        assert_eq!((plan.output, plan.channels), ([x, y], channels));
++        plan.reserve
++    };
+     let limit = if mode == Mode::ShortBudget {
+         reserve - 1
+     } else {
+@@ -97,15 +104,26 @@
+     };
+     let cancelled = Cell::new((mode == Mode::Before).then(Instant::now));
+     let prior = snapshot();
+-    assert_eq!(live.get(), 0);
+-    if cancelled.get().is_some() || reserve > limit {
+-        assert!(matches!(mode, Mode::Before | Mode::ShortBudget));
++    assert_eq!(pool.usage().live, 0);
++    if cancelled.get().is_some() {
++        assert_eq!(mode, Mode::Before);
+         assert_eq!(prior, snapshot());
+         println!("{name} {mode:?} skipped live=0");
+         return;
+     }
+-    live.set(reserve);
+-    let lease = Lease(live);
++    let already_live = if mode == Mode::ShortBudget {
++        Some(buffers::DecoderBudget::reserve(pool, (256 << 20) - limit).unwrap())
++    } else {
++        None
++    };
++    let Ok(lease) = buffers::DecoderBudget::reserve(pool, reserve) else {
++        assert_eq!(mode, Mode::ShortBudget);
++        assert_eq!(prior, snapshot());
++        drop(already_live);
++        assert_eq!(pool.usage().live, 0);
++        println!("{name} {mode:?} skipped live=0");
++        return;
++    };
+     let input = match mode {
+         Mode::Truncated => &bytes[..bytes.len() * 2 / 3],
+         Mode::Invalid => b"invalid".as_slice(),
+@@ -135,7 +153,17 @@
+         };
+         assert_eq!(decoder.scale(request.0, request.1)?, target);
+         decoder.set_max_decoding_buffer_size(output);
+-        decoder.decode()
++        let result = decoder.decode()?;
++        if matches!(mode, Mode::Metadata | Mode::Fail(24, _)) {
++            assert_eq!(
++                decoder.icc_profile()?.as_deref(),
++                Some(b"profile".as_slice())
++            );
++        }
++        if mode == Mode::Metadata {
++            assert_eq!(decoder.exif_data(), Some(b"example".as_slice()));
++        }
++        Ok(result)
+     });
+     jpeg_decoder::inject(0);
+     let observed = decoder.coefficient_bytes();
+@@ -146,9 +174,9 @@
+     drop(decoder);
+     let rows = snapshot()[2] - prior[2];
+     assert_eq!(snapshot()[..2], [0, 0]);
+-    assert_eq!(live.get(), reserve);
++    assert_eq!(pool.usage().live, reserve);
+     match mode {
+-        Mode::Normal | Mode::Last => {
++        Mode::Normal | Mode::Last | Mode::Metadata => {
+             let pixels = result.as_ref().expect("pixels");
+             assert_eq!(pixels.len(), output);
+             assert!(pixels.capacity() <= output.max(planes));
+@@ -158,12 +186,19 @@
+             } else {
+                 &[200, 100, 50]
+             };
+-            if mode == Mode::Normal {
++            if matches!(mode, Mode::Normal | Mode::Metadata) {
+                 assert!(
+                     pixels
+-                        .iter()
+-                        .zip(expected.iter().cycle())
+-                        .all(|(a, b)| a.abs_diff(*b) <= 3)
++                        .chunks_exact(channels)
++                        .enumerate()
++                        .all(|(index, value)| {
++                            let expected = if name == "banded" && index / x >= 16 {
++                                &[18, 112, 205][..]
++                            } else {
++                                expected
++                            };
++                            value.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= 3)
++                        })
+                 );
+             }
+         }
+@@ -171,32 +206,128 @@
+             matches!(&result, Err(jpeg_decoder::Error::Allocation(actual)) if *actual == site),
+             "{site}"
+         ),
++        Mode::MetadataLimit => assert!(matches!(result, Err(jpeg_decoder::Error::Size))),
+         _ => assert!(result.is_err()),
+     }
+     let accepted = result.ok().filter(|_| cancelled.get().is_none());
+-    assert_eq!(accepted.is_some(), mode == Mode::Normal);
++    assert_eq!(
++        accepted.is_some(),
++        matches!(mode, Mode::Normal | Mode::Metadata)
++    );
+     assert_eq!(
+         cancelled.get().is_some(),
+         matches!(mode, Mode::Last | Mode::During)
+     );
+-    drop(accepted);
+-    drop(lease);
+-    assert_eq!(live.get(), 0);
++    if let Some(pixels) = accepted {
++        let capacity = pixels.capacity();
++        let pixels = lease.into_pixels(pixels).expect("容量在預扣內");
++        assert_eq!(pool.usage().live, capacity);
++        assert_eq!(pixels.capacity(), capacity);
++        assert_eq!((pixels.len(), pixels.charged()), (output, capacity));
++        drop(pixels);
++    } else {
++        drop(lease);
++    }
++
++    assert_eq!(pool.usage().live, 0);
+     println!(
+         "{prefix}{name} {mode:?} {x}x{y} reserve={reserve} coeff={observed} rows={rows} live=0 lag={:?}",
+         cancelled.get().map(|t| t.elapsed()),
+-        prefix = if matches!(mode, Mode::Fail(..)) {
++        prefix = if matches!(mode, Mode::Fail(..) | Mode::MetadataLimit) {
+             "FAULT "
+         } else {
+             ""
+         }
+     );
++}
++
++fn with_segment(jpeg: &[u8], marker: u8, payload: &[u8]) -> Vec<u8> {
++    let mut modified = Vec::new();
++    modified.extend_from_slice(&jpeg[..2]);
++    modified.extend_from_slice(&[0xff, marker]);
++    let size = u16::try_from(payload.len() + 2).expect("segment size");
++    modified.extend_from_slice(&size.to_be_bytes());
++    modified.extend_from_slice(payload);
++    modified.extend_from_slice(&jpeg[2..]);
++    modified
+ }
+
+ fn valid_source(w: usize, h: usize) -> bool {
+     w.checked_mul(h)
+         .is_some_and(|n| (1..=36_000_000).contains(&n))
+         && w.max(h) <= 24000
++}
++
++fn check_product_bridge() {
++    use bridge::DecodeError;
++    let photo = std::fs::read("photo.jpg").expect("NASA fixture");
++    let reference = std::fs::read("photo.rgb").expect("independent RGB reference");
++    let pool = buffers::BufferPool::new(256 << 20);
++    let cancel = AtomicBool::new(false);
++    let mut page = 0;
++    let pixels =
++        bridge::decode(&photo, [512, 512], 3, &cancel, &pool, &mut page).expect("photo bridge");
++    assert_eq!(
++        (pixels.shape, pixels.channels, page),
++        ([512, 512], 3, 512 * 512)
++    );
++    assert_eq!(pixels.data.len(), reference.len());
++    let max_diff = pixels
++        .data
++        .iter()
++        .zip(reference)
++        .map(|(a, b)| a.abs_diff(b))
++        .max()
++        .unwrap();
++    assert!(max_diff <= 4, "photo max diff={max_diff}");
++    let used = pixels.data.capacity();
++    assert_eq!(pool.usage().live, used);
++    let plan = preflight::inspect(&photo, [512, 512], &cancel).unwrap();
++    let reservation = plan.reserve + photo.len();
++    let other =
++        buffers::DecoderBudget::reserve(&pool, (256 << 20) - used - reservation + 1).unwrap();
++    assert!(matches!(
++        bridge::decode(&photo, [512, 512], 3, &cancel, &pool, &mut page),
++        Err(DecodeError::Limit)
++    ));
++    drop(other);
++    for (id, site) in [(1, "coeff"), (7, "output"), (25, "upsampler")] {
++        jpeg_decoder::inject(id);
++        let fault = bridge::decode(&photo, [512, 512], 3, &cancel, &pool, &mut page);
++        jpeg_decoder::inject(0);
++        assert!(matches!(fault, Err(DecodeError::Allocation(actual)) if actual == site));
++        assert_eq!(pool.usage().live, used);
++        assert_eq!(page, 512 * 512);
++    }
++    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
++    assert!(matches!(
++        bridge::decode(&photo, [512, 512], 3, &cancel, &pool, &mut page),
++        Err(DecodeError::Cancelled)
++    ));
++    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
++    assert!(matches!(
++        bridge::decode(
++            &photo[..photo.len() - 2],
++            [512, 512],
++            3,
++            &cancel,
++            &pool,
++            &mut page
++        ),
++        Err(DecodeError::Malformed)
++    ));
++    page = 24_000_000 - 512 * 512 + 1;
++    assert!(matches!(
++        bridge::decode(&photo, [512, 512], 3, &cancel, &pool, &mut page),
++        Err(DecodeError::Limit)
++    ));
++    assert_eq!(page, 24_000_000 - 512 * 512 + 1);
++    assert_eq!(pool.usage().live, used);
++    drop(pixels);
++    assert_eq!(pool.usage().live, 0);
++    println!(
++        "PASS photo, source capacity, page limit, shared lease and first error max_diff={max_diff}"
++    );
+ }
+
+ fn main() {
+@@ -205,11 +336,14 @@
+     assert!(!valid_source(24001, 1));
+     assert!(!valid_source(0, 1));
+     jpeg_decoder::check_sizes();
+-    let live = Cell::new(0);
++    let pool = buffers::BufferPool::new(256 << 20);
+     for (name, width, height, sampling, channels, progressive) in [
+         ("gray", 32, 16, (1, 1), 1, false),
+         ("rgb", 64, 32, (1, 1), 3, false),
+         ("half", 3001, 8, (2, 1), 3, false),
++        ("quarter", 6201, 17, (2, 1), 3, false),
++        ("eighth", 17, 13001, (2, 2), 3, false),
++        ("banded", 65, 31, (1, 1), 3, false),
+         ("progressive", 4096, 2048, (2, 2), 3, true),
+         ("large", 6000, 6000, (2, 2), 3, false),
+     ] {
+@@ -224,6 +358,17 @@
+         let data = std::fs::read(format!("{name}.jpg")).expect("fixture");
+         if name == "rgb" {
+             for (id, site) in [
++                (11, "planes"),
++                (12, "lossless headers"),
++                (13, "scan components"),
++                (14, "row headers"),
++                (15, "scan result"),
++                (16, "frame copy"),
++                (17, "frame components"),
++                (18, "scan indices"),
++                (19, "dc indices"),
++                (20, "ac indices"),
++                (25, "upsampler"),
+                 (4, "initial"),
+                 (5, "replace"),
+                 (6, "plane"),
+@@ -231,12 +376,34 @@
+                 (8, "line"),
+                 (10, "line headers"),
+             ] {
+-                run(case, Mode::Fail(id, site), &data, &live);
+-            }
++                run(case, Mode::Fail(id, site), &data, &pool);
++            }
++        }
++        if name == "rgb" {
++            let exif = with_segment(&data, 0xe1, b"Exif\0\0example");
++            for (id, site) in [(21, "app payload"), (22, "app metadata copy")] {
++                run(case, Mode::Fail(id, site), &exif, &pool);
++            }
++            let icc = with_segment(&data, 0xe2, b"ICC_PROFILE\0\x01\x01profile");
++            for (id, site) in [(23, "icc headers"), (24, "icc profile")] {
++                run(case, Mode::Fail(id, site), &icc, &pool);
++            }
++            let combined = with_segment(&icc, 0xe1, b"Exif\0\0example");
++            run(case, Mode::Metadata, &combined, &pool);
++            let mut oversized = data.clone();
++            let payload = vec![0u8; 65533];
++            for _ in 0..16 {
++                oversized = with_segment(&oversized, 0xfe, &payload);
++            }
++            let end = oversized.split_off(oversized.len() - 2);
++            let seg = with_segment(&[0xff, 0xd8], 0xfe, &payload);
++            oversized.extend_from_slice(&seg[2..]);
++            oversized.extend_from_slice(&end);
++            run(case, Mode::MetadataLimit, &oversized, &pool);
+         }
+         if progressive {
+             for (id, site) in [(9, "headers"), (1, "coeff"), (3, "scan")] {
+-                run(case, Mode::Fail(id, site), &data, &live);
++                run(case, Mode::Fail(id, site), &data, &pool);
+             }
+             let next = data
+                 .windows(2)
+@@ -247,9 +414,16 @@
+                 .0;
+             let mut early = data[..next].to_vec();
+             early.extend_from_slice(&[0xff, 0xd9]);
+-            run(case, Mode::Fail(2, "eoi"), &early, &live);
+-        }
+-        run(case, Mode::Normal, &data, &live);
++            assert!(
++                preflight::inspect(&early, [width + 1, height], &AtomicBool::new(false)).is_err()
++            );
++            assert!(matches!(
++                preflight::inspect(&data, [width, height], &AtomicBool::new(true)),
++                Err(preflight::Error::Cancelled)
++            ));
++            run(case, Mode::Fail(2, "eoi"), &early, &pool);
++        }
++        run(case, Mode::Normal, &data, &pool);
+         if progressive || name == "large" {
+             for mode in [
+                 Mode::Before,
+@@ -259,14 +433,15 @@
+                 Mode::Invalid,
+                 Mode::Last,
+             ] {
+-                run(case, mode, &data, &live);
++                run(case, mode, &data, &pool);
+             }
+             if progressive {
+                 for _ in 0..8 {
+-                    run(case, Mode::During, &data, &live);
++                    run(case, Mode::During, &data, &pool);
+                 }
+             }
+         }
+     }
++    check_product_bridge();
+     println!("PASS decoder/worker/rows/max_row_bytes={:?}", snapshot());
+ }
+--- a/buffers.rs
++++ b/buffers.rs
+@@ -75,6 +75,42 @@
+     fn set_live(&self, total: usize) {
+         self.live.set(total);
+         self.peak.set(self.peak.get().max(total));
++    }
++}
++
++/// 預先扣除解碼器的總容量上限。成功後只保留實際像素容量。
++pub(crate) struct DecoderBudget {
++    bytes: usize,
++    pool: Rc<BufferPool>,
++}
++
++impl DecoderBudget {
++    pub(crate) fn reserve(pool: &Rc<BufferPool>, bytes: usize) -> Result<Self> {
++        pool.acquire(bytes)?;
++        Ok(Self {
++            bytes,
++            pool: Rc::clone(pool),
++        })
++    }
++
++    pub(crate) fn into_pixels(mut self, items: Vec<u8>) -> Result<ManagedVec<u8>> {
++        let charged = items.capacity();
++        let Some(rest) = self.bytes.checked_sub(charged) else {
++            drop(items);
++            return Err(Error::Limit);
++        };
++        self.bytes = rest;
++        Ok(ManagedVec {
++            items,
++            charged,
++            pool: Rc::clone(&self.pool),
++        })
++    }
++}
++
++impl Drop for DecoderBudget {
++    fn drop(&mut self) {
++        self.pool.release(self.bytes);
+     }
+ }
+
+@@ -185,6 +221,7 @@
+
+ impl<T> Drop for ManagedVec<T> {
+     fn drop(&mut self) {
++        drop(mem::take(&mut self.items));
+         self.pool.release(self.charged);
+     }
+ }

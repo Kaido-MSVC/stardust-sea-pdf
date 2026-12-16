@@ -1,5 +1,29 @@
 # P3-0 建置與執行矩陣
 
+## ADR-004 剩餘配置與產品入口原型
+
+Windows MSVC 與 Ubuntu GNU 的 Rust 1.85.0，Release、鎖定及離線各通過 55 筆流程。核對 36/36 份輸入雜湊及兩平台紀錄。Windows 編譯 4.94 秒，Ubuntu 1 分鐘，客體與 QEMU 離開碼為 0。原型保留上游 asmjs、append_rows 與只在產品使用的 BufferPool 項目警告。
+
+- [Windows 摘錄](scripts/p3-jpeg/evidence/complete-win.txt)與 [Ubuntu 摘錄](scripts/p3-jpeg/evidence/complete-ubuntu.txt)。原始紀錄 SHA-256 分別為 `e7f51dc620564be6f15316ec3dfc06c097b7db9d537f99a27014f669d27eb0f3` 與 `47919d9d697beb564320f7d1938f6312ee8ddbd32d969e7ef99c81cacadb02a5`。
+- [第二段修補](scripts/p3-jpeg/allocation-complete.patch) SHA-256 `1e0185714582d55b2ee78a0f1b7c0a957ddb35ca97ffdc4d3b9fcb6ccf7f8c6a`，套用於既有 ADR-004 原型。受測輸入清單 SHA-256 `b48a6adf190ff5c3a785d13a9a0c75fb85b41ca3df9d62289d164954abe8d3d0`，見[修補後逐檔雜湊](scripts/p3-jpeg/evidence/allocation-complete-sha256.txt)。上游封存未變。
+- 25 個配置注入點產生 `TryReserveError` 並核對錯誤階段。量化、Huffman 及工作者的固定槽位使用陣列。可達的格式診斷使用靜態字串。ICC 描述槽一次保留至 254，APP／COM payload 加總上限 1 MiB，含掃描間標記。預算按標記實際宣告容量核算，包含中繼資料的共存複本。原型拒絕 AVI1、非核准取樣與未核算模式。
+- 1:1、1/2、1/4、1/8 IDCT、漸進式、25 個注入點及掃描後中繼資料超限都涵蓋。獨立 Pillow 13.0.0 解碼的照片 RGB 比對，雙平台最大通道差均為 3。照片由 NASA 公有領域 Eileen Collins 樣本轉為 JPEG。原始 [PNG](https://raw.githubusercontent.com/scikit-image/scikit-image/v0.22.0/skimage/data/astronaut.png) SHA-256 `88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5`，[來源與權利說明](https://scikit-image.org/docs/0.22.x/api/skimage.data.html#skimage.data.astronaut)。
+- Bridge 使用與產品同一 BufferPool 原始碼驗證。包含來源、解碼工作、已有像素與新資產的共存，測每頁像素門檻及失敗後既有資產容量不變。注入驗證可處理的配置錯誤傳遞，涵蓋容量溢位分支，未耗盡主機 RAM。
+
+於根目錄執行，`$photo` 為上述 PNG 的本機路徑。輸出路徑以新資料目錄與紀錄重現。
+
+```powershell
+$archive = (Get-Item "$env:USERPROFILE/.cargo/registry/cache/*/jpeg-decoder-0.3.2.crate").FullName
+py -3.14 scripts/p3-jpeg/prepare.py $archive target/p3-preflight/review target/jpeg6-data --complete $photo
+Push-Location target/jpeg6-data
+try {
+    cargo +1.85.0 run --release --locked --offline --target-dir ../p3-preflight/build *> ../jpeg6-win.log
+    if ($LASTEXITCODE) { throw 'Windows 原型失敗' }
+} finally { Pop-Location }
+pwsh -NoProfile -File scripts/p3-jpeg/guest.ps1 -Complete
+py -3.14 scripts/p3-jpeg/verify_complete.py target/jpeg6-data target/jpeg6-win.log target/jpeg6-ubuntu.log
+```
+
 ## 2026-12-16　JPEG 受管配置原型
 
 基準 `248f6ed`。沿用下方 ADR-003 的工具鏈、快取、客體映像與封存。無產品編譯或變更。Windows x64 MSVC 與 Ubuntu 24.04.5 x64 GNU 各使用 rustc 1.85.0 (4d91de4e4)，Rust 2024 原型，僅啟用 jpeg-decoder 0.3.2 platform_independent。上游維持 Rust 2021，本次修補只驗證 1.85.0。Release、鎖定、離線，QEMU 使用既有無網卡快照。受測輸入由 ADR-003 原型套用變更產生，再抽出差異，反向及正向套用分別核對 28/28。客體使用獨立檔名及 instance-id 的既有腳本，已將同一流程整理為 -Allocation 選項。

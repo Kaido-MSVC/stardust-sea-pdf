@@ -1,0 +1,61 @@
+warning: `jpeg-decoder` (lib) generated 9 warnings
+warning: `jpeg-lifetime` (bin "probe") generated 4 warnings
+Finished `release` profile [optimized] target(s) in 4.94s
+gray Normal 32x16 reserve=10604 coeff=0 rows=2 live=0 lag=None
+FAULT rgb Fail(11, "planes") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(12, "lossless headers") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(13, "scan components") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(14, "row headers") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(15, "scan result") 64x32 reserve=27884 coeff=0 rows=12 live=0 lag=None
+FAULT rgb Fail(16, "frame copy") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(17, "frame components") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(18, "scan indices") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(19, "dc indices") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(20, "ac indices") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(25, "upsampler") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(4, "initial") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(5, "replace") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(6, "plane") 64x32 reserve=27884 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(7, "output") 64x32 reserve=27884 coeff=0 rows=12 live=0 lag=None
+FAULT rgb Fail(8, "line") 64x32 reserve=27884 coeff=0 rows=12 live=0 lag=None
+FAULT rgb Fail(10, "line headers") 64x32 reserve=27884 coeff=0 rows=12 live=0 lag=None
+FAULT rgb Fail(21, "app payload") 64x32 reserve=27910 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(22, "app metadata copy") 64x32 reserve=27910 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(23, "icc headers") 64x32 reserve=27926 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(24, "icc profile") 64x32 reserve=27926 coeff=0 rows=12 live=0 lag=None
+rgb Metadata 64x32 reserve=27952 coeff=0 rows=12 live=0 lag=None
+PASS metadata preflight limit
+FAULT rgb MetadataLimit 64x32 reserve=268435456 coeff=0 rows=12 live=0 lag=None
+rgb Normal 64x32 reserve=27884 coeff=0 rows=12 live=0 lag=None
+half Normal 1501x4 reserve=240822 coeff=0 rows=3 live=0 lag=None
+quarter Normal 1551x5 reserve=457767 coeff=0 rows=9 live=0 lag=None
+eighth Normal 3x1626 reserve=36740 coeff=0 rows=2439 live=0 lag=None
+banded Normal 65x31 reserve=29324 coeff=0 rows=12 live=0 lag=None
+FAULT progressive Fail(9, "headers") 2048x1024 reserve=35017772 coeff=0 rows=0 live=0 lag=None
+FAULT progressive Fail(1, "coeff") 2048x1024 reserve=35017772 coeff=0 rows=0 live=0 lag=None
+FAULT progressive Fail(3, "scan") 2048x1024 reserve=35017772 coeff=25165824 rows=0 live=0 lag=None
+FAULT progressive Fail(2, "eoi") 2048x1024 reserve=35017772 coeff=25165824 rows=0 live=0 lag=None
+progressive Normal 2048x1024 reserve=35017772 coeff=25165824 rows=384 live=0 lag=None
+progressive Before skipped live=0
+progressive ShortBudget skipped live=0
+progressive During 2048x1024 reserve=35017772 coeff=25165824 rows=0 live=0 lag=Some(2.0899ms)
+progressive Truncated 2048x1024 reserve=35017772 coeff=25165824 rows=0 live=0 lag=None
+progressive Invalid 2048x1024 reserve=35017772 coeff=0 rows=0 live=0 lag=None
+progressive Last 2048x1024 reserve=35017772 coeff=25165824 rows=384 live=0 lag=Some(19.8005ms)
+progressive During 2048x1024 reserve=35017772 coeff=25165824 rows=0 live=0 lag=Some(1.985ms)
+progressive During 2048x1024 reserve=35017772 coeff=25165824 rows=0 live=0 lag=Some(1.9689ms)
+progressive During 2048x1024 reserve=35017772 coeff=25165824 rows=0 live=0 lag=Some(2.3481ms)
+progressive During 2048x1024 reserve=35017772 coeff=25165824 rows=0 live=0 lag=Some(1.8906ms)
+progressive During 2048x1024 reserve=35017772 coeff=25165824 rows=0 live=0 lag=Some(2.1092ms)
+progressive During 2048x1024 reserve=35017772 coeff=25165824 rows=0 live=0 lag=Some(1.838ms)
+progressive During 2048x1024 reserve=35017772 coeff=25165824 rows=0 live=0 lag=Some(1.8312ms)
+progressive During 2048x1024 reserve=35017772 coeff=25165824 rows=0 live=0 lag=Some(1.8681ms)
+large Normal 3000x3000 reserve=41103260 coeff=0 rows=1125 live=0 lag=None
+large Before skipped live=0
+large ShortBudget skipped live=0
+large During 3000x3000 reserve=41103260 coeff=0 rows=561 live=0 lag=Some(1.0534ms)
+large Truncated 3000x3000 reserve=41103260 coeff=0 rows=747 live=0 lag=None
+large Invalid 3000x3000 reserve=41103260 coeff=0 rows=0 live=0 lag=None
+large Last 3000x3000 reserve=41103260 coeff=0 rows=1125 live=0 lag=Some(78.0085ms)
+PASS photo, source capacity, page limit, shared lease and first error max_diff=3
+PASS decoder/worker/rows/max_row_bytes=[0, 0, 7271, 192000]
