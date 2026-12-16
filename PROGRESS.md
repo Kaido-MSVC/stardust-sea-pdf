@@ -1,8 +1,14 @@
 # Stardust Sea PDF 開發進度
 
+## P3-2 非 JPEG 資產檢查點
+
+正式 Scene 已產生 Gray、RGB、Indexed 等像素資產與個別放置事件。驗證 Decode、色鍵及兩種遮罩，核對重複放置共用資產、來源、旋轉與鏡射角點。內嵌原始取樣及 Flate 分別以計算長度和 zlib 終點辨識資料結束。原始與壓縮資料內的空白加 EI 測例皆保留完整像素及後續路徑。像素和調色盤使用文件受管緩衝區，頁面目標像素含遮罩，快取命中依放置再次計數。
+
+Windows MSVC Rust 1.85.0 鎖定離線測試共 113 項通過。P3-2 仍在進行，JPEG 正式接入待完成 ADR-004 驗收。相容 DOCX 圖片及文字裁切的輸出屬於後續子階段。
+
 ## P3-1 字型與文字驗收
 
-Windows MSVC Rust 1.85.0 鎖定離線通過 111/111，含原有 108 項。新增三項產品測試，涵蓋直接 Type 3 d0、八種文字模式與 ET 裁切事件，以及垂直 CID／GID、PDF 度量、相容投影、版面與 DOCX 寫出。原有間接 Type 3 d1、W2／DW2 與 TJ、TrueType、CFF、ActualText 與重疊文字測試通過。垂直樣本使用同庫合成 CID CFF，PDF SHA-256 為 \`69d03a6afd9490136441a8e3537daefdd1d5a8090709d9cdf27203bd1941f781\`。CLI 寫出後解壓驗證正文為「漢漢漢」。
+Windows MSVC Rust 1.85.0 鎖定離線通過 111/111，含原有 108 項。新增三項產品測試，涵蓋直接 Type 3 d0、八種文字模式與 ET 裁切事件，以及垂直 CID／GID、PDF 度量、相容投影、版面與 DOCX 寫出。原有間接 Type 3 d1、W2／DW2 與 TJ、TrueType、CFF、ActualText 與重疊文字測試通過。垂直樣本使用同庫合成 CID CFF，PDF SHA-256 為 `69d03a6afd9490136441a8e3537daefdd1d5a8090709d9cdf27203bd1941f781`。CLI 寫出後解壓驗證正文為「漢漢漢」。
 
 六份基線 PDF 共 10 頁，來源 SHA-256 與 P1 探查相符。六份 DOCX 逐個解壓部件比對皆相同，共 30/30，表格數依基線順序為 1、3、3、1、3、0。P2 manifest 的 108 份保留證據重新核對大小及 SHA-256 全數相符。stable 格式與嚴格 Clippy、1.85.0 Release 與文件建置通過。
 

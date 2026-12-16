@@ -128,6 +128,8 @@ pub enum Event {
     Path(Path),
     /// 在 ET 生效，以非零繞行規則合併指定文字事件的輪廓，再與目前裁切相交。
     TextClip(TextClip),
+    /// 來源頁面中的圖片放置。
+    Image(crate::image::Placement),
 }
 
 /// 文字物件結束時套用的裁切輪廓索引。
@@ -316,6 +318,8 @@ pub(crate) struct Interpreter<'r, 'pdf> {
     page: u32,
     events: Vec<Event>,
     fonts: HashMap<ObjectRef, Rc<Font>>,
+    images: HashMap<crate::image::CacheKey, Rc<crate::image::ImageAsset>>,
+    image_pixels: usize,
     font_bytes: usize,
     active_forms: Vec<ObjectRef>,
     invocations: u32,
@@ -342,6 +346,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             page,
             events: Vec::new(),
             fonts: HashMap::new(),
+            images: HashMap::new(),
+            image_pixels: 0,
             font_bytes: 0,
             active_forms: Vec::new(),
             invocations: 0,
@@ -460,6 +466,9 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                     _ => return Err(Error::Malformed),
                 }
                 expect_metrics = false;
+            } else if op == b"BI" {
+                empty(&args)?;
+                self.inline_image(&mut parser, data, resources, &frame.graphics, source)?;
             } else {
                 self.apply(op, &args, resources, &mut frame, source)?;
             }
@@ -510,7 +519,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                     frame.graphics.transform.compose(Matrix(numbers(args)?))?;
                 Ok(())
             }
-            b"Do" => self.form(resources, only(args)?.name()?, &frame.graphics),
+            b"Do" => self.xobject(resources, only(args)?.name()?, &frame.graphics, source),
             b"gs" => self.ext_state(resources, only(args)?.name()?, &mut frame.graphics),
             b"w" | b"J" | b"j" | b"M" | b"d" | b"g" | b"G" | b"rg" | b"RG" | b"k" | b"K" => {
                 graphics_parameter(op, args, &mut frame.graphics)
@@ -569,11 +578,21 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         Ok(())
     }
 
-    fn form(&mut self, resources: &Dict, name: &[u8], graphics: &Graphics) -> Result<()> {
+    fn xobject(
+        &mut self,
+        resources: &Dict,
+        name: &[u8],
+        graphics: &Graphics,
+        source: Source,
+    ) -> Result<()> {
         let id = resource(self.resolver, resources, b"XObject", name, |_, v| {
             v.reference()
         })?;
         let object = self.resolver.dereference(id)?;
+        let dict = object.value.dict()?;
+        if required(dict, b"Subtype")?.name()? == b"Image" {
+            return self.place_image(resources, &object, graphics, source);
+        }
         let id = object.id;
         if self.active_forms.contains(&id) {
             return Err(Error::Malformed);
@@ -581,7 +600,6 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         if self.active_forms.len() >= self.limits.form_depth.min(32) {
             return Err(Error::Limit);
         }
-        let dict = object.value.dict()?;
         if required(dict, b"Subtype")?.name()? != b"Form" || dict.contains_key(b"Group".as_slice())
         {
             return Err(Error::Unsupported);
@@ -622,6 +640,114 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         done
     }
 
+    fn place_image(
+        &mut self,
+        resources: &Dict,
+        object: &crate::syntax::resolver::Object<'pdf>,
+        graphics: &Graphics,
+        source: Source,
+    ) -> Result<()> {
+        use crate::image::MAX_PAGE_PIXELS;
+        let remaining = MAX_PAGE_PIXELS
+            .checked_sub(self.image_pixels)
+            .ok_or(Error::Limit)?;
+        let key = crate::image::CacheKey::for_placement(
+            self.resolver,
+            object,
+            source.invocation,
+            graphics.fill,
+        )?;
+        let asset = if let Some(asset) = self.images.get(&key) {
+            Rc::clone(asset)
+        } else {
+            let asset = Rc::new(crate::image::load(
+                self.resolver,
+                object,
+                resources,
+                graphics.fill,
+                remaining,
+            )?);
+            self.images.try_reserve(1).map_err(|_| Error::Limit)?;
+            self.images.insert(key, Rc::clone(&asset));
+            asset
+        };
+        self.commit_image(asset, graphics, source)
+    }
+
+    fn inline_image(
+        &mut self,
+        parser: &mut Parser<'_, '_, '_>,
+        stream: &[u8],
+        resources: &Dict,
+        graphics: &Graphics,
+        source: Source,
+    ) -> Result<()> {
+        let dict = inline_dictionary(parser)?;
+        if !parser.peek().is_some_and(crate::syntax::is_pdf_whitespace) {
+            return Err(Error::Malformed);
+        }
+        if stream
+            .get(parser.pos..)
+            .is_some_and(|bytes| bytes.starts_with(b"\r\n"))
+        {
+            parser.advance(2)?;
+        } else {
+            parser.advance(1)?;
+        }
+        let remaining = crate::image::MAX_PAGE_PIXELS
+            .checked_sub(self.image_pixels)
+            .ok_or(Error::Limit)?;
+        let bytes = stream.get(parser.pos..).ok_or(Error::Malformed)?;
+        let (asset, consumed) = crate::image::load_inline(
+            self.resolver,
+            &dict,
+            resources,
+            bytes,
+            graphics.fill,
+            remaining,
+        )?;
+        parser.advance(consumed)?;
+        if !parser.peek().is_some_and(crate::syntax::is_pdf_whitespace) || parser.word()? != b"EI" {
+            return Err(Error::Malformed);
+        }
+        self.commit_image(Rc::new(asset), graphics, source)
+    }
+
+    fn commit_image(
+        &mut self,
+        asset: Rc<crate::image::ImageAsset>,
+        graphics: &Graphics,
+        source: Source,
+    ) -> Result<()> {
+        use crate::image::Placement;
+        let remaining = crate::image::MAX_PAGE_PIXELS
+            .checked_sub(self.image_pixels)
+            .ok_or(Error::Limit)?;
+        let count = asset
+            .width
+            .checked_mul(asset.height)
+            .and_then(|area| area.checked_add(asset.mask_pixels))
+            .filter(|&area| area <= remaining)
+            .ok_or(Error::Limit)?;
+        let transform = graphics.transform;
+        let corners = [
+            transform.point([0., 1.])?,
+            transform.point([1., 1.])?,
+            transform.point([1., 0.])?,
+            transform.point([0., 0.])?,
+        ];
+        cancelled(self.cancel)?;
+        self.event(Event::Image(Placement {
+            source,
+            asset,
+            transform,
+            corners,
+            clip: graphics.clip,
+        }))?;
+        self.image_pixels += count;
+        Ok(())
+    }
+
     #[expect(clippy::float_cmp, reason = "透明度需精確等於完全不透明")]
     fn ext_state(&mut self, resources: &Dict, name: &[u8], graphics: &mut Graphics) -> Result<()> {
         resource(
@@ -650,6 +776,76 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             },
         )
     }
+}
+
+fn inline_dictionary(parser: &mut Parser<'_, '_, '_>) -> Result<Dict> {
+    let mut dictionary = Dict::new();
+    loop {
+        parser.skip()?;
+        if parser.peek() != Some(b'/') {
+            return if parser.word()? == b"ID" {
+                Ok(dictionary)
+            } else {
+                Err(Error::Malformed)
+            };
+        }
+        let Value::Name(mut key) = parser.value()? else {
+            return Err(Error::Malformed);
+        };
+        if dictionary.len() >= 32 {
+            return Err(Error::Limit);
+        }
+        if let Some(full) = match key.as_slice() {
+            b"BPC" => Some(b"BitsPerComponent".as_slice()),
+            b"CS" => Some(b"ColorSpace".as_slice()),
+            b"D" => Some(b"Decode".as_slice()),
+            b"DP" => Some(b"DecodeParms".as_slice()),
+            b"F" => Some(b"Filter".as_slice()),
+            b"H" => Some(b"Height".as_slice()),
+            b"IM" => Some(b"ImageMask".as_slice()),
+            b"I" => Some(b"Interpolate".as_slice()),
+            b"W" => Some(b"Width".as_slice()),
+            _ => None,
+        } {
+            assign_name(&mut key, full)?;
+        }
+        let mut value = parser.value()?;
+        if key == b"Filter" {
+            if let Value::Array(items) = &mut value {
+                for item in items {
+                    expand_inline_filter(item)?;
+                }
+            } else {
+                expand_inline_filter(&mut value)?;
+            }
+        }
+        dictionary.try_reserve(1).map_err(|_| Error::Limit)?;
+        if dictionary.insert(key, value).is_some() {
+            return Err(Error::Malformed);
+        }
+    }
+}
+
+fn assign_name(target: &mut Vec<u8>, name: &[u8]) -> Result<()> {
+    target.clear();
+    target
+        .try_reserve_exact(name.len())
+        .map_err(|_| Error::Limit)?;
+    target.extend_from_slice(name);
+    Ok(())
+}
+
+fn expand_inline_filter(value: &mut Value) -> Result<()> {
+    if let Value::Name(name) = value {
+        if let Some(full) = match name.as_slice() {
+            b"Fl" => Some(b"FlateDecode".as_slice()),
+            b"DCT" => Some(b"DCTDecode".as_slice()),
+            _ => None,
+        } {
+            assign_name(name, full)?;
+        }
+    }
+    Ok(())
 }
 
 fn resource<T>(
@@ -845,7 +1041,7 @@ impl Interpreter<'_, '_> {
         let after = self.events.get_mut(first..).ok_or(Error::Malformed)?;
         let mut text = after.iter_mut().filter_map(|event| match event {
             Event::Text(text) => Some(text),
-            Event::Path(_) | Event::TextClip(_) => None,
+            Event::Path(_) | Event::TextClip(_) | Event::Image(_) => None,
         });
         let Some(original) = text.next() else {
             return if replacement.is_empty() {

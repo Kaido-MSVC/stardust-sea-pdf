@@ -1252,3 +1252,94 @@ fn p3_text_clipping_preserves_glyph_indices_until_end_text() {
     };
     assert_eq!(clip.glyph_events(), &[4, 5, 6, 7]);
 }
+
+#[test]
+fn p3_inline_images_use_raw_length_and_flate_stream_boundary() {
+    use pdfword_engine::content::Event;
+    let raw = b" EI \x01\x02";
+    let mut zlib = ZlibEncoder::new(Vec::new(), Compression::none());
+    zlib.write_all(raw).expect("寫入 RGB");
+    let compressed = zlib.finish().expect("壓縮 RGB");
+    assert!(compressed.windows(4).any(|w| w == b" EI "));
+    let mut content = b"BI /W 2 /H 1 /CS /RGB /BPC 8 ID ".to_vec();
+    content.extend_from_slice(raw);
+    content.extend_from_slice(b" EI q 1 0 0 1 10 20 cm BI /W 2 /H 1 /CS /RGB /BPC 8 /F /Fl ID\r\n");
+    content.extend_from_slice(&compressed);
+    content.extend_from_slice(b" EI Q 10 20 1 1 re f");
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(CATALOG, PAGES, PAGE);
+    let page = pdf.object(3, 0, b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+    entries
+        .iter_mut()
+        .find(|entry| entry.0 == 3)
+        .expect("頁面")
+        .1 = page;
+    entries.push((
+        4,
+        pdf.stream(4, &format!("/Length {}", content.len()), &content),
+        0,
+        'n',
+    ));
+    pdf.table(&entries, "/Size 5 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let mut document = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("合成 PDF");
+    let scene = document.read_scene(0).expect("兩個內嵌圖與後續路徑");
+    let [Event::Image(a), Event::Image(b), Event::Path(_)] = scene.events.as_slice() else {
+        panic!("內嵌圖資料中的 EI 不得截斷影像");
+    };
+    assert_eq!(a.asset.rgba(), &[32, 69, 73, 255, 32, 1, 2, 255]);
+    assert_eq!(a.asset.rgba(), b.asset.rgba());
+    assert_eq!(b.corners, [[10., 21.], [11., 21.], [11., 20.], [10., 20.]]);
+    assert_ne!(a.source.offset, b.source.offset);
+    assert!(document.buffer_usage().live >= 16);
+    drop(scene);
+    assert_eq!(document.buffer_usage().live, 0);
+}
+
+#[test]
+fn p3_image_indexed_decode_masks_and_shared_placements() {
+    use pdfword_engine::content::Event;
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(CATALOG, PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /I 5 0 R /K 6 0 R /S 7 0 R /M 9 0 R >> >> >>");
+    let content = b"q 2 0 0 3 10 20 cm /I Do Q q 0 2 3 0 30 40 cm /I Do Q /K Do /S Do /M Do";
+    entries.extend([
+        (4, pdf.stream(4, &format!("/Length {}", content.len()), content), 0, 'n'),
+        (5, pdf.stream(5, "/Length 2 /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Decode [1 0]", &[0, 255]), 0, 'n'),
+        (6, pdf.stream(6, "/Length 1 /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 1 /ColorSpace [/Indexed /DeviceRGB 1 <FF00000000FF>] /Decode [1 0] /Mask [0 0]", &[0b0100_0000]), 0, 'n'),
+        (7, pdf.stream(7, "/Length 6 /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /SMask 8 0 R", &[255, 0, 0, 0, 0, 255]), 0, 'n'),
+        (8, pdf.stream(8, "/Length 2 /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray", &[128, 0]), 0, 'n'),
+        (9, pdf.stream(9, "/Length 2 /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Mask 10 0 R", &[50, 100]), 0, 'n'),
+        (10, pdf.stream(10, "/Length 1 /Subtype /Image /Width 2 /Height 1 /ImageMask true", &[0b1000_0000]), 0, 'n'),
+    ]);
+    pdf.table(&entries, "/Size 11 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let scene = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel)
+        .expect("合成 PDF")
+        .read_scene(0)
+        .expect("圖像資產與遮罩");
+    let [
+        Event::Image(first),
+        Event::Image(rotated),
+        Event::Image(indexed),
+        Event::Image(soft_masked),
+        Event::Image(stencilled),
+    ] = scene.events.as_slice()
+    else {
+        panic!("五次繪製");
+    };
+    assert!(std::rc::Rc::ptr_eq(&first.asset, &rotated.asset));
+    assert_ne!(first.source, rotated.source);
+    assert_eq!(
+        first.corners,
+        [[10., 23.], [12., 23.], [12., 20.], [10., 20.]]
+    );
+    assert_eq!(
+        rotated.corners,
+        [[33., 40.], [33., 42.], [30., 42.], [30., 40.]]
+    );
+    assert_eq!(first.asset.rgba(), &[255, 255, 255, 255, 0, 0, 0, 255]);
+    assert_eq!(indexed.asset.rgba(), &[0, 0, 0, 0, 255, 0, 0, 255]);
+    assert_eq!(soft_masked.asset.rgba(), &[255, 0, 0, 128, 0, 0, 0, 0]);
+    assert_eq!(stencilled.asset.rgba(), &[0, 0, 0, 0, 100, 100, 100, 255]);
+}

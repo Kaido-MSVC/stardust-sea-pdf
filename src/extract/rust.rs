@@ -85,7 +85,7 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
                 append_text(&projection, text, &mut page)?;
                 previous_text = Some(text);
             }
-            Event::TextClip(_) => return Err(Error::Unsupported),
+            Event::TextClip(_) | Event::Image(_) => return Err(Error::Unsupported),
             Event::Path(path) => {
                 previous_text = None;
                 if path.glyph_path {

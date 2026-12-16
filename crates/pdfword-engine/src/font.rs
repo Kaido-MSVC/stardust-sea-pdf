@@ -89,10 +89,10 @@ struct Cmap {
     values: HashMap<(usize, u32), String>,
 }
 
-pub(crate) fn with_value<T>(
-    resolver: &mut Resolver<'_>,
+pub(crate) fn with_value<'a, T>(
+    resolver: &mut Resolver<'a>,
     value: &Value,
-    apply: impl FnOnce(&mut Resolver<'_>, &Value) -> Result<T>,
+    apply: impl FnOnce(&mut Resolver<'a>, &Value) -> Result<T>,
 ) -> Result<T> {
     let direct = resolver.direct_value(value)?;
     apply(resolver, direct.as_deref().unwrap_or(value))

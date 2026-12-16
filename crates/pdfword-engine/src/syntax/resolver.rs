@@ -250,6 +250,43 @@ impl<'a> Resolver<'a> {
         )
     }
 
+    pub(crate) fn decode_samples(
+        &mut self,
+        object: &Object<'a>,
+        expected: usize,
+        rows: usize,
+    ) -> Result<Decoded<'a>> {
+        let raw = object.raw.ok_or(Error::Malformed)?;
+        let pipeline = filters::pipeline(object.value.dict()?, |value| self.direct_value(value))?;
+        filters::decode_bounded(
+            raw,
+            &pipeline,
+            &mut self.budget,
+            &self.pool,
+            self.meter.cancel,
+            Some((expected, rows)),
+        )
+    }
+
+    pub(crate) fn decode_inline_image<'s>(
+        &mut self,
+        dict: &Dict,
+        bytes: &'s [u8],
+        expected: usize,
+        rows: usize,
+    ) -> Result<(Decoded<'s>, usize)> {
+        let pipeline = filters::pipeline(dict, |value| self.direct_value(value))?;
+        filters::decode_inline(
+            bytes,
+            &pipeline,
+            expected,
+            rows,
+            &mut self.budget,
+            &self.pool,
+            self.meter.cancel,
+        )
+    }
+
     pub(crate) fn buffer_usage(&self) -> BufferUsage {
         self.pool.usage()
     }

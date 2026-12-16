@@ -182,8 +182,12 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
         Ok(byte)
     }
 
-    fn advance(&mut self, count: usize) -> Result<()> {
-        let end = self.pos + count;
+    pub(crate) fn advance(&mut self, count: usize) -> Result<()> {
+        let end = self
+            .pos
+            .checked_add(count)
+            .filter(|&end| end <= self.data.len())
+            .ok_or(Error::Malformed)?;
         if end > self.scanned {
             self.meter.consume(end - self.scanned)?;
             self.scanned = end;

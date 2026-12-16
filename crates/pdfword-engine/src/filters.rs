@@ -113,20 +113,41 @@ pub(crate) fn decode<'a>(
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) -> Result<Decoded<'a>> {
+    decode_bounded(bytes, pipeline, budget, pool, cancel, None)
+}
+
+pub(crate) fn decode_bounded<'a>(
+    bytes: &'a [u8],
+    pipeline: &[Filter],
+    budget: &mut Budget,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+    expected: Option<(usize, usize)>,
+) -> Result<Decoded<'a>> {
     if pipeline.is_empty() {
         budget.charge(&mut 0, bytes.len(), cancel)?;
     }
     let mut bytes = Decoded::Borrowed(bytes);
-    for filter in pipeline {
+    for (index, filter) in pipeline.iter().enumerate() {
         budget.charge_encoded(bytes.len(), cancel)?;
+        let limit = if index + 1 == pipeline.len() {
+            expected
+                .map(|(bytes, rows)| bytes.checked_add(rows).ok_or(Error::Limit))
+                .transpose()?
+        } else {
+            None
+        };
         let mut out = Output {
             bytes: ManagedVec::new(pool),
             budget,
             cancel,
+            limit,
         };
         match filter {
             Filter::Flate(predictor) => {
-                flate(&bytes, &mut out)?;
+                if flate_prefix(&bytes, &mut out)? != bytes.len() {
+                    return Err(Error::Malformed);
+                }
                 predictor.restore(&mut out.bytes, cancel)?;
             }
             Filter::Hex => ascii_hex(&bytes, &mut out)?,
@@ -136,17 +157,65 @@ pub(crate) fn decode<'a>(
         // 前一階段的輸入在此釋放並歸還受管預算。
         bytes = Decoded::Owned(out.bytes);
     }
+    if expected.is_some_and(|(len, _)| bytes.len() != len) {
+        return Err(Error::Malformed);
+    }
     Ok(bytes)
+}
+
+pub(crate) fn decode_inline<'a>(
+    input: &'a [u8],
+    filters: &[Filter],
+    expected: usize,
+    rows: usize,
+    budget: &mut Budget,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<(Decoded<'a>, usize)> {
+    match filters {
+        [] => {
+            let bytes = input.get(..expected).ok_or(Error::Malformed)?;
+            budget.charge(&mut 0, expected, cancel)?;
+            Ok((Decoded::Borrowed(bytes), expected))
+        }
+        [Filter::Flate(predictor)] => {
+            let limit = expected.checked_add(rows).ok_or(Error::Limit)?;
+            let input = &input[..input.len().min(budget.limits.stream)];
+            let mut out = Output {
+                bytes: ManagedVec::new(pool),
+                budget,
+                cancel,
+                limit: Some(limit),
+            };
+            let consumed = flate_prefix(input, &mut out)?;
+            out.budget.charge_encoded(consumed, cancel)?;
+            predictor.restore(&mut out.bytes, cancel)?;
+            Ok((Decoded::Owned(out.bytes), consumed))
+        }
+        _ => Err(Error::Unsupported),
+    }
 }
 
 struct Output<'a> {
     bytes: ManagedVec<u8>,
     budget: &'a mut Budget,
     cancel: &'a AtomicBool,
+    limit: Option<usize>,
 }
 
 impl Output<'_> {
     fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        if let Some(limit) = self.limit {
+            if self
+                .bytes
+                .len()
+                .checked_add(bytes.len())
+                .ok_or(Error::Limit)?
+                > limit
+            {
+                return Err(Error::Malformed);
+            }
+        }
         let mut used = self.bytes.len();
         self.budget.charge(&mut used, bytes.len(), self.cancel)?;
         // 依實際產出倍增，不超過單串流上限；受管預算不足時改用剛好的容量。
@@ -154,13 +223,14 @@ impl Output<'_> {
             .bytes
             .capacity()
             .saturating_mul(2)
+            .min(self.limit.unwrap_or(self.budget.limits.stream))
             .min(self.budget.limits.stream);
         self.bytes.grow_to(used, preferred)?;
         self.bytes.extend_from_slice(bytes)
     }
 }
 
-fn flate(input: &[u8], out: &mut Output<'_>) -> Result<()> {
+fn flate_prefix(input: &[u8], out: &mut Output<'_>) -> Result<usize> {
     let mut decoder = Decompress::new(true);
     let mut block = [0; 8192];
     let mut offset: usize = 0;
@@ -175,11 +245,7 @@ fn flate(input: &[u8], out: &mut Output<'_>) -> Result<()> {
         let written = usize::try_from(decoder.total_out() - before).map_err(|_| Error::Limit)?;
         out.append(block.get(..written).ok_or(Error::Malformed)?)?;
         if status == Status::StreamEnd {
-            return if next == input.len() {
-                Ok(())
-            } else {
-                Err(Error::Malformed)
-            };
+            return Ok(next);
         }
         if next == offset && written == 0 {
             return Err(Error::Malformed);
