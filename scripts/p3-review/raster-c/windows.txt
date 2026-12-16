@@ -1,0 +1,14 @@
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+binary: rustc
+commit-hash: 4d91de4e48198da2e33413efdcd9cd2cc0c46688
+commit-date: 2025-02-17
+host: x86_64-pc-windows-msvc
+release: 1.85.0
+LLVM version: 19.1.7
+rustfmt 1.11.0-stable (20ddd01716 2026-11-25)
+clippy 0.1.100 (20ddd01716 2026-11-25)
+outer reject=7 cancel=107 retry=ok
+outer reject=5 cancel=104 retry=ok
+aa=false fill4_bytes=15213 stroke72_bytes=177498 changed=72 unsupported_miterclip=24 missing=798 extra=963 max_alpha_delta=94
+aa=true fill4_bytes=18839 stroke72_bytes=265046 changed=72 unsupported_miterclip=24 missing=519 extra=7794 max_alpha_delta=93
+PASS-C subset assets=82882 peak=268435456 live=0

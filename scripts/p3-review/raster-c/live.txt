@@ -1,0 +1,25 @@
+dash=[] coverage_sum=4080
+dash=[0.5, 0.5] coverage_sum=4080
+dash=[2.0, 2.0] coverage_sum=2040
+aa=false mask=clip delta=22
+aa=false mask=paint delta=21
+aa=false mask=glyph delta=0
+aa=false multiply full reference=[108, 164, 86, 192] candidate=[108, 165, 86, 193]
+aa=false stroke dash=false delta=34 full_vs_empty=34
+aa=false stroke dash=true delta=500 full_vs_empty=500
+aa=true mask=clip delta=305
+aa=true mask=paint delta=238
+aa=true mask=glyph delta=307
+aa=true multiply full reference=[108, 164, 86, 192] candidate=[108, 165, 86, 193]
+aa=true stroke dash=false delta=564 full_vs_empty=9
+aa=true stroke dash=true delta=1016 full_vs_empty=299
+sample=0 page=0 events=1230 scene=0 combined=101488 after=0
+sample=1 page=0 events=953 scene=2726528 combined=2828016 after=0
+sample=1 page=1 events=746 scene=3073728 combined=3175216 after=0
+sample=2 page=0 events=1008 scene=2849280 combined=2950768 after=0
+sample=2 page=1 events=746 scene=3073728 combined=3175216 after=0
+sample=3 page=0 events=474 scene=0 combined=101488 after=0
+sample=4 page=0 events=1000 scene=1137472 combined=1238960 after=0
+sample=4 page=1 events=1746 scene=1670592 combined=1772080 after=0
+sample=4 page=2 events=720 scene=862400 combined=963888 after=0
+sample=5 page=0 events=1140 scene=1255296 combined=1356784 after=0

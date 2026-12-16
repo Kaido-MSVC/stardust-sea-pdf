@@ -1,0 +1,24 @@
+Ubuntu 24.04.5 LTS
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+host: x86_64-unknown-linux-gnu
+P3_PROBE_START=raster
+6f3e8a1cd9381fec6c39bd81bd5d2890fa5c22c693479161d0be6e2c0c08993c  /mnt/p3/Cargo.lock
+Cargo.lock: OK
+Cargo.toml: OK
+probe.rs: OK
+pool.rs: OK
+fixture.rs: OK
+stroke-assets/vertical.pdf: OK
+stroke-assets/test.ttf: OK
+stroke-assets/photo.jpg: OK
+    Finished `release` profile [optimized] target(s) in 2m 31s
+PASS-lint
+    Finished `release` profile [optimized] target(s) in 4m 52s
+outer reject=7 cancel=107 retry=ok
+outer reject=5 cancel=104 retry=ok
+aa=false fill4_bytes=15213 stroke72_bytes=177498 changed=72 unsupported_miterclip=24 missing=798 extra=963 max_alpha_delta=94
+aa=true fill4_bytes=18839 stroke72_bytes=265046 changed=72 unsupported_miterclip=24 missing=519 extra=7794 max_alpha_delta=93
+PASS-C subset assets=82882 peak=268435456 live=0
+P3_PROBE_RESULT=raster:0
+P3_PROBE_EXIT=0
+[  817.404563] reboot: Power down

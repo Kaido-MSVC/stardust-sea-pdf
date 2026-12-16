@@ -1,5 +1,21 @@
 # P3-0 建置與執行矩陣
 
+## ADR-006　C1 / C2 鎖定組與實測
+
+接續 63d8885。依[重現程序](scripts/p3-review/raster-c/README.md)在 target 暫存，完整 [Cargo.lock](scripts/p3-review/raster-c/Cargo.lock) 及 [雙目標相依、功能、授權與原生檔清單](scripts/p3-review/raster-c/inventory.csv) 隨附。只使用既有編譯快取和 QEMU 離線環境。原型 Rust Edition 2024。新鎖定組的 28 個 Registry 套件於驗收前備妥，沒有修改產品鎖定檔。
+
+| 目標 | 編譯與執行範圍 | 結論 |
+|---|---|---|
+| [Windows x64 MSVC](scripts/p3-review/raster-c/windows.txt) | Rust 1.85.0，Release locked offline。既有 Windows 1.85 工具鏈缺 Clippy，使用 stable rustfmt 1.11.0 及 Clippy 0.1.100 全目標全功能 -D warnings | 主原型執行 PASS，像素 NO-GO |
+| [Ubuntu 24.04.5 x64](scripts/p3-review/raster-c/ubuntu.txt) | QEMU TCG、無網卡、Rust 1.85.0，同版 rustfmt 及 Clippy -D warnings，Release locked offline。客體檢查八項輸入 SHA-256 | 主原型 PASS，與 Windows 五列統計全相同。P3_PROBE_EXIT=0，確認正常關機。像素 NO-GO |
+| [附加 Windows 診斷](scripts/p3-review/raster-c/live.txt) | 1.85.0 rustc -C opt-level=3，引用產品及原型鎖定組的 rlib，六份實檔、10 頁。取得同一解析器的池，同時持有真實 Scene 與固定渲染樣例。各頁新增受管容量最大 101,488 bytes，含既有輸出 | Scene 基準最高 3,073,728，成功期間最高 3,175,216，釋放後 0。另有真正額度不足與重試。未複製實檔至客體，無真實頁面重放宣稱 |
+
+兩個目標的功能樹各 112 行，normal,build 各 41 行。zeno 0.2.3 只試路徑長度、0.3.3 執行圖形對照，vello_cpu 0.0.1 std 不含 png，只試實心方框。早期 vello 間接帶入 skrifa 0.31.3 和 read-fonts 0.29.3，不能取代產品核准版。cargo-audit 0.22.2、離線資料庫 e6a4960f，1,651 則，0 通報及 0 警告。純 Rust 邊界、unsafe 盤點和未做項目見重現程序。未核准版本提升或產品散布。
+
+鎖定檔 SHA-256 為 `6f3e8a1cd9381fec6c39bd81bd5d2890fa5c22c693479161d0be6e2c0c08993c`，probe.rs 為 `c97fdfbdb029a4934785373022d1b2610f50337e6798706e24c25f1e18ca3096`。客體執行時 Cargo.toml 為混合換行，原始 SHA-256 為 `d582e54ced23ea57422dbc4e6e440dd69d96bbb0f50d6dbfbaf8f88b13270c2a`。提交前統一 LF，已比對移除 CR 後內容完全相同，其他七個輸入雜湊均相同。主原型只輸出差異統計，重現失敗不構成通過像素契約。
+
+原始客體紀錄留在 target/raster-c-2117d516-ubuntu.log，SHA-256 `bd54313849f42a18f1a91a7e920d4bfae40022e67337e6b83fd924ac0986fd1c`，提交僅包含必要摘要。客體開機時無網路介面，等待網路逾時後正常執行離線測試。
+
 
 ## ADR-005 最終雙平台驗證
 
