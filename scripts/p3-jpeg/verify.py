@@ -7,13 +7,16 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 windows, ubuntu = [
-    Path(p).read_text(encoding="utf-8", errors="replace") for p in sys.argv[2:]
+    Path(p).read_text(encoding="utf-8", errors="replace") for p in sys.argv[2:4]
 ]
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+allocation = "--allocation" in sys.argv[4:]
 
 
 def records(log):
@@ -25,8 +28,37 @@ def records(log):
     require(
         len(rows) == 25 and all(row.endswith(" live=0") for row in rows), "歸還紀錄"
     )
+    if allocation:
+        faults = [line for line in log.splitlines() if line.startswith("FAULT ")]
+        sites = [
+            "coeff",
+            "eoi",
+            "scan",
+            "initial",
+            "replace",
+            "plane",
+            "output",
+            "line",
+            "headers",
+            "line headers",
+        ]
+        require(len(faults) == len(sites), "注入數量")
+        for index, site in enumerate(sites, 1):
+            require(
+                any(
+                    f'Fail({index}, "{site}")' in line
+                    and line.endswith("live=0 lag=None")
+                    for line in faults
+                ),
+                site,
+            )
+        for line in faults:
+            expected = 25165824 if "Fail(2," in line or "Fail(3," in line else 0
+            require(f" coeff={expected} " in line, "係數歸還時序")
+        rows.extend(faults)
+    count = 4379 if allocation else 4343
     require(
-        "PASS decoder/worker/rows/max_row_bytes=[0, 0, 4343, 192000]" in log,
+        f"PASS decoder/worker/rows/max_row_bytes=[0, 0, {count}, 192000]" in log,
         "工作者紀錄",
     )
     return rows
@@ -61,6 +93,13 @@ def budget(name):
     return f"{name} Normal {x}x{y} reserve={total} coeff={coefficients} "
 
 
+if allocation:
+    require(
+        sha256((root / "SHA256SUMS").read_bytes()).hexdigest()
+        == "b4870fcce6cdbc677135180bb82b61b918cc4280cd4d37e417ad6239a47ad0f5",
+        "配置原型輸入清單",
+    )
+
 host = records(windows)
 require(host == records(ubuntu), "兩平台紀錄不同")
 for name in ("gray", "rgb", "half", "progressive", "large"):
@@ -79,4 +118,4 @@ for line in (root / "SHA256SUMS").read_text(encoding="ascii").splitlines():
     digest, file = line.split("  ")
     require(file + ": OK" in ubuntu, file)
     require(sha256((root / file).read_bytes()).hexdigest() == digest, file)
-print("PASS 25 cases per platform, verified input files and guest shutdown")
+print(f"PASS {len(host)} cases per platform, verified input files and guest shutdown")

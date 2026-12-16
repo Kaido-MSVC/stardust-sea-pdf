@@ -1,5 +1,9 @@
 # Stardust Sea PDF 開發進度
 
+## 2026-12-16　JPEG 配置複審
+
+Windows 與 Ubuntu Rust 1.85.0 鎖定離線各通過 35/35 筆原型驗證，含 10 個配置失敗注入點。從 248f6ed 接續。[ADR-004](ADR-004.md) 採用同版可失敗配置原型，維持 ADR-003 同步工作者。固定樣本核算、受管配置傳錯與失敗回收 GO。其餘配置及產品驗收未完成，JPEG 正式接入 NO-GO。見[重現與證據](P3-BUILD-MATRIX.md)。P1、P2 維持 PASS／GO，P3-1 部分完成，沿用 Windows 108 項通過紀錄。本輪未修改產品、重跑字型測試或啟動 P4。
+
 ## 2026-12-16　P3-1 嵌入字型與 Type 3 產品檢查點
 
 從 `f04477d` 接續，正式 Scene 新增受管的 TrueType、OpenType/CFF、裸 CFF1 與 CID CFF 字形輪廓。ActualText 保留原繪製事件，Type 3 CharProc 沿用遞迴、指令及取消限制。Windows Rust 1.85.0 共 108 項測試通過，六份 10 頁基線重轉後 30/30 部件與保存的 P2 輸出相同。P3-1 的垂直端到端及其餘正式驗收待完成。新增 JPEG 系統配置失敗的[契約複審事項](P3-ARCHITECTURE-REVIEW.md)，P3 正式產品尚未放行。

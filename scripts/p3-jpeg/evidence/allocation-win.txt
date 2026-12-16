@@ -1,0 +1,38 @@
+warning: `jpeg-decoder` (lib) generated 9 warnings
+Finished `release` profile [optimized] target(s) in 2.87s
+gray Normal 32x16 reserve=1050656 coeff=0 rows=2 live=0 lag=None
+FAULT rgb Fail(4, "initial") 64x32 reserve=1067200 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(5, "replace") 64x32 reserve=1067200 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(6, "plane") 64x32 reserve=1067200 coeff=0 rows=0 live=0 lag=None
+FAULT rgb Fail(7, "output") 64x32 reserve=1067200 coeff=0 rows=12 live=0 lag=None
+FAULT rgb Fail(8, "line") 64x32 reserve=1067200 coeff=0 rows=12 live=0 lag=None
+FAULT rgb Fail(10, "line headers") 64x32 reserve=1067200 coeff=0 rows=12 live=0 lag=None
+rgb Normal 64x32 reserve=1067200 coeff=0 rows=12 live=0 lag=None
+half Normal 1501x4 reserve=1280138 coeff=0 rows=3 live=0 lag=None
+FAULT progressive Fail(9, "headers") 2048x1024 reserve=36057088 coeff=0 rows=0 live=0 lag=None
+FAULT progressive Fail(1, "coeff") 2048x1024 reserve=36057088 coeff=0 rows=0 live=0 lag=None
+FAULT progressive Fail(3, "scan") 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=None
+FAULT progressive Fail(2, "eoi") 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=None
+progressive Normal 2048x1024 reserve=36057088 coeff=25165824 rows=384 live=0 lag=None
+progressive Before skipped live=0
+progressive ShortBudget skipped live=0
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.1001ms)
+progressive Truncated 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=None
+progressive Invalid 2048x1024 reserve=36057088 coeff=0 rows=0 live=0 lag=None
+progressive Last 2048x1024 reserve=36057088 coeff=25165824 rows=384 live=0 lag=Some(17.6154ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.0764ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.0529ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.0773ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.1739ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.1107ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.0792ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.206ms)
+progressive During 2048x1024 reserve=36057088 coeff=25165824 rows=0 live=0 lag=Some(1.0836ms)
+large Normal 3000x3000 reserve=42142576 coeff=0 rows=1125 live=0 lag=None
+large Before skipped live=0
+large ShortBudget skipped live=0
+large During 3000x3000 reserve=42142576 coeff=0 rows=561 live=0 lag=Some(741.1µs)
+large Truncated 3000x3000 reserve=42142576 coeff=0 rows=747 live=0 lag=None
+large Invalid 3000x3000 reserve=42142576 coeff=0 rows=0 live=0 lag=None
+large Last 3000x3000 reserve=42142576 coeff=0 rows=1125 live=0 lag=Some(69.0675ms)
+PASS decoder/worker/rows/max_row_bytes=[0, 0, 4379, 192000]

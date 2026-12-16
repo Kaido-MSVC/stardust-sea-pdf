@@ -1,0 +1,430 @@
+--- a/codec/src/decoder.rs
++++ b/codec/src/decoder.rs
+@@ -407,15 +407,13 @@
+                     if frame.coding_process == CodingProcess::DctProgressive
+                         && self.coefficients.is_empty()
+                     {
+-                        self.coefficients = frame
+-                            .components
+-                            .iter()
+-                            .map(|c| {
+-                                let block_count =
+-                                    c.block_size.width as usize * c.block_size.height as usize;
+-                                vec![0; block_count * 64]
+-                            })
+-                            .collect();
++                        crate::reserve(&mut self.coefficients, 9, "headers", frame.components.len())?;
++                        for c in &frame.components {
++                            let plane = crate::buffer(1, "coeff", &[
++                                c.block_size.width as usize, c.block_size.height as usize, 64,
++                            ])?;
++                            self.coefficients.push(plane);
++                        }
+                     }
+
+                     if frame.coding_process == CodingProcess::Lossless {
+@@ -672,20 +670,13 @@
+                 worker.start(row_data)?;
+
+                 // Send the rows over to the worker and collect the result
+-                let coefficients_per_mcu_row = usize::from(component.block_size.width)
+-                    * usize::from(component.vertical_sampling_factor)
+-                    * 64;
+-
+-                let mut tasks = (0..frame.mcu_size.height).map(|mcu_y| {
+-                    let offset = usize::from(mcu_y) * coefficients_per_mcu_row;
+-                    let row_coefficients =
+-                        self.coefficients[i][offset..offset + coefficients_per_mcu_row].to_vec();
+-                    (i, row_coefficients)
+-                });
+-
+-                // FIXME: additional potential work stealing opportunities for rayon case if we
+-                // also internally can parallelize over components.
+-                worker.append_rows(&mut tasks)?;
++                let coefficients_per_mcu_row = crate::product(&[component.block_size.width as usize, component.vertical_sampling_factor as usize, 64])?;
++
++                for mcu_y in 0..frame.mcu_size.height {
++                    let offset = crate::product(&[usize::from(mcu_y), coefficients_per_mcu_row])?;
++                    let row = crate::copy_row(2, "eoi", &self.coefficients[i], offset, coefficients_per_mcu_row)?;
++                    worker.append_row((i, row))?;
++                }
+                 planes[i] = worker.get_result(i)?;
+             }
+         }
+@@ -879,10 +870,8 @@
+
+         if !is_progressive {
+             for (i, component) in components.iter().enumerate().filter(|&(i, _)| finished[i]) {
+-                let coefficients_per_mcu_row = component.block_size.width as usize
+-                    * component.vertical_sampling_factor as usize
+-                    * 64;
+-                mcu_row_coefficients[i] = vec![0i16; coefficients_per_mcu_row];
++                let coefficients_per_mcu_row = crate::product(&[component.block_size.width as usize, component.vertical_sampling_factor as usize, 64])?;
++                mcu_row_coefficients[i] = crate::buffer(4, "initial", &[coefficients_per_mcu_row])?;
+             }
+         }
+
+@@ -1035,9 +1024,7 @@
+                         continue;
+                     }
+
+-                    let coefficients_per_mcu_row = component.block_size.width as usize
+-                        * component.vertical_sampling_factor as usize
+-                        * 64;
++                    let coefficients_per_mcu_row = crate::product(&[component.block_size.width as usize, component.vertical_sampling_factor as usize, 64])?;
+
+                     let row_coefficients = if is_progressive {
+                         // Because non-interleaved streams will have multiple MCU rows concatenated together,
+@@ -1049,14 +1036,12 @@
+                             mcu_y / component.vertical_sampling_factor as u16
+                         };
+
+-                        let offset = worker_mcu_y as usize * coefficients_per_mcu_row;
+-                        self.coefficients[scan.component_indices[i]]
+-                            [offset..offset + coefficients_per_mcu_row]
+-                            .to_vec()
++                        let offset = crate::product(&[worker_mcu_y as usize, coefficients_per_mcu_row])?;
++                        crate::copy_row(3, "scan", &self.coefficients[scan.component_indices[i]], offset, coefficients_per_mcu_row)?
+                     } else {
+                         mem::replace(
+                             &mut mcu_row_coefficients[i],
+-                            vec![0i16; coefficients_per_mcu_row],
++                            crate::buffer(5, "replace", &[coefficients_per_mcu_row])?,
+                         )
+                     };
+
+@@ -1320,7 +1305,7 @@
+
+         let width = component.size.width as usize;
+         let height = component.size.height as usize;
+-        let size = width * height;
++        let size = crate::product(&[width, height])?;
+         let line_stride = component.block_size.width as usize * component.dct_scale;
+
+         // if the image width is a multiple of the block size,
+@@ -1335,7 +1320,10 @@
+                 decoded.copy_within(source_idx..end, destination_idx);
+             }
+         }
+-        decoded.resize(size, 0);
++        if size > decoded.len() {
++            return Err(Error::Size);
++        }
++        decoded.truncate(size);
+         Ok(decoded)
+     } else {
+         compute_image_parallel(components, data, output_size, color_transform)
+--- a/codec/src/error.rs
++++ b/codec/src/error.rs
+@@ -36,6 +36,10 @@
+ /// Errors that can occur while decoding a JPEG image.
+ #[derive(Debug)]
+ pub enum Error {
++    /// Managed buffer size exceeded its checked bound.
++    Size,
++    /// Managed buffer reservation failed.
++    Allocation(&'static str),
+     /// The image is not formatted properly. The string contains detailed information about the
+     /// error.
+     Format(String),
+@@ -50,6 +54,8 @@
+ impl fmt::Display for Error {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+         match *self {
++            Error::Size => f.write_str("buffer size"),
++            Error::Allocation(site) => f.write_str(site),
+             Error::Format(ref desc) => write!(f, "invalid JPEG format: {}", desc),
+             Error::Unsupported(ref feat) => write!(f, "unsupported JPEG feature: {:?}", feat),
+             Error::Io(ref err) => err.fmt(f),
+--- a/codec/src/lib.rs
++++ b/codec/src/lib.rs
+@@ -99,3 +99,47 @@
+         MAX_ROW.load(SeqCst),
+     ]
+ }
++
++static FAIL: AtomicUsize = AtomicUsize::new(0);
++/// Single-threaded probe only. Zero disables injection.
++pub fn inject(site: usize) {
++    FAIL.store(site, SeqCst);
++}
++
++fn product(dims: &[usize]) -> error::Result<usize> {
++    dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d).ok_or(Error::Size))
++}
++
++fn reserve<T>(v: &mut Vec<T>, id: usize, site: &'static str, n: usize) -> error::Result<()> {
++    // Probe only: force a real TryReserveError without exhausting RAM.
++    let request = if FAIL.load(SeqCst) == id { usize::MAX } else { n };
++    v.try_reserve_exact(request).map_err(|_| Error::Allocation(site))
++}
++
++fn buffer<T: Default + Copy>(id: usize, site: &'static str, dims: &[usize]) -> error::Result<Vec<T>> {
++    let n = product(dims)?;
++    if product(&[n, std::mem::size_of::<T>()])? > isize::MAX as usize {
++        return Err(Error::Size);
++    }
++    let mut v = Vec::new();
++    reserve(&mut v, id, site, n)?;
++    if v.capacity() != n {
++        return Err(Error::Size);
++    }
++    v.resize(n, T::default());
++    Ok(v)
++}
++
++fn copy_row(id: usize, site: &'static str, src: &[i16], offset: usize, len: usize) -> error::Result<Vec<i16>> {
++    let end = offset.checked_add(len).ok_or(Error::Size)?;
++    let slice = src.get(offset..end).ok_or(Error::Size)?;
++    let mut row = buffer(id, site, &[len])?;
++    row.copy_from_slice(slice);
++    Ok(row)
++}
++
++/// Probe only.
++pub fn check_sizes() {
++    assert!(matches!(buffer::<i16>(1, "size", &[usize::MAX, 2]), Err(Error::Size)));
++    assert!(matches!(copy_row(1, "end", &[], usize::MAX, 1), Err(Error::Size)));
++}
+--- a/codec/src/upsampler.rs
++++ b/codec/src/upsampler.rs
+@@ -1,5 +1,4 @@
+ use alloc::boxed::Box;
+-use alloc::vec;
+ use alloc::vec::Vec;
+ use crate::error::{Error, Result, UnsupportedFeature};
+ use crate::parser::Component;
+@@ -36,7 +35,8 @@
+             });
+         }
+
+-        let buffer_size = components.iter().map(|c| c.size.width).max().unwrap() as usize * h_max as usize;
++        let buffer_size = components.iter().map(|c| c.size.width).max().unwrap() as usize;
++        let buffer_size = crate::product(&[buffer_size, h_max as usize])?;
+
+         Ok(Upsampler {
+             components: upsampler_components,
+@@ -44,9 +44,13 @@
+         })
+     }
+
+-    pub fn upsample_and_interleave_row(&self, component_data: &[Vec<u8>], row: usize, output_width: usize, output: &mut [u8], color_convert: fn(&[Vec<u8>], &mut [u8])) {
++    pub fn upsample_and_interleave_row(&self, component_data: &[Vec<u8>], row: usize, output_width: usize, output: &mut [u8], color_convert: fn(&[Vec<u8>], &mut [u8])) -> Result<()> {
+         let component_count = component_data.len();
+-        let mut line_buffers = vec![vec![0u8; self.line_buffer_size]; component_count];
++        let mut line_buffers = Vec::new();
++        crate::reserve(&mut line_buffers, 10, "line headers", component_count)?;
++        for _ in 0..component_count {
++            line_buffers.push(crate::buffer(8, "line", &[self.line_buffer_size])?);
++        }
+
+         debug_assert_eq!(component_count, self.components.len());
+
+@@ -60,6 +64,7 @@
+                                              &mut line_buffers[i]);
+         }
+         color_convert(&line_buffers, output);
++        Ok(())
+     }
+ }
+
+--- a/codec/src/worker/immediate.rs
++++ b/codec/src/worker/immediate.rs
+@@ -29,13 +29,17 @@
+ }
+
+ impl ImmediateWorker {
+-    pub fn start_immediate(&mut self, data: RowData) {
++    pub fn start_immediate(&mut self, data: RowData) -> Result<()> {
+         assert!(self.results[data.index].is_empty());
+
+         self.offsets[data.index] = 0;
+-        self.results[data.index].resize(data.component.block_size.width as usize * data.component.block_size.height as usize * data.component.dct_scale * data.component.dct_scale, 0u8);
++        self.results[data.index] = crate::buffer(6, "plane", &[
++            data.component.block_size.width as usize, data.component.block_size.height as usize,
++            data.component.dct_scale, data.component.dct_scale,
++        ])?;
+         self.components[data.index] = Some(data.component);
+         self.quantization_tables[data.index] = Some(data.quantization_table);
++        Ok(())
+     }
+
+     pub fn append_row_immediate(&mut self, (index, data): (usize, Vec<i16>)) {
+@@ -68,8 +72,7 @@
+
+ impl Worker for ImmediateWorker {
+     fn start(&mut self, data: RowData) -> Result<()> {
+-        self.start_immediate(data);
+-        Ok(())
++        self.start_immediate(data)
+     }
+     fn append_row(&mut self, row: (usize, Vec<i16>)) -> Result<()> {
+         self.append_row_immediate(row);
+--- a/codec/src/worker/mod.rs
++++ b/codec/src/worker/mod.rs
+@@ -110,8 +110,8 @@
+     {
+         let color_convert_func = choose_color_convert_func(components.len(), color_transform)?;
+         let upsampler = Upsampler::new(components, output_size.width, output_size.height)?;
+-        let line_size = output_size.width as usize * components.len();
+-        let mut image = vec![0u8; line_size * output_size.height as usize];
++        let line_size = crate::product(&[output_size.width as usize, components.len()])?;
++        let mut image = crate::buffer(7, "output", &[line_size, output_size.height as usize])?;
+
+         for (row, line) in image.chunks_mut(line_size).enumerate() {
+             upsampler.upsample_and_interleave_row(
+@@ -120,7 +120,7 @@
+                 output_size.width as usize,
+                 line,
+                 color_convert_func,
+-            );
++            )?;
+         }
+
+         Ok(image)
+--- a/codec/src/worker/multithreaded.rs
++++ b/codec/src/worker/multithreaded.rs
+@@ -94,7 +94,7 @@
+                     // because they only ever handle one per thread and we don't want them
+                     // to attempt to access nonexistent components
+                     data.index = 0;
+-                    worker.start_immediate(data);
++                    if worker.start_immediate(data).is_err() { break; }
+                 }
+                 WorkerMsg::AppendRow(row) => {
+                     worker.append_row_immediate((0, row));
+--- a/probe.rs
++++ b/probe.rs
+@@ -14,6 +14,7 @@
+     Truncated,
+     Invalid,
+     ShortBudget,
++    Fail(usize, &'static str),
+ }
+
+ struct Input<'a> {
+@@ -66,7 +67,7 @@
+         progressive,
+         name,
+     } = case;
+-    assert!(width * height <= 36_000_000);
++    assert!(valid_source(width, height));
+     let d = [1, 2, 4, 8]
+         .into_iter()
+         .find(|&d| width.max(height).div_ceil(d) <= 3000)
+@@ -78,7 +79,17 @@
+     let coeff = if progressive { blocks * 128 } else { 0 };
+     let planes = blocks * (8 / d) * (8 / d);
+     let output = x * y * channels;
+-    let reserve = coeff + planes + 2 * blocks_per_row * 128 + output + channels * x * h + (1 << 20);
++    let reserve = [
++        coeff,
++        planes,
++        blocks_per_row * 256,
++        output,
++        channels * x * h,
++        1 << 20,
++    ]
++    .into_iter()
++    .try_fold(0usize, usize::checked_add)
++    .expect("budget");
+     let limit = if mode == Mode::ShortBudget {
+         reserve - 1
+     } else {
+@@ -100,6 +111,9 @@
+         Mode::Invalid => b"invalid".as_slice(),
+         _ => bytes,
+     };
++    if let Mode::Fail(id, _) = mode {
++        jpeg_decoder::inject(id);
++    }
+     let mut decoder = Decoder::new(Input {
+         bytes: input,
+         mode,
+@@ -123,8 +137,9 @@
+         decoder.set_max_decoding_buffer_size(output);
+         decoder.decode()
+     });
++    jpeg_decoder::inject(0);
+     let observed = decoder.coefficient_bytes();
+-    if progressive && mode != Mode::Invalid {
++    if progressive && !matches!(mode, Mode::Invalid | Mode::Fail(1 | 9, _)) {
+         assert_eq!(observed, coeff);
+     }
+     assert_eq!(snapshot()[..2], [1, 0]);
+@@ -152,6 +167,10 @@
+                 );
+             }
+         }
++        Mode::Fail(_, site) => assert!(
++            matches!(&result, Err(jpeg_decoder::Error::Allocation(actual)) if *actual == site),
++            "{site}"
++        ),
+         _ => assert!(result.is_err()),
+     }
+     let accepted = result.ok().filter(|_| cancelled.get().is_none());
+@@ -164,12 +183,28 @@
+     drop(lease);
+     assert_eq!(live.get(), 0);
+     println!(
+-        "{name} {mode:?} {x}x{y} reserve={reserve} coeff={observed} rows={rows} live=0 lag={:?}",
+-        cancelled.get().map(|t| t.elapsed())
++        "{prefix}{name} {mode:?} {x}x{y} reserve={reserve} coeff={observed} rows={rows} live=0 lag={:?}",
++        cancelled.get().map(|t| t.elapsed()),
++        prefix = if matches!(mode, Mode::Fail(..)) {
++            "FAULT "
++        } else {
++            ""
++        }
+     );
+ }
+
++fn valid_source(w: usize, h: usize) -> bool {
++    w.checked_mul(h)
++        .is_some_and(|n| (1..=36_000_000).contains(&n))
++        && w.max(h) <= 24000
++}
++
+ fn main() {
++    assert!(!valid_source(usize::MAX, 2));
++    assert!(!valid_source(6001, 6000));
++    assert!(!valid_source(24001, 1));
++    assert!(!valid_source(0, 1));
++    jpeg_decoder::check_sizes();
+     let live = Cell::new(0);
+     for (name, width, height, sampling, channels, progressive) in [
+         ("gray", 32, 16, (1, 1), 1, false),
+@@ -187,6 +222,33 @@
+             progressive,
+         };
+         let data = std::fs::read(format!("{name}.jpg")).expect("fixture");
++        if name == "rgb" {
++            for (id, site) in [
++                (4, "initial"),
++                (5, "replace"),
++                (6, "plane"),
++                (7, "output"),
++                (8, "line"),
++                (10, "line headers"),
++            ] {
++                run(case, Mode::Fail(id, site), &data, &live);
++            }
++        }
++        if progressive {
++            for (id, site) in [(9, "headers"), (1, "coeff"), (3, "scan")] {
++                run(case, Mode::Fail(id, site), &data, &live);
++            }
++            let next = data
++                .windows(2)
++                .enumerate()
++                .filter(|(_, w)| *w == [0xff, 0xda])
++                .nth(1)
++                .unwrap()
++                .0;
++            let mut early = data[..next].to_vec();
++            early.extend_from_slice(&[0xff, 0xd9]);
++            run(case, Mode::Fail(2, "eoi"), &early, &live);
++        }
+         run(case, Mode::Normal, &data, &live);
+         if progressive || name == "large" {
+             for mode in [

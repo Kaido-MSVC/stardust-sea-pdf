@@ -1,5 +1,40 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-16　JPEG 受管配置原型
+
+基準 `248f6ed`。沿用下方 ADR-003 的工具鏈、快取、客體映像與封存。無產品編譯或變更。Windows x64 MSVC 與 Ubuntu 24.04.5 x64 GNU 各使用 rustc 1.85.0 (4d91de4e4)，Rust 2024 原型，僅啟用 jpeg-decoder 0.3.2 platform_independent。上游維持 Rust 2021，本次修補只驗證 1.85.0。Release、鎖定、離線，QEMU 使用既有無網卡快照。受測輸入由 ADR-003 原型套用變更產生，再抽出差異，反向及正向套用分別核對 28/28。客體使用獨立檔名及 instance-id 的既有腳本，已將同一流程整理為 -Allocation 選項。
+
+| 證據 | 結果 |
+|---|---|
+| [Windows 摘錄](scripts/p3-jpeg/evidence/allocation-win.txt) | 35/35，編譯 2.87 秒，4379 列，最大列 192000 位元組 |
+| [Ubuntu 摘錄](scripts/p3-jpeg/evidence/allocation-ubuntu.txt) | 35/35，編譯 40.23 秒，列數及最大列相同，客體與 QEMU 離開碼均為 0 |
+| [驗證程式](scripts/p3-jpeg/verify.py) | 28/28 輸入符合雜湊，兩平台 35 筆排除時間後相同，五份 SOF 獨立重算相符，客體已關機 |
+
+每平台 25 筆既有流程涵蓋五份正常輸出、超額、取消、截斷和錯誤輸入，另有十筆配置注入。測試用靜態選擇器只在指定階段將 reserve 請求換成 usize::MAX，實際產生 TryReserveError 的容量溢位分支，與配置器拒絕請求共用 map_err。未測得作業系統拒絕實體配置，亦未模擬全程序 OOM。尺寸與 checked 算術斷言另計。上游 asmjs 條件及改用逐列後未使用的 append_rows 產生警告，未改成背景派送。未重新執行產品測試或安全稽核。
+
+### 固定來源與重現
+
+- crates.io 封存 SHA-256 `00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07`。參見[上游及兩版觀測來源逐檔雜湊](scripts/p3-jpeg/evidence/allocation-sha256.txt)。
+- [修補差異](scripts/p3-jpeg/allocation.patch) SHA-256 `7f956e8f9b5a7d02bcb485d2a3a9b47b11dd4b80a08aa0fe46bd87061ad2d07e`。含注入與 probe.rs，不能直接納入產品。
+- SHA256SUMS 從 `c964c29fd545505af1e8a82e99dd5a0da8b9fec97672d22b47beda8eb0ba0d97` 變為 `b4870fcce6cdbc677135180bb82b61b918cc4280cd4d37e417ad6239a47ad0f5`。Git 套用差異時僅該指令停用 autocrlf。
+- 原始紀錄 SHA-256，Windows `ccf1b4aab60a0272e04fb4ba4666363445fd9fbd13f047cefca2b35afca75000`，Ubuntu `ad142503f99a2503af133ccb4db5ccc8302faf7152b8b3ee20bdb77b8020713e`。
+
+於根目錄使用尚未建立的 target/jpeg4-data、jpeg4-seed 及相應媒體和紀錄路徑。若已有受測資料與紀錄，可只執行最後一行。
+
+```powershell
+$archive = (Get-Item "$env:USERPROFILE/.cargo/registry/cache/*/jpeg-decoder-0.3.2.crate").FullName
+py -3.14 scripts/p3-jpeg/prepare.py $archive target/p3-preflight/review target/jpeg4-data --allocation
+if ($LASTEXITCODE) { throw '輸入準備失敗' }
+Push-Location target/jpeg4-data
+try {
+    cargo +1.85.0 run --release --locked --offline --target-dir ../p3-preflight/build *> ../jpeg4-win.log
+    if ($LASTEXITCODE) { throw 'Windows 原型失敗' }
+} finally { Pop-Location }
+pwsh -NoProfile -File scripts/p3-jpeg/guest.ps1 -Allocation
+if ($LASTEXITCODE) { throw 'Ubuntu 原型失敗' }
+py -3.14 scripts/p3-jpeg/verify.py target/jpeg4-data target/jpeg4-win.log target/jpeg4-ubuntu.log --allocation
+```
+
 ## 2026-12-16　JPEG 同步工作驗收
 
 Windows x64 MSVC 及 Ubuntu 24.04.5 x64 GNU 均為 rustc 1.85.0 (4d91de4e4)，Release、--locked --offline。兩平台各 25/25，獨立驗證程式由 SOF 重算尺寸、取樣與預扣，核對 28 個輸入及兩份結果。原始紀錄摘要見 [Windows](scripts/p3-jpeg/evidence/win.txt) 與 [Ubuntu](scripts/p3-jpeg/evidence/ubuntu.txt)。
