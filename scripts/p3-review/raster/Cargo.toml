@@ -1,0 +1,12 @@
+[package]
+name = "p3-probe"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+[workspace]
+[[bin]]
+name = "probe"
+path = "probe.rs"
+[dependencies]
+tiny-skia = { version = "=0.12.0", default-features = false, features = ["std"] }

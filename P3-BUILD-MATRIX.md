@@ -1,5 +1,66 @@
 # P3-0 建置與執行矩陣
 
+## ADR-005　P3-3 配置及分帶原型
+
+接續 57b54e7。重用 P3-0 的 tiny-skia 鎖定檔、vendor 來源、P2 QEMU 快照及 Rust 離線封存。原型沿用 p3-probe 獨立工作區，未變更產品相依。檔案見 [raster](scripts/p3-review/raster/)。
+
+| 環境 | 驗證及結果 |
+|---|---|
+| Windows x64 MSVC | Rust 1.85.0 Release locked offline 成功。主機 1.85.0 僅裝 rustc/cargo/std，依既有矩陣使用 stable rustfmt 1.11.0 及 Clippy 0.1.100，fmt --check、Clippy -D warnings 通過。未新增工具鏈元件 |
+| Ubuntu 24.04.5 x64 | QEMU TCG，Rust 1.85.0（4d91de4e4）x86_64-unknown-linux-gnu，隨附 rustfmt --check、Clippy Release locked offline -D warnings 通過。Release locked offline 執行成功，P3_PROBE_RESULT=raster:0、P3_PROBE_EXIT=0，正常關機 |
+
+在 scripts/p3-review/raster 執行下列 Windows 命令。重建型別證據時才執行最後兩行，讀取 release/deps 下 .ll 的 DICompositeType 位數及 align 4 的 driftsort_main。此偵錯資訊未連入原型。
+
+```powershell
+$env:CARGO_TARGET_DIR = (Resolve-Path ../../../target/p3-preflight/build).Path
+cargo fmt --check
+cargo clippy --release --locked --offline -- -D warnings
+cargo +1.85.0 run --release --locked --offline
+cargo +1.85.0 rustc --locked --offline --release -p tiny-skia -- --emit=llvm-ir -C debuginfo=2
+cargo +1.85.0 rustc --locked --offline --release -p tiny-skia-path -- --emit=llvm-ir -C debuginfo=2
+```
+
+在專案根目錄執行 `pwsh -NoProfile -File scripts/p3-review/raster/guest.ps1`。依賴 target/p2-local-validation 的 make-iso.ps1、QEMU、guest-runtime.qcow2、deps.iso、order-data.iso 及 target/p3-preflight 的 adr-seed/user-data、guest-data/vendor。快照無網卡，建置使用 nobody、暫時 CARGO_HOME 與唯讀來源。輸出日誌路徑由腳本列印。早期取消注入順序不正確的快照已中止，另一次 Clippy 未取得 vendor 設定而離線退出 101，改由客體專用 config.toml 指定來源。這兩次不列為通過。
+
+| SHA-256 | 檔名 |
+|---|---|
+| 97b4462a1077a31ff725f17693e91cd108d54d0a412db6c1235a75d771e4bee4 | Cargo.lock |
+| fe557504e26882993edc3574d25da7434930c690a9ee2680e6ba25bb4199cf15 | Cargo.toml |
+| 706e1bad1830605aedc310b7e94fd9be34309cd2638d7569f3b9fa43c5de8717 | probe.rs |
+
+上表是執行時雜湊。提交前只統一 Cargo.toml 為 CRLF 並移除檔尾空白行，逐行核對內容相同，提交版 Windows 工作檔 SHA-256 為 `ab907fa3b63d6373e677b1e8b3f421939511e085d1a5f344b24f29a69578df3b`。
+
+### 傳遞相依及授權
+
+逐一核對八份本機 .crate 的 SHA-256 與 Cargo.lock，及客體來源的 src 和 LICENSE 檔案與封存內容。tiny-skia、tiny-skia-path 分別涵蓋 45、13 份 Rust 原始碼檔。依鎖定圖、metadata 和封存檢查，無 links、build.rs 或額外原生後端。未啟用 PNG、tiny-skia simd。第三方有 unsafe 及條件編譯程式碼，不能延伸自研核心的 forbid 保證。僅做本機驗證，無授權條文或發布物變更。
+
+| 套件與版本 | 相依與授權檔 |
+|---|---|
+| tiny-skia 0.12.0 | std，直接相依下列各項，strict-num 經 path 引入。BSD-3-Clause LICENSE |
+| tiny-skia-path 0.12.0 | std，arrayref、bytemuck、strict-num。BSD-3-Clause LICENSE |
+| arrayref 0.3.9 | BSD-2-Clause LICENSE |
+| arrayvec 0.7.9、cfg-if 1.0.5、log 0.4.35 | MIT OR Apache-2.0，各有 LICENSE-MIT、LICENSE-APACHE |
+| bytemuck 1.25.2 | Zlib OR Apache-2.0 OR MIT，含 LICENSE-ZLIB、LICENSE-APACHE、LICENSE-MIT。aarch64_simd 旗標不代表 x64 使用 ARM 指令 |
+| strict-num 0.1.1 | MIT LICENSE |
+
+### 實測與解讀
+
+96² 預乘 RGBA8，圓形與合成 A 形中空輪廓取交集，三次及二次曲線先 SourceOver 填色再以 9.5 寬 Multiply 描邊。兩次皆半透明。遮罩取整公式與 color.rs 的 premultiply_u8 對所有 0 到 65,025 乘積相同。整頁與每帶 13 列（末帶 5 列）分別套用四方向矩陣，逐像素比較四通道，任一不同即計一次。full 為原型 64 位滾動摘要，只供定位。跨平台比較摘要不等於交換完整位元組。差異判準為零，無容差。
+
+```text
+aa=false r=0 full=73c2425962c9f5f3 diff=11
+aa=false r=1 full=e60077add7cceb30 diff=12
+aa=false r=2 full=9493d8fdfbf733c8 diff=4
+aa=false r=3 full=70790f9421895761 diff=12
+aa=true r=0 full=51454382250c662e diff=86
+aa=true r=1 full=5b5088e08b79d849 diff=85
+aa=true r=2 full=1592161088ef315b diff=91
+aa=true r=3 full=f4ff5404f2bc7851 diff=80
+PASS outer=3 cancel=3 peak=55296 live=0
+```
+
+上述為 Windows 標準輸出。Ubuntu 八組摘要、差異像素數與外層結果逐行一致。PASS 僅適用外層配置測例。256 MiB 加一在 reserve 前拒絕。依序讓畫布、父遮罩與暫存遮罩以 usize::MAX 產生 TryReserveError，檢查階段與未提交。另於遮罩完成、填色完成、描邊後提交前取消。六次共用池每次回到零，之後成功重放。55,296 bytes 只含三份外層容量，未含上游及測試用比較陣列。注入的是容量溢位，非實體記憶體不足或配置器實際拒絕。未用 catch_unwind。未注入上游隱藏配置，未證明實際文字、完整 Scene、圖片順序或分帶等價。
+
 ## ADR-004 剩餘配置與產品入口原型
 
 Windows MSVC 與 Ubuntu GNU 的 Rust 1.85.0，Release、鎖定及離線各通過 55 筆流程。核對 36/36 份輸入雜湊及兩平台紀錄。Windows 編譯 4.94 秒，Ubuntu 1 分鐘，客體與 QEMU 離開碼為 0。原型保留上游 asmjs、append_rows 與只在產品使用的 BufferPool 項目警告。

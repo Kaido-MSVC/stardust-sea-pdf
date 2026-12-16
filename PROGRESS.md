@@ -1,5 +1,9 @@
 # Stardust Sea PDF 開發進度
 
+## 2026-12-17　接續 57b54e7 的 P3-3 配置複審
+
+完成[限定決策](ADR-005.md)與[最小原型](scripts/p3-review/raster/probe.rs)。P1、P2、P3-1、P3-2 維持 PASS／GO。核對 acceptance-evidence/p2/manifest.csv 的 108 份 SHA-256 全相符。Scene 裁切與透明度部分完成。五項核算及接入判定均 NO-GO。下一個決策點為是否另案驗證雙庫可失敗入口與整頁重放。未改產品、未啟動 P4。
+
 ## P3-3 Scene 檢查點與點陣化阻擋
 
 已驗證巢狀 W／W*、非矩形裁切、父狀態、填色／描邊透明度與 q／Q 復原。文字輪廓裁切於 ET 套用，圖片承接裁切與透明度狀態。路徑裁切的緩衝區由文件池管理。現有相容投影在需要尚未接上的重放功能時回報 Unsupported。
