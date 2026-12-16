@@ -1,0 +1,4 @@
+upstream.patch -text -whitespace
+patched-sha256.json text eol=lf
+Cargo.lock text eol=lf
+probe.rs text eol=lf

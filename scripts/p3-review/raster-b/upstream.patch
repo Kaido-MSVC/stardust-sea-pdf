@@ -1,0 +1,867 @@
+--- a/tiny-skia-path/Cargo.toml
++++ b/tiny-skia-path/Cargo.toml
+@@ -11,7 +11,7 @@
+ 
+ [package]
+ edition = "2021"
+-name = "tiny-skia-path"
++name = "tiny-skia-path-probe"
+ version = "0.12.0"
+ authors = ["Yevhenii Reizner <razrfalcon@gmail.com>"]
+ build = false
+--- /dev/null
++++ b/tiny-skia-path/src/budget.rs
+@@ -0,0 +1,125 @@
++#![forbid(unsafe_code)]
++
++use alloc::vec::Vec;
++use core::ops::{Deref, DerefMut};
++
++/// Errors from the bounded raster entry points.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum RenderError {
++    Limit,
++    Allocation(&'static str),
++    Cancelled,
++    Geometry,
++}
++
++/// One shared ledger for preflight, allocation injection and cancellation.
++pub trait Budget {
++    fn acquire(&self, bytes: usize) -> Result<(), RenderError>;
++    fn release(&self, bytes: usize);
++    fn checkpoint(&self) -> Result<(), RenderError>;
++    fn before_reserve(&self, site: &'static str) -> Result<(), RenderError>;
++}
++
++pub struct Charge<'a> {
++    budget: Option<&'a dyn Budget>,
++    bytes: usize,
++}
++impl Drop for Charge<'_> {
++    fn drop(&mut self) {
++        if let Some(budget) = self.budget {
++            budget.release(self.bytes);
++        }
++    }
++}
++
++pub struct Buffer<'a, T> {
++    items: Vec<T>,
++    charge: Charge<'a>,
++}
++
++impl<'a, T> Buffer<'a, T> {
++    pub fn new(budget: Option<&'a dyn Budget>) -> Self {
++        Self {
++            items: Vec::new(),
++            charge: Charge { budget, bytes: 0 },
++        }
++    }
++
++    pub fn reserve(&mut self, count: usize, site: &'static str) -> Result<(), RenderError> {
++        if count <= self.items.capacity() {
++            return Ok(());
++        }
++        let size = core::mem::size_of::<T>();
++        let bytes = count
++            .checked_mul(size)
++            .filter(|n| *n <= isize::MAX as usize)
++            .ok_or(RenderError::Limit)?;
++        let mut next = Self::new(self.charge.budget);
++        if let Some(budget) = next.charge.budget {
++            budget.acquire(bytes)?;
++            next.charge.bytes = bytes;
++            budget.before_reserve(site)?;
++        }
++        next.items
++            .try_reserve_exact(count)
++            .map_err(|_| RenderError::Allocation(site))?;
++        if next.items.capacity() != count {
++            return Err(RenderError::Limit);
++        }
++        next.items.append(&mut self.items);
++        *self = next;
++        Ok(())
++    }
++
++    pub fn push(&mut self, item: T, site: &'static str) -> Result<(), RenderError> {
++        let count = self.items.len().checked_add(1).ok_or(RenderError::Limit)?;
++        if count > self.items.capacity() {
++            self.reserve(
++                count.max(self.items.capacity().saturating_mul(2)).max(4),
++                site,
++            )?;
++        }
++        self.items.push(item);
++        Ok(())
++    }
++
++    pub fn pop(&mut self) -> Option<T> {
++        self.items.pop()
++    }
++
++    pub fn insert_reserved(&mut self, index: usize, item: T) {
++        assert!(self.items.len() < self.items.capacity());
++        self.items.insert(index, item);
++    }
++
++    pub fn filled(
++        budget: Option<&'a dyn Budget>,
++        count: usize,
++        item: T,
++        site: &'static str,
++    ) -> Result<Self, RenderError>
++    where
++        T: Copy,
++    {
++        let mut buf = Self::new(budget);
++        buf.reserve(count, site)?;
++        buf.items.resize(count, item);
++        Ok(buf)
++    }
++
++    pub fn into_parts(self) -> (Vec<T>, Charge<'a>) {
++        (self.items, self.charge)
++    }
++}
++
++impl<T> Deref for Buffer<'_, T> {
++    type Target = [T];
++    fn deref(&self) -> &[T] {
++        &self.items
++    }
++}
++impl<T> DerefMut for Buffer<'_, T> {
++    fn deref_mut(&mut self) -> &mut [T] {
++        &mut self.items
++    }
++}
+--- a/tiny-skia-path/src/lib.rs
++++ b/tiny-skia-path/src/lib.rs
+@@ -326,3 +326,10 @@
+         self.y *= other.y;
+     }
+ }
++
++/// Allocation contract for the bounded raster prototype.
++#[allow(missing_docs, missing_debug_implementations)]
++pub mod budget;
++
++#[allow(missing_debug_implementations)]
++pub use path_builder::BoundedPath;
+--- a/tiny-skia-path/src/path_builder.rs
++++ b/tiny-skia-path/src/path_builder.rs
+@@ -427,3 +427,50 @@
+         })
+     }
+ }
++
++/// An owned path and the capacity charges that follow it.
++#[allow(missing_debug_implementations)]
++pub struct BoundedPath<'a> {
++    path: Path,
++    _verbs: crate::budget::Charge<'a>,
++    _points: crate::budget::Charge<'a>,
++}
++
++impl<'a> BoundedPath<'a> {
++    /// Constructs a path within a preflighted maximum for each input verb.
++    pub fn build(
++        segments: &[crate::PathSegment],
++        transform: crate::Transform,
++        budget: &'a dyn crate::budget::Budget,
++    ) -> Result<Self, crate::budget::RenderError> {
++        use crate::budget::{Buffer, RenderError};
++        use crate::PathSegment::*;
++        budget.checkpoint()?;
++        let capacity = segments.len().checked_mul(2).ok_or(RenderError::Limit)?;
++        let mut verbs = Buffer::new(Some(budget));
++        verbs.reserve(capacity, "path verbs")?;
++        let mut points = Buffer::new(Some(budget));
++        points.reserve(capacity.checked_mul(2).ok_or(RenderError::Limit)?, "path points")?;
++        let (verbs, verb_charge) = verbs.into_parts();
++        let (points, point_charge) = points.into_parts();
++        let mut builder = PathBuilder { verbs, points, ..PathBuilder::new() };
++        for (index, segment) in segments.iter().enumerate() {
++            if index % 256 == 0 {
++                budget.checkpoint()?;
++            }
++            match *segment {
++                MoveTo(p) => builder.move_to(p.x, p.y),
++                LineTo(p) => builder.line_to(p.x, p.y),
++                QuadTo(p, q) => builder.quad_to(p.x, p.y, q.x, q.y),
++                CubicTo(p, q, r) => builder.cubic_to(p.x, p.y, q.x, q.y, r.x, r.y),
++                Close => builder.close(),
++            }
++        }
++        let path = builder.finish().and_then(|path| path.transform(transform))
++            .ok_or(RenderError::Geometry)?;
++        Ok(Self { path, _verbs: verb_charge, _points: point_charge })
++    }
++
++    /// Borrows the device-space path while its buffers remain charged.
++    pub fn as_path(&self) -> &Path { &self.path }
++}
+--- a/tiny-skia/Cargo.toml
++++ b/tiny-skia/Cargo.toml
+@@ -11,7 +11,7 @@
+ 
+ [package]
+ edition = "2021"
+-name = "tiny-skia"
++name = "tiny-skia-probe"
+ version = "0.12.0"
+ authors = ["Yevhenii Reizner <razrfalcon@gmail.com>"]
+ build = false
+@@ -112,5 +112,7 @@
+ optional = true
+ 
+ [dependencies.tiny-skia-path]
++package = "tiny-skia-path-probe"
++path = "../tiny-skia-path"
+ version = "0.12.0"
+ default-features = false
+--- a/tiny-skia/src/alpha_runs.rs
++++ b/tiny-skia/src/alpha_runs.rs
+@@ -4,8 +4,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-use alloc::vec;
+-use alloc::vec::Vec;
++use crate::budget::{Budget, Buffer, RenderError};
+ use core::convert::TryFrom;
+ use core::num::NonZeroU16;
+ 
+@@ -18,19 +17,20 @@
+ ///
+ /// Sparseness allows us to independently compose several paths into the
+ /// same AlphaRuns buffer.
+-pub struct AlphaRuns {
+-    pub runs: Vec<AlphaRun>,
+-    pub alpha: Vec<u8>,
++pub struct AlphaRuns<'a> {
++    pub runs: Buffer<'a, AlphaRun>,
++    pub alpha: Buffer<'a, u8>,
+ }
+ 
+-impl AlphaRuns {
+-    pub fn new(width: LengthU32) -> Self {
++impl<'a> AlphaRuns<'a> {
++    pub fn new(width: LengthU32, budget: Option<&'a dyn Budget>) -> Result<Self, RenderError> {
++        let count = (width.get() as usize).checked_add(1).ok_or(RenderError::Limit)?;
+         let mut runs = AlphaRuns {
+-            runs: vec![None; (width.get() + 1) as usize],
+-            alpha: vec![0; (width.get() + 1) as usize],
++            runs: Buffer::filled(budget, count, None, "AA runs")?,
++            alpha: Buffer::filled(budget, count, 0, "AA alpha")?,
+         };
+         runs.reset(width);
+-        runs
++        Ok(runs)
+     }
+ 
+     /// Returns 0-255 given 0-256.
+--- a/tiny-skia/src/edge_builder.rs
++++ b/tiny-skia/src/edge_builder.rs
+@@ -4,7 +4,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-use alloc::vec::Vec;
++use crate::budget::{Budget, Buffer, RenderError};
+ 
+ use tiny_skia_path::PathVerb;
+ 
+@@ -54,15 +54,15 @@
+     }
+ }
+ 
+-pub struct BasicEdgeBuilder {
+-    edges: Vec<Edge>,
++pub struct BasicEdgeBuilder<'a> {
++    edges: Buffer<'a, Edge>,
+     clip_shift: i32,
+ }
+ 
+-impl BasicEdgeBuilder {
+-    pub fn new(clip_shift: i32) -> Self {
++impl<'a> BasicEdgeBuilder<'a> {
++    fn new(clip_shift: i32, budget: Option<&'a dyn Budget>) -> Self {
+         BasicEdgeBuilder {
+-            edges: Vec::with_capacity(64), // TODO: stack array + fallback
++            edges: Buffer::new(budget),
+             clip_shift,
+         }
+     }
+@@ -73,22 +73,20 @@
+         path: &Path,
+         clip: Option<&ShiftedIntRect>,
+         clip_shift: i32,
+-    ) -> Option<Vec<Edge>> {
++        budget: Option<&'a dyn Budget>,
++    ) -> Result<Option<Buffer<'a, Edge>>, RenderError> {
+         // If we're convex, then we need both edges, even if the right edge is past the clip.
+         // let can_cull_to_the_right = !path.isConvex();
+         let can_cull_to_the_right = false; // TODO: this
+ 
+-        let mut builder = BasicEdgeBuilder::new(clip_shift);
+-        if !builder.build(path, clip, can_cull_to_the_right) {
+-            log::warn!("infinite or NaN segments detected during edges building");
+-            return None;
+-        }
++        let mut builder = BasicEdgeBuilder::new(clip_shift, budget);
++        builder.build(path, clip, can_cull_to_the_right, budget)?;
+ 
+         if builder.edges.len() < 2 {
+-            return None;
+-        }
+-
+-        Some(builder.edges)
++            return Ok(None);
++        }
++
++        Ok(Some(builder.edges))
+     }
+ 
+     // TODO: build_poly
+@@ -97,25 +95,27 @@
+         path: &Path,
+         clip: Option<&ShiftedIntRect>,
+         can_cull_to_the_right: bool,
+-    ) -> bool {
++        budget: Option<&dyn Budget>,
++    ) -> Result<(), RenderError> {
+         if let Some(clip) = clip {
+             let clip = clip.recover().to_rect();
+             for edges in EdgeClipperIter::new(path, clip, can_cull_to_the_right) {
++                if let Some(budget) = budget { budget.checkpoint()?; }
+                 for edge in edges {
+                     match edge {
+                         PathEdge::LineTo(p0, p1) => {
+                             if !p0.is_finite() || !p1.is_finite() {
+-                                return false;
++                                return Err(RenderError::Geometry);
+                             }
+ 
+-                            self.push_line(&[p0, p1])
++                            self.push_line(&[p0, p1])?
+                         }
+                         PathEdge::QuadTo(p0, p1, p2) => {
+                             if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+-                                return false;
++                                return Err(RenderError::Geometry);
+                             }
+ 
+-                            self.push_quad(&[p0, p1, p2])
++                            self.push_quad(&[p0, p1, p2])?
+                         }
+                         PathEdge::CubicTo(p0, p1, p2, p3) => {
+                             if !p0.is_finite()
+@@ -123,26 +123,27 @@
+                                 || !p2.is_finite()
+                                 || !p3.is_finite()
+                             {
+-                                return false;
++                                return Err(RenderError::Geometry);
+                             }
+ 
+-                            self.push_cubic(&[p0, p1, p2, p3])
++                            self.push_cubic(&[p0, p1, p2, p3])?
+                         }
+                     }
+                 }
+             }
+         } else {
+             for edge in edge_iter(path) {
++                if let Some(budget) = budget { budget.checkpoint()?; }
+                 match edge {
+                     PathEdge::LineTo(p0, p1) => {
+-                        self.push_line(&[p0, p1]);
++                        self.push_line(&[p0, p1])?;
+                     }
+                     PathEdge::QuadTo(p0, p1, p2) => {
+                         let points = [p0, p1, p2];
+                         let mut mono_x = [Point::zero(); 5];
+                         let n = path_geometry::chop_quad_at_y_extrema(&points, &mut mono_x);
+                         for i in 0..=n {
+-                            self.push_quad(&mono_x[i * 2..]);
++                            self.push_quad(&mono_x[i * 2..])?;
+                         }
+                     }
+                     PathEdge::CubicTo(p0, p1, p2, p3) => {
+@@ -150,17 +151,17 @@
+                         let mut mono_y = [Point::zero(); 10];
+                         let n = path_geometry::chop_cubic_at_y_extrema(&points, &mut mono_y);
+                         for i in 0..=n {
+-                            self.push_cubic(&mono_y[i * 3..]);
++                            self.push_cubic(&mono_y[i * 3..])?;
+                         }
+                     }
+                 }
+             }
+         }
+ 
+-        true
+-    }
+-
+-    fn push_line(&mut self, points: &[Point; 2]) {
++        Ok(())
++    }
++
++    fn push_line(&mut self, points: &[Point; 2]) -> Result<(), RenderError> {
+         if let Some(edge) = LineEdge::new(points[0], points[1], self.clip_shift) {
+             let combine = if edge.is_vertical() && !self.edges.is_empty() {
+                 if let Some(Edge::Line(last)) = self.edges.last_mut() {
+@@ -177,21 +178,24 @@
+                     self.edges.pop();
+                 }
+                 Combine::Partial => {}
+-                Combine::No => self.edges.push(Edge::Line(edge)),
++                Combine::No => self.edges.push(Edge::Line(edge), "edges")?,
+             }
+         }
+-    }
+-
+-    fn push_quad(&mut self, points: &[Point]) {
++        Ok(())
++    }
++
++    fn push_quad(&mut self, points: &[Point]) -> Result<(), RenderError> {
+         if let Some(edge) = QuadraticEdge::new(points, self.clip_shift) {
+-            self.edges.push(Edge::Quadratic(edge));
+-        }
+-    }
+-
+-    fn push_cubic(&mut self, points: &[Point]) {
++            self.edges.push(Edge::Quadratic(edge), "edges")?;
++        }
++        Ok(())
++    }
++
++    fn push_cubic(&mut self, points: &[Point]) -> Result<(), RenderError> {
+         if let Some(edge) = CubicEdge::new(points, self.clip_shift) {
+-            self.edges.push(Edge::Cubic(edge));
+-        }
++            self.edges.push(Edge::Cubic(edge), "edges")?;
++        }
++        Ok(())
+     }
+ }
+ 
+--- a/tiny-skia/src/lib.rs
++++ b/tiny-skia/src/lib.rs
+@@ -71,3 +71,5 @@
+ 
+ /// An integer length that is guarantee to be > 0
+ type LengthU32 = core::num::NonZeroU32;
++
++pub use tiny_skia_path::{budget, BoundedPath};
+--- a/tiny-skia/src/mask.rs
++++ b/tiny-skia/src/mask.rs
+@@ -402,3 +402,39 @@
+         }
+     }
+ }
++
++impl Mask {
++    /// Fills a device-space path with charged scratch. Discard the target on error.
++    pub fn try_fill_bounded(
++        &mut self,
++        path: &Path,
++        fill_rule: FillRule,
++        anti_alias: bool,
++        budget: &dyn crate::budget::Budget,
++    ) -> Result<(), crate::budget::RenderError> {
++        use crate::budget::RenderError;
++        budget.checkpoint()?;
++        if self.width() > 4096 || self.height() > 4096 {
++            return Err(RenderError::Limit);
++        }
++        if crate::painter::is_too_big_for_math(path) {
++            return Err(RenderError::Geometry);
++        }
++        
++        let bounds = path.bounds();
++        if bounds.width().is_nearly_zero() || bounds.height().is_nearly_zero() {
++            return Ok(());
++        }
++        let clip = self.size().to_screen_int_rect(0, 0);
++        let mut subpix = self.as_subpixmap();
++        let Some(mut blitter) = RasterPipelineBlitter::new_mask(&mut subpix) else {
++            return Ok(());
++        };
++        if anti_alias {
++            scan::path_aa::try_fill_path(path, fill_rule, &clip, &mut blitter, Some(budget))?;
++        } else {
++            scan::path::try_fill_path(path, fill_rule, &clip, &mut blitter, Some(budget))?;
++        }
++        budget.checkpoint()
++    }
++}
+--- a/tiny-skia/src/painter.rs
++++ b/tiny-skia/src/painter.rs
+@@ -733,3 +733,45 @@
+         assert_eq!(iter.next(), None);
+     }
+ }
++
++impl PixmapMut<'_> {
++    /// Fills a device-space path with charged scratch. Discard the target on error.
++    pub fn try_fill_bounded(
++        &mut self,
++        path: &Path,
++        fill_rule: FillRule,
++        paint: &Paint,
++        mask: Option<&Mask>,
++        budget: &dyn crate::budget::Budget,
++    ) -> Result<(), crate::budget::RenderError> {
++        use crate::budget::RenderError;
++        budget.checkpoint()?;
++        if self.width() > 4096 || self.height() > 4096 {
++            return Err(RenderError::Limit);
++        }
++        if crate::painter::is_too_big_for_math(path) {
++            return Err(RenderError::Geometry);
++        }
++        if !matches!(paint.shader, Shader::SolidColor(_) | Shader::Pattern(_)) {
++            return Err(RenderError::Geometry);
++        }
++        if mask.is_some_and(|m| m.width() != self.width() || m.height() != self.height()) {
++            return Err(RenderError::Geometry);
++        }
++        let bounds = path.bounds();
++        if bounds.width().is_nearly_zero() || bounds.height().is_nearly_zero() {
++            return Ok(());
++        }
++        let clip = self.size().to_screen_int_rect(0, 0);
++        let mut subpix = self.as_subpixmap();
++        let Some(mut blitter) = RasterPipelineBlitter::new(paint, mask.map(|value| value.as_submask()), &mut subpix) else {
++            return Ok(());
++        };
++        if paint.anti_alias {
++            scan::path_aa::try_fill_path(path, fill_rule, &clip, &mut blitter, Some(budget))?;
++        } else {
++            scan::path::try_fill_path(path, fill_rule, &clip, &mut blitter, Some(budget))?;
++        }
++        budget.checkpoint()
++    }
++}
+--- a/tiny-skia/src/scan/path.rs
++++ b/tiny-skia/src/scan/path.rs
+@@ -8,6 +8,7 @@
+ 
+ use tiny_skia_path::SaturateCast;
+ 
++use crate::budget::{Budget, RenderError};
+ use crate::{FillRule, IntRect, LengthU32, Path, Rect};
+ 
+ use crate::blitter::Blitter;
+@@ -25,9 +26,19 @@
+     clip: &ScreenIntRect,
+     blitter: &mut dyn Blitter,
+ ) {
++    let _ = try_fill_path(path, fill_rule, clip, blitter, None);
++}
++
++pub fn try_fill_path(
++    path: &Path,
++    fill_rule: FillRule,
++    clip: &ScreenIntRect,
++    blitter: &mut dyn Blitter,
++    budget: Option<&dyn Budget>,
++) -> Result<(), RenderError> {
+     let ir = match conservative_round_to_int(&path.bounds()) {
+         Some(v) => v,
+-        None => return,
++        None => return Ok(()),
+     };
+ 
+     let path_contained_in_clip = if let Some(bounds) = ir.to_screen_int_rect() {
+@@ -49,7 +60,8 @@
+         0,
+         path_contained_in_clip,
+         blitter,
+-    );
++        budget,
++    )
+ }
+ 
+ // Conservative rounding function, which effectively nudges the int-rect to be slightly larger
+@@ -106,10 +118,11 @@
+     shift_edges_up: i32,
+     path_contained_in_clip: bool,
+     blitter: &mut dyn Blitter,
+-) {
++    budget: Option<&dyn Budget>,
++) -> Result<(), RenderError> {
+     let shifted_clip = match ShiftedIntRect::new(clip_rect, shift_edges_up) {
+         Some(v) => v,
+-        None => return,
++        None => return Ok(()),
+     };
+ 
+     let clip = if path_contained_in_clip {
+@@ -117,22 +130,21 @@
+     } else {
+         Some(&shifted_clip)
+     };
+-    let mut edges = match BasicEdgeBuilder::build_edges(path, clip, shift_edges_up) {
++    let mut edges = match BasicEdgeBuilder::build_edges(path, clip, shift_edges_up, budget)? {
+         Some(v) => v,
+-        None => return, // no edges to render, just return
+-    };
+-
+-    edges.sort_by(|a, b| {
+-        let mut value_a = a.as_line().first_y;
+-        let mut value_b = b.as_line().first_y;
+-
+-        if value_a == value_b {
+-            value_a = a.as_line().x;
+-            value_b = b.as_line().x;
+-        }
+-
+-        value_a.cmp(&value_b)
+-    });
++        None => return Ok(()), // no edges to render, just return
++    };
++
++    let with_sentinels = edges.len().checked_add(2).ok_or(RenderError::Limit)?;
++    u32::try_from(with_sentinels).map_err(|_| RenderError::Limit)?;
++    edges.reserve(with_sentinels, "edge sentinels")?;
++    // The original index makes equal keys sort in the original stable order.
++    for (index, edge) in edges.iter_mut().enumerate() {
++        edge.prev = Some(u32::try_from(index).map_err(|_| RenderError::Limit)?);
++    }
++    if let Some(budget) = budget { budget.checkpoint()?; }
++    edges.sort_unstable_by_key(|edge| (edge.first_y, edge.x, edge.prev));
++    if let Some(budget) = budget { budget.checkpoint()?; }
+ 
+     for i in 0..edges.len() {
+         // 0 will be set later, so start with 1.
+@@ -143,7 +155,7 @@
+     const EDGE_HEAD_Y: i32 = i32::MIN;
+     const EDGE_TAIL_Y: i32 = i32::MAX;
+ 
+-    edges.insert(
++    edges.insert_reserved(
+         0,
+         Edge::Line(LineEdge {
+             prev: None,
+@@ -154,7 +166,7 @@
+         }),
+     );
+ 
+-    edges.push(Edge::Line(LineEdge {
++    edges.insert_reserved(edges.len(), Edge::Line(LineEdge {
+         prev: Some(edges.len() as u32 - 1),
+         next: None,
+         first_y: EDGE_TAIL_Y,
+@@ -176,11 +188,11 @@
+ 
+     let start_y = match u32::try_from(start_y) {
+         Ok(v) => v,
+-        Err(_) => return,
++        Err(_) => return Ok(()),
+     };
+     let stop_y = match u32::try_from(stop_y) {
+         Ok(v) => v,
+-        Err(_) => return,
++        Err(_) => return Ok(()),
+     };
+ 
+     // TODO: walk_simple_edges
+@@ -192,7 +204,8 @@
+         shifted_clip.shifted().right(),
+         &mut edges,
+         blitter,
+-    );
++        budget,
++    )
+ }
+ 
+ // TODO: simplify!
+@@ -203,7 +216,8 @@
+     right_clip: u32,
+     edges: &mut [Edge],
+     blitter: &mut dyn Blitter,
+-) {
++    budget: Option<&dyn Budget>,
++) -> Result<(), RenderError> {
+     let mut curr_y = start_y;
+     let winding_mask = if fill_rule == FillRule::EvenOdd {
+         1
+@@ -212,6 +226,7 @@
+     };
+ 
+     loop {
++        if let Some(budget) = budget { budget.checkpoint()?; }
+         let mut w = 0i32;
+         let mut left = 0u32;
+         let mut prev_x = edges[0].x;
+@@ -307,6 +322,7 @@
+         // now current edge points to the first edge with a Yint larger than curr_y
+         insert_new_edges(curr_idx, curr_y as i32, edges);
+     }
++    Ok(())
+ }
+ 
+ fn remove_edge(curr_idx: usize, edges: &mut [Edge]) {
+--- a/tiny-skia/src/scan/path_aa.rs
++++ b/tiny-skia/src/scan/path_aa.rs
+@@ -6,6 +6,7 @@
+ 
+ use core::convert::TryFrom;
+ 
++use crate::budget::{Budget, RenderError};
+ use crate::{FillRule, IntRect, LengthU32, Path, Rect};
+ 
+ use crate::alpha_runs::AlphaRuns;
+@@ -30,6 +31,16 @@
+     clip: &ScreenIntRect,
+     blitter: &mut dyn Blitter,
+ ) {
++    let _ = try_fill_path(path, fill_rule, clip, blitter, None);
++}
++
++pub fn try_fill_path(
++    path: &Path,
++    fill_rule: FillRule,
++    clip: &ScreenIntRect,
++    blitter: &mut dyn Blitter,
++    budget: Option<&dyn Budget>,
++) -> Result<(), RenderError> {
+     // Unlike `path.bounds.to_rect()?.round_out()`,
+     // this method rounds out first and then converts into a Rect.
+     let ir = Rect::from_ltrb(
+@@ -41,7 +52,7 @@
+     .and_then(|r| r.round_out());
+     let ir = match ir {
+         Some(v) => v,
+-        None => return,
++        None => return Ok(()),
+     };
+ 
+     // TODO: remove
+@@ -50,11 +61,10 @@
+     // so draw without antialiasing.
+     let clipped_ir = match ir.intersect(&clip.to_int_rect()) {
+         Some(v) => v,
+-        None => return,
++        None => return Ok(()),
+     };
+     if rect_overflows_short_shift(&clipped_ir, SHIFT as i32) != 0 {
+-        super::path::fill_path(path, fill_rule, clip, blitter);
+-        return;
++        return super::path::try_fill_path(path, fill_rule, clip, blitter, budget);
+     }
+ 
+     // TODO: remove
+@@ -63,14 +73,14 @@
+     {
+         const MAX_CLIP_COORD: u32 = 32767;
+         if clip.right() > MAX_CLIP_COORD || clip.bottom() > MAX_CLIP_COORD {
+-            return;
++            return Ok(());
+         }
+     }
+ 
+     // TODO: SkScanClipper
+     // TODO: AAA
+ 
+-    fill_path_impl(path, fill_rule, &ir, clip, blitter)
++    fill_path_impl(path, fill_rule, &ir, clip, blitter, budget)
+ }
+ 
+ // Would any of the coordinates of this rectangle not fit in a short,
+@@ -100,13 +110,14 @@
+     bounds: &IntRect,
+     clip: &ScreenIntRect,
+     blitter: &mut dyn Blitter,
+-) {
++    budget: Option<&dyn Budget>,
++) -> Result<(), RenderError> {
+     // TODO: MaskSuperBlitter
+ 
+     // TODO: 15% slower than skia, find out why
+-    let mut blitter = match SuperBlitter::new(bounds, clip, blitter) {
++    let mut blitter = match SuperBlitter::new(bounds, clip, blitter, budget)? {
+         Some(v) => v,
+-        None => return, // clipped out, nothing else to do
++        None => return Ok(()), // clipped out, nothing else to do
+     };
+ 
+     let path_contained_in_clip = if let Some(bounds) = bounds.to_screen_int_rect() {
+@@ -117,7 +128,7 @@
+         false
+     };
+ 
+-    super::path::fill_path_impl(
++    let outcome = super::path::fill_path_impl(
+         path,
+         fill_rule,
+         clip,
+@@ -126,7 +137,10 @@
+         SHIFT as i32,
+         path_contained_in_clip,
+         &mut blitter,
++        budget,
+     );
++    if outcome.is_ok() { blitter.flush(); }
++    outcome
+ }
+ 
+ struct BaseSuperBlitter<'a> {
+@@ -168,25 +182,26 @@
+     }
+ }
+ 
+-struct SuperBlitter<'a> {
++struct SuperBlitter<'a, 'b> {
+     base: BaseSuperBlitter<'a>,
+-    runs: AlphaRuns,
++    runs: AlphaRuns<'b>,
+     offset_x: usize,
+ }
+ 
+-impl<'a> SuperBlitter<'a> {
++impl<'a, 'b> SuperBlitter<'a, 'b> {
+     fn new(
+         bounds: &IntRect,
+         clip_rect: &ScreenIntRect,
+         blitter: &'a mut dyn Blitter,
+-    ) -> Option<Self> {
+-        let base = BaseSuperBlitter::new(bounds, clip_rect, blitter)?;
++        budget: Option<&'b dyn Budget>,
++    ) -> Result<Option<Self>, RenderError> {
++        let Some(base) = BaseSuperBlitter::new(bounds, clip_rect, blitter) else { return Ok(None) };
+         let runs_width = base.width;
+-        Some(SuperBlitter {
++        Ok(Some(SuperBlitter {
+             base,
+-            runs: AlphaRuns::new(runs_width),
++            runs: AlphaRuns::new(runs_width, budget)?,
+             offset_x: 0,
+-        })
++        }))
+     }
+ 
+     /// Once `runs` contains a complete supersampled row, flush() blits
+@@ -209,13 +224,9 @@
+     }
+ }
+ 
+-impl Drop for SuperBlitter<'_> {
+-    fn drop(&mut self) {
+-        self.flush();
+-    }
+-}
+-
+-impl Blitter for SuperBlitter<'_> {
++
++
++impl Blitter for SuperBlitter<'_, '_> {
+     /// Blits a row of pixels, with location and width specified
+     /// in supersampled coordinates.
+     fn blit_h(&mut self, mut x: u32, y: u32, mut width: LengthU32) {

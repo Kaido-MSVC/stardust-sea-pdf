@@ -1,5 +1,53 @@
 # P3-0 建置與執行矩陣
 
+
+## 方案 B 受管整頁原型矩陣
+
+基準為 6fa6dd9。[原型工作區](scripts/p3-review/raster-b/)同時連結 registry tiny-skia／tiny-skia-path 0.12.0 與兩份改名補丁。畫布完整渲染一次，成功後才逐列輸出。先前八組分帶反例仍在下節。
+
+| 環境 | 實際驗證 |
+|---|---|
+| Windows x64 MSVC | Rust 1.85.0 Release locked offline。以主機已安裝的 stable rustfmt 及 Clippy 執行格式與 `-D warnings` 檢查。原型與修補版正常編譯 |
+| Ubuntu 24.04.5 x64 | 既有 QEMU，Rust 1.85.0 x86_64-unknown-linux-gnu。隨附 rustfmt 及嚴格 Clippy 通過，Release locked offline 成功，P3_PROBE_RESULT=raster:0、P3_PROBE_EXIT=0，正常關機。比對了 220 份修補來源的 SHA-256 |
+
+```powershell
+pwsh -NoProfile -File scripts/p3-review/raster-b/stage.ps1
+$env:CARGO_TARGET_DIR = (Resolve-Path target/p3-preflight/build).Path
+rustfmt --edition 2024 --check --config skip_children=true scripts/p3-review/raster-b/probe.rs
+cargo clippy --release --locked --offline --manifest-path target/raster-b-validation/Cargo.toml -- -D warnings
+cargo +1.85.0 run --release --locked --offline --manifest-path target/raster-b-validation/Cargo.toml
+pwsh -NoProfile -File scripts/p3-review/raster-b/guest.ps1
+```
+
+若需要重複在 Windows 重建，可為 stage.ps1 提供新的 `-Destination`，再於兩個 Cargo 命令指定該處的 Cargo.toml。原型產生時重用 P2 QEMU 與 P3-0 的八份離線 Registry 來源。客體使用唯讀映像及無網卡快照，從同一鎖定檔執行。原始碼產生器用兩份已鎖定的 .crate 解包重建，產生的 Rust 檔及授權均列在 [修補後雜湊清單](scripts/p3-review/raster-b/patched-sha256.json)。裝配時只取用產品 buffers.rs 的非測試部分，加一層測試轉接來呼叫原有的 acquire 及 release。
+
+| 來源 | SHA-256 |
+|---|---|
+| tiny-skia 0.12.0 封存 | `47ffee5eaaf5527f630fb0e356b90ebdec84d5d18d937c5e440350f88c5a91ea` |
+| tiny-skia-path 0.12.0 封存 | `edca365c3faccca67d06593c5980fa6c57687de727a03131735bb85f01fdeeb9` |
+| upstream.patch | `ff3eec2947880069e40da9b90e300d35c4f5e9f87726df90bc2e262c196ec1c9` |
+| patched-sha256.json 工作檔 | `4ec8874a38f5e6aebe47274a0e53f5173f7382bad89d57a45fd3b4d7042c8755`（執行當時 CRLF） |
+| 兩份上游原始 LICENSE | `6d41e05f1d54fe726997cb0334ec539f1dff50600b1d5d90462ec2b392770ced` |
+| 此輪執行的 probe.rs | `7dcdb28e56506a3b4f2133d34adb8b30a969f59943842f6a3110bab44aa3d453` |
+| 原樣取用並附轉接的 product-buffers.rs | `d3fb6f069454a36e9705dd323acfba6da492e65fe7a7f13f441632466496d35c` |
+| 原型 Cargo.lock | `8e330580307734606b057cac2a28cd4c1c73a92f8dd65ac6899c795590fd63b6` |
+
+相依圖固定 std 組態，八個原始 Registry 套件與上輪相同。新增鎖定項為兩個本機同版修補套件，未新增 Registry 依賴。tiny-skia 及 tiny-skia-path 為 BSD-3-Clause，arrayref 為 BSD-2-Clause，strict-num 為 MIT，arrayvec、cfg-if、log 為 MIT OR Apache-2.0，bytemuck 為 Zlib OR Apache-2.0 OR MIT。兩個修補來源保留上游完整 LICENSE 及著作權。控制組執行 `cargo audit --no-fetch --deny warnings --file scripts/p3-review/raster/Cargo.lock --json`，RustSec 本地快照 e6a4960f44887d97ef7978baf51dbfcb12c89ef2，1651 則通報，零命中及零警告。修補組依差異及鎖定來源核對，控制組掃描不涵蓋路徑修補新增的行為。
+
+兩平台輸出逐組比對。diff=0 由同一行程對完整畫布每個 RGBA8 位元組斷言。人工持有的文件資產額度及實際替換時的新舊容量皆納入產品 BufferPool。逐個注入原型實際走到的配置與取消位置，檢查返回值、輸出未被覆寫、資產基準歸還與同池重試。排序改為原地，以原索引保留同鍵順序，沒有排序暫存配置注入點。掃描列之間有取消點，本輪未量測單列及排序內的最壞取消延遲。原型不涵蓋正式描邊與虛線分支。
+
+```text
+rotation=0 aa=false diff=0 allocations=30 checkpoints=544
+rotation=1 aa=false diff=0 allocations=30 checkpoints=537
+rotation=2 aa=false diff=0 allocations=30 checkpoints=544
+rotation=3 aa=false diff=0 allocations=30 checkpoints=537
+rotation=0 aa=true diff=0 allocations=40 checkpoints=1904
+rotation=1 aa=true diff=0 allocations=40 checkpoints=1882
+rotation=2 aa=true diff=0 allocations=40 checkpoints=1904
+rotation=3 aa=true diff=0 allocations=40 checkpoints=1882
+PASS allocations=280 checkpoints=9734 peak=74294
+```
+
 ## ADR-005　P3-3 配置及分帶原型
 
 接續 57b54e7。重用 P3-0 的 tiny-skia 鎖定檔、vendor 來源、P2 QEMU 快照及 Rust 離線封存。原型沿用 p3-probe 獨立工作區，未變更產品相依。檔案見 [raster](scripts/p3-review/raster/)。

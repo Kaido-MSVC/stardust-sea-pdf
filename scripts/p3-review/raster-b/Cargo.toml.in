@@ -1,0 +1,18 @@
+
+[package]
+name = "raster-b"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace]
+exclude = ["tiny-skia", "tiny-skia-path"]
+
+[[bin]]
+name = "raster-b"
+path = "probe.rs"
+
+[dependencies]
+reference = { package = "tiny-skia", version = "=0.12.0", default-features = false, features = ["std"] }
+patched = { package = "tiny-skia-probe", path = "tiny-skia", default-features = false, features = ["std"] }

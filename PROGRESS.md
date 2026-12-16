@@ -1,5 +1,9 @@
 # Stardust Sea PDF 開發進度
 
+## P3-3 方案 B 原型檢查點
+
+接續 6fa6dd9 完成填色及遮罩子集、整頁逐列交付、文件池轉接及受管拒絕原型。虛線和描邊仍有未受管配置，完整接入 NO-GO。P1、P2、P3-1、P3-2 維持 PASS／GO，P2 清單 108 份 SHA-256 核對全相符。固定版補丁與重現資料在 [raster-b](scripts/p3-review/raster-b/)。
+
 ## 2026-12-17　接續 57b54e7 的 P3-3 配置複審
 
 完成[限定決策](ADR-005.md)與[最小原型](scripts/p3-review/raster/probe.rs)。P1、P2、P3-1、P3-2 維持 PASS／GO。核對 acceptance-evidence/p2/manifest.csv 的 108 份 SHA-256 全相符。Scene 裁切與透明度部分完成。五項核算及接入判定均 NO-GO。下一個決策點為是否另案驗證雙庫可失敗入口與整頁重放。未改產品、未啟動 P4。
