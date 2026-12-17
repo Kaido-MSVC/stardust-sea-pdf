@@ -9,6 +9,7 @@ mod filters;
 mod font;
 pub mod image;
 mod jpeg;
+mod render;
 pub mod syntax;
 
 pub use buffers::{BufferUsage, MAX_MANAGED_BYTES};

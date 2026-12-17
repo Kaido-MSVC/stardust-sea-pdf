@@ -1,0 +1,289 @@
+//! 曲線細分與有向子路徑。呼叫端提供座標映射與受管輸出。
+use std::sync::atomic::AtomicBool;
+
+use crate::content::PathSegment;
+use crate::syntax::object::cancelled;
+use crate::{Error, Result};
+
+type Point = [f64; 2];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Piece {
+    Move(Point),
+    Line(Point),
+    CurveLeaf { end: Point, length: [f64; 2] },
+    Close,
+}
+
+/// 呼叫端提供誤差及工作上限，細分工作與發送命令共用計數。
+pub(super) struct Limits {
+    pub(super) tolerance: f64,
+    /// 每條原始曲線可接受的弧長區間寬度。
+    pub(super) length_tolerance: f64,
+    pub(super) work: usize,
+    pub(super) depth: u8,
+}
+
+struct Flatten<'a, F> {
+    cancel: &'a AtomicBool,
+    sink: F,
+    limits: Limits,
+}
+
+impl<F: FnMut(Piece) -> Result<()>> Flatten<'_, F> {
+    fn tick(&mut self) -> Result<()> {
+        cancelled(self.cancel)?;
+        self.limits.work = self.limits.work.checked_sub(1).ok_or(Error::Limit)?;
+        Ok(())
+    }
+
+    fn cubic(&mut self, points: [Point; 4], depth: u8, length_budget: f64) -> Result<()> {
+        self.tick()?;
+        let [start, first, second, end] = points;
+        // Bézier 曲線與同參數弦線之差也是 Bézier 曲線。控制點距離
+        // 的最大值在實數運算下包住整段偏離，包含共線折返。
+        let [dx, dy] = [end[0] - start[0], end[1] - start[1]];
+        let first_error = ((first[0] - start[0]) - dx / 3.).hypot((first[1] - start[1]) - dy / 3.);
+        let second_error = ((second[0] - end[0]) + dx / 3.).hypot((second[1] - end[1]) + dy / 3.);
+        let lower = dx.hypot(dy);
+        let upper = distance(start, first) + distance(first, second) + distance(second, end);
+        if ![first_error, second_error, lower, upper]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return Err(Error::InvalidGeometry);
+        }
+        let upper = upper.max(lower);
+        if first_error.max(second_error) <= self.limits.tolerance && upper - lower <= length_budget
+        {
+            return (self.sink)(Piece::CurveLeaf {
+                end,
+                length: [lower, upper],
+            });
+        }
+        if depth == self.limits.depth {
+            return Err(Error::Limit);
+        }
+        let leading = midpoint(start, first);
+        let middle = midpoint(first, second);
+        let trailing = midpoint(second, end);
+        let left = midpoint(leading, middle);
+        let right = midpoint(middle, trailing);
+        let split = midpoint(left, right);
+        self.cubic(
+            [start, leading, left, split],
+            depth + 1,
+            length_budget * 0.5,
+        )?;
+        self.cubic(
+            [split, right, trailing, end],
+            depth + 1,
+            length_budget * 0.5,
+        )
+    }
+}
+
+fn distance(a: Point, b: Point) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn midpoint(a: Point, b: Point) -> Point {
+    [a[0] * 0.5 + b[0] * 0.5, a[1] * 0.5 + b[1] * 0.5]
+}
+
+/// 逐段交付。收到錯誤時，呼叫端須丟棄已交付的暫存。
+pub(super) fn flatten(
+    segments: &[PathSegment],
+    limits: Limits,
+    cancel: &AtomicBool,
+    mut map: impl FnMut(Point) -> Result<Point>,
+    sink: impl FnMut(Piece) -> Result<()>,
+) -> Result<()> {
+    if limits.depth > 32
+        || ![limits.tolerance, limits.length_tolerance]
+            .into_iter()
+            .all(|n| n.is_finite() && n > 0.)
+    {
+        return Err(Error::Limit);
+    }
+    let magnitude = limits.tolerance / (128. * f64::EPSILON);
+    let mut flatten = Flatten {
+        cancel,
+        sink,
+        limits,
+    };
+    let mut point = |p| {
+        let p = map(p)?;
+        // 座標過大時，浮點運算可能掩蓋可見偏差。保留失敗訊號，
+        // 讓呼叫端檢查局部座標。正式誤差界另由獨立參考驗證。
+        if p.iter().all(|v| v.is_finite() && v.abs() <= magnitude) {
+            Ok(p)
+        } else {
+            Err(Error::InvalidGeometry)
+        }
+    };
+    let mut current = None;
+    let mut origin = None;
+    for &segment in segments {
+        flatten.tick()?;
+        match segment {
+            PathSegment::Move(p) => {
+                let p = point(p)?;
+                (flatten.sink)(Piece::Move(p))?;
+                origin = Some(p);
+                current = origin;
+            }
+            PathSegment::Line(p) => {
+                current.ok_or(Error::InvalidGeometry)?;
+                let p = point(p)?;
+                (flatten.sink)(Piece::Line(p))?;
+                current = Some(p);
+            }
+            PathSegment::Cubic([a, b, c]) => {
+                let start = current.ok_or(Error::InvalidGeometry)?;
+                let end = point(c)?;
+                flatten.cubic(
+                    [start, point(a)?, point(b)?, end],
+                    0,
+                    flatten.limits.length_tolerance,
+                )?;
+                current = Some(end);
+            }
+            PathSegment::Close => {
+                origin.ok_or(Error::InvalidGeometry)?;
+                (flatten.sink)(Piece::Close)?;
+                current = origin;
+            }
+        }
+    }
+    cancelled(cancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::{AtomicBool, Error, Limits, PathSegment, Piece, flatten};
+    use crate::buffers::{BufferPool, ManagedVec};
+
+    const CURVE: [PathSegment; 3] = [
+        PathSegment::Move([0., 0.]),
+        PathSegment::Cubic([[1., 1.], [2., 1.], [3., 0.]]),
+        PathSegment::Close,
+    ];
+
+    fn limits(work: usize) -> Limits {
+        Limits {
+            tolerance: 1. / 1024.,
+            length_tolerance: 1. / 1024.,
+            work,
+            depth: 20,
+        }
+    }
+
+    #[test]
+    fn cubic_leaves_follow_analytic_polynomial_and_close() {
+        let mut points = Vec::new();
+        flatten(&CURVE, limits(512), &AtomicBool::new(false), Ok, |p| {
+            points.push(p);
+            Ok(())
+        })
+        .expect("有限三次曲線");
+        assert_eq!(points.first(), Some(&Piece::Move([0., 0.])));
+        assert_eq!(points.last(), Some(&Piece::Close));
+        let mut previous = [0., 0.];
+        let (mut lower, mut upper) = (0., 0.);
+        for piece in &points[1..points.len() - 1] {
+            let Piece::CurveLeaf { end: p, length } = *piece else {
+                panic!("每個葉片是直線")
+            };
+            let t = p[0] / 3.;
+            assert!(t > previous[0] / 3.);
+            assert!((p[1] - 3. * t * (1. - t)).abs() < 1e-12);
+            lower += length[0];
+            upper += length[1];
+            let middle = t * 0.5 + previous[0] / 6.;
+            let residual = (3. * middle * (1. - middle) - previous[1] * 0.5 - p[1] * 0.5).abs();
+            assert!(residual <= limits(0).tolerance);
+            previous = p;
+        }
+        assert_eq!(previous, [3., 0.]);
+        let analytic = 1.5 * (2f64.sqrt() + 1f64.asinh());
+        assert!((lower..=upper).contains(&analytic));
+        assert!(upper - lower <= limits(0).length_tolerance);
+    }
+
+    #[test]
+    fn work_cancel_and_reservation_rejection_drop_partial_output() {
+        let cancel = AtomicBool::new(false);
+        let pool = BufferPool::new(16 * std::mem::size_of::<Piece>());
+        let mut held = ManagedVec::new(&pool);
+        held.resize(8, Piece::Close).expect("共用池保留既有緩衝區");
+        let baseline = pool.usage().live;
+        for (capacity, work, cancel_early, expected) in [
+            (16, 512, false, Error::Limit),
+            (8, 2, false, Error::Limit),
+            (8, 512, false, Error::Allocation("path test")),
+            (8, 512, true, Error::Cancelled),
+        ] {
+            cancel.store(false, Ordering::Relaxed);
+            let run = || {
+                let mut output = ManagedVec::new(&pool);
+                output.reserve_total(capacity)?;
+                flatten(&CURVE, limits(work), &cancel, Ok, |piece| {
+                    if output.len() == capacity {
+                        return Err(Error::Allocation("path test"));
+                    }
+                    output.push(piece)?;
+                    if cancel_early {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    Ok(())
+                })
+            };
+            assert_eq!(run(), Err(expected));
+            assert_eq!(pool.usage().live, baseline);
+        }
+        drop(held);
+        assert_eq!(pool.usage().live, 0);
+    }
+
+    #[test]
+    fn collinear_reversal_does_not_collapse_to_zero_length() {
+        let curve = [
+            PathSegment::Move([0., 0.]),
+            PathSegment::Cubic([[2., 0.], [-2., 0.], [0., 0.]]),
+        ];
+        let mut interval = [0.; 2];
+        flatten(&curve, limits(2048), &AtomicBool::new(false), Ok, |piece| {
+            if let Piece::CurveLeaf { length, .. } = piece {
+                interval[0] += length[0];
+                interval[1] += length[1];
+            }
+            Ok(())
+        })
+        .expect("保留折返弧長");
+        let analytic = 4. / 3f64.sqrt();
+        assert!(
+            (interval[0]..=interval[1]).contains(&analytic),
+            "{interval:?}"
+        );
+        assert!(interval[1] - interval[0] <= limits(0).length_tolerance);
+    }
+
+    #[test]
+    fn rejects_exhausted_depth_and_nonfinite_coordinates() {
+        let cancel = AtomicBool::new(false);
+        let mut bounded = limits(512);
+        bounded.depth = 0;
+        assert_eq!(
+            flatten(&CURVE, bounded, &cancel, Ok, |_| Ok(())),
+            Err(Error::Limit)
+        );
+        let invalid = [PathSegment::Move([f64::NAN, 0.])];
+        assert_eq!(
+            flatten(&invalid, limits(512), &cancel, Ok, |_| Ok(())),
+            Err(Error::InvalidGeometry)
+        );
+    }
+}
