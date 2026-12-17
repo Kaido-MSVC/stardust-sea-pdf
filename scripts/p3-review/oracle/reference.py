@@ -1,0 +1,123 @@
+"""ADR-007 的有理數真值。限固定測例，不依賴產品或渲染器。"""
+from fractions import Fraction as F
+from time import perf_counter
+
+
+def cross(a, b, p):
+    return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+
+
+def intersect(subject, clip):
+    """逆時針凸多邊形裁切。輸入點以 Fraction 表示。"""
+    for a, b in zip(clip, clip[1:] + clip[:1]):
+        result = []
+        for p, q in zip(subject, subject[1:] + subject[:1]):
+            d, e = cross(a, b, p), cross(a, b, q)
+            if d >= 0:
+                result.append(p)
+            if (d < 0 < e) or (e < 0 < d):
+                t = d / (d - e)
+                result.append(tuple(u + t * (v - u) for u, v in zip(p, q)))
+        subject = result
+    return subject
+
+
+def area(points):
+    return abs(sum((cross((0, 0), p, q)
+                    for p, q in zip(points, points[1:] + points[:1])), F(0))) / 2
+
+
+def split(controls):
+    left, right = [], []
+    while controls:
+        left.append(controls[0])
+        right.append(controls[-1])
+        controls = tuple((a + b) / 2 for a, b in zip(controls, controls[1:]))
+    return tuple(left), tuple(reversed(right))
+
+
+def bound_graph(controls, depth):
+    """在單位方格積分 clamp(y,0,1)。x=t、y 為 Bernstein 多項式。"""
+    low, high = min(controls), max(controls)
+    if low >= 0 and high <= 1:
+        exact = sum(controls) / len(controls)
+        return exact, exact, 1
+    if high <= 0 or low >= 1:
+        exact = F(low >= 1)
+        return exact, exact, 1
+    if depth == 0:
+        return max(F(0), low), min(F(1), high), 1
+    a, b = split(controls)
+    al, au, na = bound_graph(a, depth - 1)
+    bl, bu, nb = bound_graph(b, depth - 1)
+    return (al + bl) / 2, (au + bu) / 2, 1 + na + nb
+
+
+def chord_bound(controls, depth):
+    """x=t 時，對應 x 位置的垂直偏差也給出雙向距離上界。"""
+    if depth == 0:
+        n = len(controls) - 1
+        return max(abs(y - ((n - i) * controls[0] + i * controls[-1]) / n)
+                   for i, y in enumerate(controls))
+    a, b = split(controls)
+    return max(chord_bound(a, depth - 1), chord_bound(b, depth - 1))
+
+
+def q8(value):
+    return int(255 * max(F(0), min(F(1), value)) + F(1, 2))
+
+
+def blend(s, b, u, v, multiply=False):
+    mixed = b * s if multiply else s
+    return u * (1 - v) * s + v * (1 - u) * b + u * v * mixed, u + v - u * v
+
+
+def polygon(*points):
+    return [tuple(map(F, p)) for p in points]
+
+
+def main():
+    pixel = polygon((0, 0), (1, 0), (1, 1), (0, 1))
+    triangle = polygon((0, 0), (1, 0), (0, 1))
+    other = polygon((0, 0), (1, 0), (1, 1))
+    clipped = intersect(intersect(pixel, triangle), other)
+    assert area(clipped) == F(1, 4)
+    assert area(intersect(clipped, triangle)) == F(1, 4)
+    assert q8(area(triangle)) == 128 and q8(F(28, 64)) == 112
+
+    spans = [(F(k), F(k) + F(1, 2)) for k in range(8)]
+    assert sum((b - a) * 2 for a, b in spans) == 8
+    assert sum(q8(b - a) * 2 for a, b in spans) == 2048
+    assert all(a - previous == F(1, 2)
+               for previous, (a, _) in zip((b for _, b in spans), spans[1:]))
+    for mul, expected in [(False, F(1, 4)), (True, F(7, 32))]:
+        assert blend(F(1, 4), F(1, 2), F(1, 2), F(1, 2), mul) == (expected, F(3, 4))
+    assert q8(F(7, 32)) == 56 and q8(F(3, 4)) == 191
+
+    # y=2x-1/2，夾住後積分恰為 1/2。這也落在量化分界。
+    for depth in (2, 4, 8, 12):
+        lo, hi, nodes = bound_graph((F(-1, 2), F(3, 2)), depth)
+        assert lo <= F(1, 2) <= hi
+        print(f"line depth={depth} width={hi-lo} nodes={nodes} q={q8(lo)}..{q8(hi)}")
+    # 非二進位交點 x=1/3。解析積分為 5/6，分別驗證收斂和量化。
+    lo, hi, nodes = bound_graph((F(0), F(3)), 12)
+    assert lo <= F(5, 6) <= hi and hi - lo <= F(1, 4096)
+    print(f"crossing width={hi-lo} nodes={nodes} q={q8(lo)}..{q8(hi)}")
+    # y=4x(1-x)，解析積分 2/3，葉片偏差隨剖分每級縮成 1/4。
+    controls = (F(0), F(2), F(0))
+    lo, hi, _ = bound_graph(controls, 8)
+    assert lo == hi == F(2, 3)
+    for depth in (4, 5, 6):
+        start = perf_counter()
+        upper = chord_bound(controls, depth)
+        assert upper == F(2, 4**depth)
+        print(f"quadratic depth={depth} leaves={2**depth} bound={upper} "
+              f"elapsed_ms={(perf_counter()-start)*1000:.3f}")
+    # 直接比較閾值是不充分的。區間跨過量化分界仍需裁決。
+    low, high = F(1, 2) - F(1, 16384), F(1, 2) + F(1, 16384)
+    assert high - low < F(1, 4096) and (q8(low), q8(high)) == (127, 128)
+    print("PASS analytic coverage, nested convex clip, dash, Normal, Multiply, ties")
+
+
+if __name__ == "__main__":
+    main()
