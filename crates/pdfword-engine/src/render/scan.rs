@@ -1,0 +1,596 @@
+//! 整頁掃描。活動邊在頂點與交叉點分段，直線覆蓋以精確面積積分。
+use std::cmp::Ordering;
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+
+use crate::buffers::{BufferPool, ManagedVec};
+use crate::content::FillRule;
+use crate::syntax::object::cancelled;
+use crate::{Error, Result};
+
+use super::coverage::{self, Rational as Q};
+
+type Point = [Q; 2];
+
+#[derive(Clone, Copy)]
+pub(super) enum Sampling {
+    Center,
+    Area,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Settings {
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) edges: usize,
+    pub(super) levels: usize,
+    pub(super) work: usize,
+    pub(super) sampling: Sampling,
+}
+
+struct Work<'a> {
+    left: usize,
+    cancel: &'a AtomicBool,
+}
+
+impl Work<'_> {
+    fn pay(&mut self, cost: usize) -> Result<()> {
+        cancelled(self.cancel)?;
+        self.left = self.left.checked_sub(cost).ok_or(Error::Limit)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Edge {
+    ymin: Q,
+    ymax: Q,
+    slope: Q,
+    intercept: Q,
+    winding: i32,
+}
+
+impl Edge {
+    fn line([a, b]: [Point; 2]) -> Result<Option<Self>> {
+        let (low, high, winding) = match a[1].compare(b[1])? {
+            Ordering::Less => (a, b, 1),
+            Ordering::Equal => return Ok(None),
+            Ordering::Greater => (b, a, -1),
+        };
+        let slope = high[0].sub(low[0])?.div(high[1].sub(low[1])?)?;
+        let intercept = low[0].sub(slope.mul(low[1])?)?;
+        Ok(Some(Self {
+            ymin: low[1],
+            ymax: high[1],
+            slope,
+            intercept,
+            winding,
+        }))
+    }
+
+    fn x(self, y: Q) -> Result<Q> {
+        self.intercept.add(self.slope.mul(y)?)
+    }
+
+    fn crossing(self, other: Self) -> Result<Option<Q>> {
+        if self.slope == other.slope {
+            return Ok(None);
+        }
+        let y = other
+            .intercept
+            .sub(self.intercept)?
+            .div(self.slope.sub(other.slope)?)?;
+        if above(y, self.ymin)?
+            && above(y, other.ymin)?
+            && above(self.ymax, y)?
+            && above(other.ymax, y)?
+        {
+            Ok(Some(y))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn above(a: Q, b: Q) -> Result<bool> {
+    Ok(a.compare(b)? == Ordering::Greater)
+}
+
+#[derive(Clone, Copy)]
+enum EqualKey {
+    Keep,
+    Skip,
+}
+
+/// 插入至明確預扣的緩衝區。比較可失敗，移動成本也扣工作額度。
+fn insert<T: Copy>(
+    values: &mut ManagedVec<T>,
+    item: T,
+    key: Q,
+    get_key: impl Fn(T) -> Q,
+    equal: EqualKey,
+    work: &mut Work<'_>,
+) -> Result<()> {
+    let mut lo = 0;
+    let mut hi = values.len();
+    while lo < hi {
+        work.pay(1)?;
+        let middle = lo + (hi - lo) / 2;
+        match get_key(values[middle]).compare(key)? {
+            Ordering::Less => lo = middle + 1,
+            Ordering::Equal if matches!(equal, EqualKey::Skip) => return Ok(()),
+            _ => hi = middle,
+        }
+    }
+    if values.len() >= values.capacity() {
+        return Err(Error::Limit);
+    }
+    let shift = values.len() - lo;
+    work.pay(shift.checked_add(1).ok_or(Error::Limit)?)?;
+    values.push(item)?;
+    values[lo..].rotate_right(1);
+    Ok(())
+}
+
+fn enabled(rule: FillRule, winding: i32) -> bool {
+    match rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => winding % 2 != 0,
+    }
+}
+
+struct Table {
+    edges: ManagedVec<Edge>,
+    active: ManagedVec<Edge>,
+    ordered: ManagedVec<(Q, Edge)>,
+    levels: ManagedVec<Q>,
+    next: usize,
+}
+
+impl Table {
+    fn update(&mut self, lo: Q, hi: Q, work: &mut Work<'_>) -> Result<()> {
+        let mut retained = 0;
+        for i in 0..self.active.len() {
+            work.pay(1)?;
+            let edge = self.active[i];
+            if above(edge.ymax, lo)? {
+                self.active[retained] = edge;
+                retained += 1;
+            }
+        }
+        self.active.truncate(retained);
+        while let Some(&edge) = self.edges.get(self.next) {
+            work.pay(1)?;
+            if !above(hi, edge.ymin)? {
+                break;
+            }
+            if above(edge.ymax, lo)? {
+                self.active.push(edge)?;
+            }
+            self.next += 1;
+        }
+        Ok(())
+    }
+
+    fn sort_at(&mut self, y: Q, work: &mut Work<'_>) -> Result<()> {
+        self.ordered.truncate(0);
+        for &edge in self.active.iter() {
+            work.pay(1)?;
+            if !above(edge.ymin, y)? && above(edge.ymax, y)? {
+                let x = edge.x(y)?;
+                insert(
+                    &mut self.ordered,
+                    (x, edge),
+                    x,
+                    |v| v.0,
+                    EqualKey::Keep,
+                    work,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn subdivide(&mut self, lo: Q, hi: Q, work: &mut Work<'_>) -> Result<()> {
+        self.levels.truncate(0);
+        let level = |y, levels: &mut ManagedVec<Q>, work: &mut Work<'_>| {
+            work.pay(1)?;
+            if above(y, lo)? && above(hi, y)? {
+                insert(levels, y, y, |v| v, EqualKey::Skip, work)?;
+            }
+            Ok(())
+        };
+        for (i, &edge) in self.active.iter().enumerate() {
+            level(edge.ymin, &mut self.levels, work)?;
+            level(edge.ymax, &mut self.levels, work)?;
+            for &other in &self.active[..i] {
+                work.pay(1)?;
+                if let Some(y) = edge.crossing(other)? {
+                    if above(y, lo)? && above(hi, y)? {
+                        level(y, &mut self.levels, work)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn accumulate(
+        &mut self,
+        row: &mut [Q],
+        rule: FillRule,
+        lo: Q,
+        hi: Q,
+        work: &mut Work<'_>,
+    ) -> Result<()> {
+        self.subdivide(lo, hi, work)?;
+        let mut from = lo;
+        for i in 0..=self.levels.len() {
+            work.pay(1)?;
+            let to = self.levels.get(i).copied().unwrap_or(hi);
+            let height = to.sub(from)?;
+            self.sort_at(from.midpoint(to)?, work)?;
+            let mut fill = 0i32;
+            let mut entry = None;
+            for &(_, edge) in self.ordered.iter() {
+                work.pay(1)?;
+                let previous = enabled(rule, fill);
+                fill = fill.checked_add(edge.winding).ok_or(Error::Limit)?;
+                match (previous, enabled(rule, fill)) {
+                    (false, true) => entry = Some(edge),
+                    (true, false) => {
+                        let left = entry.take().ok_or(Error::InvalidGeometry)?;
+                        let left = [left.x(from)?, left.x(to)?];
+                        let right = [edge.x(from)?, edge.x(to)?];
+                        let [left_a, left_b] = [left[0].pixel_bounds()?, left[1].pixel_bounds()?];
+                        let [right_a, right_b] =
+                            [right[0].pixel_bounds()?, right[1].pixel_bounds()?];
+                        let width = i128::try_from(row.len()).map_err(|_| Error::Limit)?;
+                        let clamp =
+                            |x: i128| usize::try_from(x.clamp(0, width)).map_err(|_| Error::Limit);
+                        let first = clamp(left_a[0].min(left_b[0]))?;
+                        let last = clamp(right_a[1].max(right_b[1]))?;
+                        let full_from = clamp(left_a[1].max(left_b[1]))?;
+                        let full_until = clamp(right_a[0].min(right_b[0]))?;
+                        for (x, value) in row.iter_mut().enumerate().take(last).skip(first) {
+                            work.pay(1)?;
+                            let area = if (full_from..full_until).contains(&x) {
+                                height
+                            } else {
+                                coverage::pixel(left, right, Q::from_usize(x)?, height)?
+                            };
+                            *value = value.add(area)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if fill != 0 {
+                return Err(Error::InvalidGeometry);
+            }
+            from = to;
+        }
+        Ok(())
+    }
+
+    fn centers(&mut self, row: &mut [u8], rule: FillRule, y: Q, work: &mut Work<'_>) -> Result<()> {
+        self.sort_at(y, work)?;
+        // 在 x 中心或更左方的邊不納入向右射線。
+        let mut index = 0;
+        let mut winding = 0i32;
+        for &(_, edge) in self.ordered.iter() {
+            work.pay(1)?;
+            winding = winding.checked_add(edge.winding).ok_or(Error::Limit)?;
+        }
+        if winding != 0 {
+            return Err(Error::InvalidGeometry);
+        }
+        for (x, byte) in row.iter_mut().enumerate() {
+            work.pay(1)?;
+            let x = Q::from_usize(x)?.add(Q::HALF)?;
+            while let Some(&(crossing, edge)) = self.ordered.get(index) {
+                work.pay(1)?;
+                if above(crossing, x)? {
+                    break;
+                }
+                winding = winding.checked_sub(edge.winding).ok_or(Error::Limit)?;
+                index += 1;
+            }
+            *byte = if enabled(rule, winding) { 255 } else { 0 };
+        }
+        Ok(())
+    }
+}
+
+/// 閉合輪廓輸入。使用半開 y 區間，水平邊不納入繞數。
+/// 結果只在整頁掃描及量化完成後交付。
+pub(super) fn raster(
+    contours: &[&[Point]],
+    rule: FillRule,
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<ManagedVec<u8>> {
+    let Settings {
+        width,
+        height,
+        edges,
+        levels,
+        work,
+        sampling,
+    } = settings;
+    if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
+        return Err(Error::Limit);
+    }
+    let mut work = Work { left: work, cancel };
+    let capacity = width.checked_mul(height).ok_or(Error::Limit)?;
+    work.pay(capacity)?;
+    let mut table = Table {
+        edges: ManagedVec::new(pool),
+        active: ManagedVec::new(pool),
+        ordered: ManagedVec::new(pool),
+        levels: ManagedVec::new(pool),
+        next: 0,
+    };
+    let mut point_count = 0usize;
+    for contour in contours {
+        work.pay(1)?;
+        point_count = point_count.checked_add(contour.len()).ok_or(Error::Limit)?;
+        if point_count > edges {
+            return Err(Error::Limit);
+        }
+    }
+    table.edges.reserve_total(point_count)?;
+    for contour in contours {
+        for (&a, &b) in contour.iter().zip(contour.iter().cycle().skip(1)) {
+            work.pay(1)?;
+            if let Some(edge) = Edge::line([a, b])? {
+                insert(
+                    &mut table.edges,
+                    edge,
+                    edge.ymin,
+                    |v| v.ymin,
+                    EqualKey::Keep,
+                    &mut work,
+                )?;
+            }
+        }
+    }
+    table.active.reserve_total(table.edges.len())?;
+    table.ordered.reserve_total(table.edges.len())?;
+    let mut area = ManagedVec::new(pool);
+    if matches!(sampling, Sampling::Area) {
+        table.levels.reserve_total(levels)?;
+        area.resize(width, Q::ZERO)?;
+    }
+    let mut canvas = ManagedVec::new(pool);
+    canvas.resize(capacity, 0)?;
+    for (y, row) in canvas.chunks_exact_mut(width).enumerate() {
+        work.pay(1)?;
+        let lo = Q::from_usize(y)?;
+        let hi = lo.add(Q::ONE)?;
+        table.update(lo, hi, &mut work)?;
+        match sampling {
+            Sampling::Center => table.centers(row, rule, lo.add(Q::HALF)?, &mut work)?,
+            Sampling::Area => {
+                work.pay(width)?;
+                area.fill(Q::ZERO);
+                table.accumulate(&mut area, rule, lo, hi, &mut work)?;
+                for (byte, &coverage) in row.iter_mut().zip(area.iter()) {
+                    work.pay(1)?;
+                    *byte = coverage.alpha()?;
+                }
+            }
+        }
+    }
+    cancelled(cancel)?;
+    Ok(canvas)
+}
+
+/// 描邊三角形以共同繞向交付，覆蓋聯集維持單次混合。
+pub(super) fn triangles(
+    triangles: &[[[f64; 2]; 3]],
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<ManagedVec<u8>> {
+    let points = triangles.len().checked_mul(3).ok_or(Error::Limit)?;
+    if points > settings.edges {
+        return Err(Error::Limit);
+    }
+    let mut work = Work {
+        left: settings.work,
+        cancel,
+    };
+    let mut stored = ManagedVec::new(pool);
+    stored.reserve_total(triangles.len())?;
+    for &[a, b, c] in triangles {
+        work.pay(1)?;
+        let coordinate =
+            |[x, y]: [f64; 2]| -> Result<Point> { Ok([Q::from_f64(x)?, Q::from_f64(y)?]) };
+        stored.push([coordinate(a)?, coordinate(b)?, coordinate(c)?])?;
+    }
+    let mut contours = ManagedVec::<&[Point]>::new(pool);
+    contours.reserve_total(stored.len())?;
+    for triangle in stored.iter() {
+        work.pay(1)?;
+        contours.push(&triangle[..])?;
+    }
+    raster(
+        &contours,
+        FillRule::NonZero,
+        Settings {
+            work: work.left,
+            ..settings
+        },
+        pool,
+        cancel,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    use super::{
+        AtomicBool, BufferPool, Error, FillRule, Point, Q, Sampling, Settings, raster, triangles,
+    };
+    use crate::buffers::ManagedVec;
+
+    fn p(x: i128, y: i128) -> Point {
+        [Q::new(x, 1).expect("整數 x"), Q::new(y, 1).expect("整數 y")]
+    }
+
+    fn settings(width: usize, height: usize, sampling: Sampling) -> Settings {
+        Settings {
+            width,
+            height,
+            sampling,
+            edges: 64,
+            levels: 64,
+            work: 24_000,
+        }
+    }
+
+    #[test]
+    fn nested_contours_respect_both_fill_rules() {
+        let pool = BufferPool::new(1 << 18);
+        let cancel = AtomicBool::new(false);
+        let outer = [p(0, 0), p(4, 0), p(4, 4), p(0, 4)];
+        let mut inner = [p(1, 1), p(3, 1), p(3, 3), p(1, 3)];
+        for sample in [Sampling::Area, Sampling::Center] {
+            for (rule, count) in [(FillRule::NonZero, 16), (FillRule::EvenOdd, 12)] {
+                let out = raster(
+                    &[&outer, &inner],
+                    rule,
+                    settings(4, 4, sample),
+                    &pool,
+                    &cancel,
+                )
+                .expect("兩個同向閉合輪廓");
+                assert_eq!(
+                    out.iter().map(|&alpha| usize::from(alpha)).sum::<usize>(),
+                    255 * count
+                );
+            }
+        }
+        inner.reverse();
+        let out = raster(
+            &[&outer, &inner],
+            FillRule::NonZero,
+            settings(4, 4, Sampling::Area),
+            &pool,
+            &cancel,
+        )
+        .expect("反向內輪廓");
+        assert_eq!(
+            &out[..],
+            &[
+                255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255
+            ]
+        );
+    }
+
+    #[test]
+    fn crossings_and_exact_quantization_are_integrated() {
+        let pool = BufferPool::new(1 << 18);
+        let cancel = AtomicBool::new(false);
+        let bow = [p(0, 0), p(1, 1), p(0, 1), p(1, 0)];
+        let triangle = [p(0, 0), p(3, 1), p(0, 1)];
+        for (contour, alpha) in [(&bow[..], 128), (&triangle[..], 213)] {
+            for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+                let out = raster(
+                    &[contour],
+                    rule,
+                    settings(1, 1, Sampling::Area),
+                    &pool,
+                    &cancel,
+                )
+                .expect("解析直邊面積");
+                assert_eq!(&out[..], &[alpha]);
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_positive_triangles_only_contribute_once() {
+        let pool = BufferPool::new(1 << 18);
+        let cancel = AtomicBool::new(false);
+        let a = [[0., 0.], [1., 0.], [0., 1.]];
+        let b = [[1., 0.], [1., 1.], [0., 1.]];
+        let out = triangles(&[a, b, a], settings(1, 1, Sampling::Area), &pool, &cancel)
+            .expect("重疊同繞向三角形");
+        assert_eq!(&out[..], &[255]);
+    }
+
+    #[test]
+    fn representative_straight_edge_page_has_bounded_residency() {
+        let pool = BufferPool::new(256 << 20);
+        let cancel = AtomicBool::new(false);
+        let polygon = [p(0, 0), p(128, 128), p(0, 128)];
+        let start = std::time::Instant::now();
+        let result = raster(
+            &[&polygon],
+            FillRule::NonZero,
+            Settings {
+                work: 200_000,
+                levels: 8,
+                ..settings(128, 128, Sampling::Area)
+            },
+            &pool,
+            &cancel,
+        )
+        .expect("解析三角形");
+        let elapsed = start.elapsed();
+        let opaque = 255 * (128 * 127 / 2);
+        let partial = 128 * 128;
+        assert_eq!(
+            result.iter().map(|&v| usize::from(v)).sum::<usize>(),
+            opaque + partial
+        );
+        assert_eq!(pool.usage().live, 128 * 128);
+        let peak = pool.usage().peak;
+        drop(result);
+        assert_eq!(pool.usage().live, 0);
+        println!(
+            "128x128 triangle peak={peak} elapsed_us={}",
+            elapsed.as_micros()
+        );
+    }
+
+    #[test]
+    fn pool_work_and_cancel_do_not_commit_canvas() {
+        let pool = BufferPool::new(1024);
+        let cancel = AtomicBool::new(false);
+        let mut held = ManagedVec::new(&pool);
+        held.resize(512, 7u8).expect("其他存活緩衝區");
+        let rectangle = [p(0, 0), p(2, 0), p(2, 2), p(0, 2)];
+        let limits = settings(2, 2, Sampling::Area);
+        assert!(matches!(
+            raster(&[&rectangle], FillRule::NonZero, limits, &pool, &cancel),
+            Err(Error::Limit)
+        ));
+        assert_eq!(pool.usage().live, 512);
+        assert!(held.iter().all(|&n| n == 7));
+        drop(held);
+        assert_eq!(pool.usage().live, 0);
+        let pool = BufferPool::new(1 << 18);
+        assert!(matches!(
+            raster(
+                &[&rectangle],
+                FillRule::NonZero,
+                Settings { work: 12, ..limits },
+                &pool,
+                &cancel
+            ),
+            Err(Error::Limit)
+        ));
+        assert_eq!(pool.usage().live, 0);
+        cancel.store(true, AtomicOrdering::Relaxed);
+        assert!(matches!(
+            raster(&[&rectangle], FillRule::NonZero, limits, &pool, &cancel),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(pool.usage().live, 0);
+    }
+}

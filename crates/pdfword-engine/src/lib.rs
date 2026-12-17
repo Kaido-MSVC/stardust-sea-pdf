@@ -9,6 +9,10 @@ mod filters;
 mod font;
 pub mod image;
 mod jpeg;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "依序驗證私有渲染模組後接入整頁入口")
+)]
 mod render;
 pub mod syntax;
 

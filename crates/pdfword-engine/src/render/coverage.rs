@@ -1,0 +1,361 @@
+//! 以 checked 有理數積分線性區間。超過數值表示範圍時回傳限額。
+use std::cmp::Ordering;
+
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Rational {
+    num: i128,
+    den: i128,
+}
+
+impl Rational {
+    pub(super) const ZERO: Self = Self { num: 0, den: 1 };
+    pub(super) const ONE: Self = Self { num: 1, den: 1 };
+    pub(super) const HALF: Self = Self { num: 1, den: 2 };
+
+    pub(super) fn new(num: i128, den: i128) -> Result<Self> {
+        if den == 0 || num == i128::MIN || den == i128::MIN {
+            return Err(Error::Limit);
+        }
+        let divisor = gcd(num.abs(), den.abs());
+        if den < 0 {
+            Ok(Self {
+                num: -num / divisor,
+                den: -den / divisor,
+            })
+        } else {
+            Ok(Self {
+                num: num / divisor,
+                den: den / divisor,
+            })
+        }
+    }
+
+    pub(super) fn from_usize(n: usize) -> Result<Self> {
+        Ok(Self {
+            num: i128::try_from(n).map_err(|_| Error::Limit)?,
+            den: 1,
+        })
+    }
+
+    /// 逐位元組解讀 binary64 座標。超出本表示式時拒絕，
+    /// 避免自動將輪廓降成固定網格。
+    pub(super) fn from_f64(value: f64) -> Result<Self> {
+        if !value.is_finite() {
+            return Err(Error::InvalidGeometry);
+        }
+        if value == 0. {
+            return Ok(Self::ZERO);
+        }
+        let bits = value.to_bits();
+        let exponent = i32::try_from((bits >> 52) & 0x7ff).map_err(|_| Error::Limit)?;
+        let fraction = bits & ((1u64 << 52) - 1);
+        let mantissa = if exponent == 0 {
+            fraction
+        } else {
+            fraction | (1u64 << 52)
+        };
+        let zeros = mantissa.trailing_zeros();
+        let mantissa = i128::from(mantissa >> zeros);
+        let sign = if value.is_sign_negative() {
+            -mantissa
+        } else {
+            mantissa
+        };
+        let power = exponent.max(1) - 1075 + i32::try_from(zeros).map_err(|_| Error::Limit)?;
+        let factor = 1i128
+            .checked_shl(power.unsigned_abs())
+            .filter(|v| *v > 0)
+            .ok_or(Error::Limit)?;
+        if power < 0 {
+            Self::new(sign, factor)
+        } else {
+            Self::new(checked_mul(sign, factor)?, 1)
+        }
+    }
+
+    pub(super) fn pixel_bounds(self) -> Result<[i128; 2]> {
+        let floor = self.num.div_euclid(self.den);
+        let ceil = floor
+            .checked_add(i128::from(self.num.rem_euclid(self.den) != 0))
+            .ok_or(Error::Limit)?;
+        Ok([floor, ceil])
+    }
+
+    fn scaled(self, rhs: Self) -> Result<(i128, i128, i128)> {
+        let g = gcd(self.den, rhs.den);
+        let left = checked_mul(self.num, rhs.den / g)?;
+        let right = checked_mul(rhs.num, self.den / g)?;
+        Ok((left, right, g))
+    }
+
+    pub(super) fn add(self, rhs: Self) -> Result<Self> {
+        let (a, b, g) = self.scaled(rhs)?;
+        let sum = a.checked_add(b).ok_or(Error::Limit)?;
+        let reduce = gcd(sum.checked_abs().ok_or(Error::Limit)?, g);
+        Self::new(sum / reduce, checked_mul(self.den / reduce, rhs.den / g)?)
+    }
+
+    pub(super) fn sub(self, rhs: Self) -> Result<Self> {
+        self.add(Self {
+            num: -rhs.num,
+            den: rhs.den,
+        })
+    }
+
+    pub(super) fn mul(self, rhs: Self) -> Result<Self> {
+        let left = gcd(self.num.abs(), rhs.den);
+        let right = gcd(rhs.num.abs(), self.den);
+        Self::new(
+            checked_mul(self.num / left, rhs.num / right)?,
+            checked_mul(self.den / right, rhs.den / left)?,
+        )
+    }
+
+    pub(super) fn div(self, rhs: Self) -> Result<Self> {
+        self.mul(Self::new(rhs.den, rhs.num)?)
+    }
+
+    pub(super) fn compare(self, rhs: Self) -> Result<Ordering> {
+        let (a, b, _) = self.scaled(rhs)?;
+        Ok(a.cmp(&b))
+    }
+
+    pub(super) fn sign(self) -> Ordering {
+        self.num.cmp(&0)
+    }
+
+    pub(super) fn midpoint(self, rhs: Self) -> Result<Self> {
+        self.add(rhs)?.mul(Self::HALF)
+    }
+
+    /// 草案的單次半階向上量化，以整數運算保留精確分界。
+    pub(super) fn alpha(self) -> Result<u8> {
+        if self.num < 0 || self.num > self.den {
+            return Err(Error::InvalidGeometry);
+        }
+        // 負值已在前面排除，整數除法等同 floor。
+        let v = self.mul(Self::new(255, 1)?)?.add(Self::HALF)?;
+        u8::try_from(v.num / v.den).map_err(|_| Error::InvalidGeometry)
+    }
+}
+
+fn gcd(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn checked_mul(a: i128, b: i128) -> Result<i128> {
+    a.checked_mul(b).ok_or(Error::Limit)
+}
+
+/// 高度為 1 的線性正部積分，交點恰為有理數。
+fn positive(a: Rational, b: Rational) -> Result<Rational> {
+    if a.sign() != Ordering::Less && b.sign() != Ordering::Less {
+        a.midpoint(b)
+    } else if a.sign() != Ordering::Greater && b.sign() != Ordering::Greater {
+        Ok(Rational::ZERO)
+    } else {
+        let (top, bottom) = if a.sign() == Ordering::Greater {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        // 僅正部的小三角形，先縮約比例避免直接將分子平方。
+        top.div(top.sub(bottom)?)?.mul(top)?.mul(Rational::HALF)
+    }
+}
+
+fn clamped(a: Rational, b: Rational) -> Result<Rational> {
+    positive(a, b)?.sub(positive(a.sub(Rational::ONE)?, b.sub(Rational::ONE)?)?)
+}
+
+/// 以區間量化時，區間內每個值必須落在同一個位元組。
+pub(super) fn alpha_interval([low, high]: [Rational; 2]) -> Result<u8> {
+    if low.compare(high)? == Ordering::Greater {
+        return Err(Error::InvalidGeometry);
+    }
+    let a = low.alpha()?;
+    let b = high.alpha()?;
+    if a == b { Ok(a) } else { Err(Error::Limit) }
+}
+
+type Knot = [Rational; 2];
+
+fn split([a, b, c, d]: [Knot; 4]) -> Result<[[Knot; 4]; 2]> {
+    let mid =
+        |a: Knot, b: Knot| -> Result<Knot> { Ok([a[0].midpoint(b[0])?, a[1].midpoint(b[1])?]) };
+    let ab = mid(a, b)?;
+    let bc = mid(b, c)?;
+    let cd = mid(c, d)?;
+    let left = mid(ab, bc)?;
+    let right = mid(bc, cd)?;
+    let center = mid(left, right)?;
+    Ok([[a, ab, left, center], [center, right, cd, d]])
+}
+
+fn integral(points: [Knot; 4]) -> Result<Rational> {
+    // y(t) 為三次，x'(t) 為二次。Bernstein 基底相乘後的
+    // 積分是 C(3,i)*C(2,j)/(6*C(5,i+j))，導數另乘 3。
+    let choose_three = [1, 3, 3, 1];
+    let choose_two = [1, 2, 1];
+    let choose_five = [1, 5, 10, 10, 5, 1];
+    let mut integral = Rational::ZERO;
+    for (i, point) in points.iter().enumerate() {
+        for (j, pair) in points.windows(2).enumerate() {
+            let weight = Rational::new(choose_three[i] * choose_two[j], 2 * choose_five[i + j])?;
+            integral = integral.add(weight.mul(point[1])?.mul(pair[1][0].sub(pair[0][0])?)?)?;
+        }
+    }
+    Ok(integral)
+}
+
+struct CurveWork<'a> {
+    remaining: usize,
+    cancel: &'a std::sync::atomic::AtomicBool,
+}
+
+impl CurveWork<'_> {
+    fn bounds(&mut self, points: [Knot; 4], depth: u8) -> Result<[Rational; 2]> {
+        crate::syntax::object::cancelled(self.cancel)?;
+        self.remaining = self.remaining.checked_sub(1).ok_or(Error::Limit)?;
+        let width = points[3][0].sub(points[0][0])?;
+        let mut low = points[0][1];
+        let mut high = low;
+        for [_, y] in points {
+            if y.compare(low)? == Ordering::Less {
+                low = y;
+            }
+            if y.compare(high)? == Ordering::Greater {
+                high = y;
+            }
+        }
+        if high.sign() != Ordering::Greater {
+            return Ok([Rational::ZERO; 2]);
+        }
+        if low.compare(Rational::ONE)? != Ordering::Less {
+            return Ok([width; 2]);
+        }
+        if low.sign() != Ordering::Less && high.compare(Rational::ONE)? != Ordering::Greater {
+            return Ok([integral(points)?; 2]);
+        }
+        if depth == 0 {
+            let low = if low.sign() == Ordering::Less {
+                Rational::ZERO
+            } else {
+                low
+            };
+            let high = if high.compare(Rational::ONE)? == Ordering::Greater {
+                Rational::ONE
+            } else {
+                high
+            };
+            return Ok([low.mul(width)?, high.mul(width)?]);
+        }
+        let [left, right] = split(points)?;
+        let a = self.bounds(left, depth - 1)?;
+        let b = self.bounds(right, depth - 1)?;
+        Ok([a[0].add(b[0])?, a[1].add(b[1])?])
+    }
+}
+
+/// 單像素內 x 單調的參數三次曲線。由 y=0 起積分，並裁至 1。
+/// 每輪僅細分跨裁切線的部分，所有輪次共用同一工作計數。
+pub(super) fn curve_alpha(
+    points: [Knot; 4],
+    depth: u8,
+    work: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<u8> {
+    if depth > 24 || points[0][0] != Rational::ZERO || points[3][0] != Rational::ONE {
+        return Err(Error::Limit);
+    }
+    for pair in points.windows(2) {
+        if pair[0][0].compare(pair[1][0])? == Ordering::Greater {
+            return Err(Error::InvalidGeometry);
+        }
+    }
+    let mut budget = CurveWork {
+        remaining: work,
+        cancel,
+    };
+    for level in 0..=depth {
+        let bounds = budget.bounds(points, level)?;
+        match alpha_interval(bounds) {
+            Err(Error::Limit) if level < depth => {}
+            result => return result,
+        }
+    }
+    Err(Error::Limit)
+}
+
+/// 將同一子列上的左右邊線積分至一個像素。
+pub(super) fn pixel(
+    left: [Rational; 2],
+    right: [Rational; 2],
+    x: Rational,
+    height: Rational,
+) -> Result<Rational> {
+    let left = clamped(left[0].sub(x)?, left[1].sub(x)?)?;
+    let right = clamped(right[0].sub(x)?, right[1].sub(x)?)?;
+    right.sub(left)?.mul(height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rational as Q, alpha_interval, curve_alpha, pixel};
+    use crate::Error;
+
+    #[test]
+    fn rational_affine_area_at_the_alpha_boundary() {
+        let one = Q::ONE;
+        let zero = Q::ZERO;
+        let three = Q::new(3, 1).expect("三");
+        let area = pixel([zero; 2], [zero, three], zero, one).expect("裁切斜線");
+        assert_eq!(area, Q::new(5, 6).expect("解析面積"));
+        assert_eq!(area.alpha(), Ok(213));
+        for (numerator, expected) in [(4999, 127), (5000, 128), (5001, 128)] {
+            assert_eq!(Q::new(numerator, 10000).and_then(Q::alpha), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn cubic_integral_and_clipped_curve_terminate_with_evidence() {
+        use std::sync::atomic::AtomicBool;
+        let fraction = |a, b| Q::new(a, b).expect("測例有理數");
+        let cancel = AtomicBool::new(false);
+        // x=t, y=3t(1-t)，解析面積 1/2，恰落在半階。
+        let curve = [
+            [Q::ZERO, Q::ZERO],
+            [fraction(1, 3), Q::ONE],
+            [fraction(2, 3), Q::ONE],
+            [Q::ONE, Q::ZERO],
+        ];
+        assert_eq!(curve_alpha(curve, 12, 256, &cancel), Ok(128));
+        // x=t, y=2t^3。被 y=1 裁切後面積為 1-3/(4*cbrt(2))。
+        let clipped = [
+            [Q::ZERO, Q::ZERO],
+            [fraction(1, 3), Q::ZERO],
+            [fraction(2, 3), Q::ZERO],
+            [Q::ONE, fraction(2, 1)],
+        ];
+        assert_eq!(curve_alpha(clipped, 0, 256, &cancel), Err(Error::Limit));
+        assert_eq!(curve_alpha(clipped, 18, 4096, &cancel), Ok(103));
+        assert_eq!(curve_alpha(clipped, 18, 1, &cancel), Err(Error::Limit));
+        assert_eq!(
+            alpha_interval([fraction(4999, 10000), fraction(5001, 10000)]),
+            Err(Error::Limit)
+        );
+    }
+
+    #[test]
+    fn overflow_is_reported_and_reducible_products_work() {
+        assert_eq!(Q::new(i128::MIN, 1), Err(Error::Limit));
+        let huge = Q::new(i128::MAX, 1).expect("最大值");
+        assert_eq!(huge.add(Q::ONE), Err(Error::Limit));
+        assert_eq!(huge.mul(Q::new(1, i128::MAX).expect("倒數")), Ok(Q::ONE));
+    }
+}
