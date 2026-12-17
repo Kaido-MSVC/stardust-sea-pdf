@@ -1,0 +1,25 @@
+Ubuntu 24.04.5 LTS
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+host: x86_64-unknown-linux-gnu
+P3_PROBE_START=raster
+5ffc188cebc691bf1536cdfbb340523e7fb45354c18d5402e491b8434ca655e1  /mnt/p3/Cargo.lock
+5ffc188cebc691bf1536cdfbb340523e7fb45354c18d5402e491b8434ca655e1  Cargo.lock
+18d1c3b59380fe1aa646d9da862b98a2aeae539babccd3f7015a1df4fca17f28  Cargo.toml
+a19cca68b293b01b4a96ff2eaefeef8d191fa9fbffad886b96f9aa01ea8a0f64  probe.rs
+b8a50af948a5495eed02c3fa50e08255ddee1ac349f7c81774583f94a9130ab4  pool.rs
+Cargo.lock: OK
+Cargo.toml: OK
+probe.rs: OK
+pool.rs: OK
+    Finished `release` profile [optimized] target(s) in 6.05s
+PASS-lint
+    Finished `release` profile [optimized] target(s) in 9.49s
+dash reject=3 cancel=26 base=4096 peak=5320
+on=128/16 extension=0/16 area=16 alpha=4080
+on=32/16 extension=0/16 area=8 alpha=2040
+on=8/16 extension=0/16 area=8 alpha=2048
+on=128/16 extension=16/16 area=20 alpha=5100
+PASS-H quad=8 cusp=8 miter=12 bevel=732/64 winding=16 parity=12 live=0
+P3_PROBE_RESULT=raster:0
+P3_PROBE_EXIT=0
+[  438.920485] reboot: Power down

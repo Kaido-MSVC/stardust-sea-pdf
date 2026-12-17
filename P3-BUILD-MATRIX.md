@@ -1,5 +1,16 @@
 # P3-0 建置與執行矩陣
 
+## ADR-007　零第三方相依的固定圖形原型
+
+基準 5c4bee9。[重現與範圍](scripts/p3-review/raster-h/README.md)。沿用審查套件格式及產品 buffers.rs，Rust 2024。兩平台均實際執行 cargo run --release --locked --offline，rustc 1.85.0 (4d91de4e4)。[驗證腳本](scripts/p3-review/raster-h/verify.ps1) 核對 Cargo.lock、Cargo.toml、probe.rs、pool.rs 四份 SHA-256 與六列結果，全部一致。
+
+| 環境 | 實際結果 |
+|---|---|
+| [Windows x64 MSVC](scripts/p3-review/raster-h/windows.txt) | 1.85.0 Release 測試 1/1 與執行通過。rustfmt 與全目標全功能 Clippy -D warnings 使用既有 stable |
+| [Ubuntu 24.04.5 x64](scripts/p3-review/raster-h/ubuntu.txt) | P2 QEMU TCG snapshot、無網卡、客體 1.85.0 rustfmt、Clippy -D warnings 及 Release 執行通過。P3_PROBE_EXIT=0，正常關機 |
+
+兩平台二次曲線 8 段、折返面積 8、斜接 12、非零／奇偶 16／12。共用池基準 4,096、峰值 5,320 bytes，峰值少一拒絕，最後 0。短虛線 3 次配置前拒絕、26 次取消。固定點取樣削角偏差 −1/16 px²，正式像素 NO-GO。未模擬系統 OOM。沿用 [C 實檔資料](scripts/p3-review/raster-c/live.txt) 的六份十頁同池基準最高 3,073,728、與舊樣例同存最高 3,175,216 bytes，本次未重新跑真實文件或完整工作區。
+
 ## ADR-006　C1 / C2 鎖定組與實測
 
 接續 63d8885。依[重現程序](scripts/p3-review/raster-c/README.md)在 target 暫存，完整 [Cargo.lock](scripts/p3-review/raster-c/Cargo.lock) 及 [雙目標相依、功能、授權與原生檔清單](scripts/p3-review/raster-c/inventory.csv) 隨附。只使用既有編譯快取和 QEMU 離線環境。原型 Rust Edition 2024。新鎖定組的 28 個 Registry 套件於驗收前備妥，沒有修改產品鎖定檔。

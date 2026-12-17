@@ -1,0 +1,4 @@
+* text eol=lf
+# 保留雙平台實測輸入的原始位元組，避免改變 SHA-256。
+Cargo.toml.in -text whitespace=cr-at-eol
+probe.rs -text whitespace=cr-at-eol

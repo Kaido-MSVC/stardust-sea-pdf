@@ -1,0 +1,31 @@
+5ffc188cebc691bf1536cdfbb340523e7fb45354c18d5402e491b8434ca655e1  Cargo.lock
+18d1c3b59380fe1aa646d9da862b98a2aeae539babccd3f7015a1df4fca17f28  Cargo.toml
+a19cca68b293b01b4a96ff2eaefeef8d191fa9fbffad886b96f9aa01ea8a0f64  probe.rs
+b8a50af948a5495eed02c3fa50e08255ddee1ac349f7c81774583f94a9130ab4  pool.rs
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+binary: rustc
+commit-hash: 4d91de4e48198da2e33413efdcd9cd2cc0c46688
+commit-date: 2025-02-17
+host: x86_64-pc-windows-msvc
+release: 1.85.0
+LLVM version: 19.1.7
+    Checking p3-probe v0.0.0 (target/raster-h)
+    Finished `release` profile [optimized] target(s) in 0.32s
+   Compiling p3-probe v0.0.0 (target/raster-h)
+    Finished `release` profile [optimized] target(s) in 0.99s
+     Running unittests probe.rs (target\release\deps\probe-aeab9b247f9d2849.exe)
+
+running 1 test
+test fixed_cases ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling p3-probe v0.0.0 (target/raster-h)
+    Finished `release` profile [optimized] target(s) in 0.77s
+     Running `target\release\probe.exe`
+dash reject=3 cancel=26 base=4096 peak=5320
+on=128/16 extension=0/16 area=16 alpha=4080
+on=32/16 extension=0/16 area=8 alpha=2040
+on=8/16 extension=0/16 area=8 alpha=2048
+on=128/16 extension=16/16 area=20 alpha=5100
+PASS-H quad=8 cusp=8 miter=12 bevel=732/64 winding=16 parity=12 live=0
