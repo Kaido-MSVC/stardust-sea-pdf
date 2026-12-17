@@ -63,6 +63,22 @@ def chord_bound(controls, depth):
     return max(chord_bound(a, depth - 1), chord_bound(b, depth - 1))
 
 
+def affine_coverage(start, end):
+    """精確積分 clamp(a+(b-a)x,0,1)，切開兩條裁切線的交點。"""
+    slope = end - start
+    breaks = [F(0), F(1)]
+    if slope:
+        breaks.extend(t for bound in (0, 1)
+                      if 0 < (t := (bound - start) / slope) < 1)
+    breaks.sort()
+
+    def height(t):
+        return min(F(1), max(F(0), start + slope * t))
+
+    return sum(((height(left) + height(right)) * (right - left) / 2
+                for left, right in zip(breaks, breaks[1:])), F(0))
+
+
 def q8(value):
     return int(255 * max(F(0), min(F(1), value)) + F(1, 2))
 
@@ -99,10 +115,23 @@ def main():
         lo, hi, nodes = bound_graph((F(-1, 2), F(3, 2)), depth)
         assert lo <= F(1, 2) <= hi
         print(f"line depth={depth} width={hi-lo} nodes={nodes} q={q8(lo)}..{q8(hi)}")
-    # 非二進位交點 x=1/3。解析積分為 5/6，分別驗證收斂和量化。
+    # 非二進位交點 x=1/3。解析積分為 5/6，剖分區間跨量化分界。
     lo, hi, nodes = bound_graph((F(0), F(3)), 12)
     assert lo <= F(5, 6) <= hi and hi - lo <= F(1, 4096)
     print(f"crossing width={hi-lo} nodes={nodes} q={q8(lo)}..{q8(hi)}")
+    # 精確值在量化分界時，繼續收斂未必能使區間落在同一階。
+    exact = affine_coverage(F(0), F(3))
+    assert exact == F(5, 6) and q8(exact) == 213
+    # 與獨立的凸多邊形裁切及鞋帶公式交叉比對多種斜率、截距及正反方向。
+    comparisons = 0
+    unit = polygon((0, 0), (1, 0), (1, 1), (0, 1))
+    for a in range(-9, 10):
+        for b in range(-9, 10):
+            left, right = F(a, 3), F(b, 3)
+            under = polygon((0, -4), (1, -4), (1, right), (0, left))
+            assert affine_coverage(left, right) == area(intersect(unit, under))
+            comparisons += 1
+    print(f"exact affine area={exact} q={q8(exact)} polygon_comparisons={comparisons}")
     # y=4x(1-x)，解析積分 2/3，葉片偏差隨剖分每級縮成 1/4。
     controls = (F(0), F(2), F(0))
     lo, hi, _ = bound_graph(controls, 8)

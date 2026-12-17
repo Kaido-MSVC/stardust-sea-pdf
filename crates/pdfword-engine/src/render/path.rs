@@ -11,7 +11,10 @@ type Point = [f64; 2];
 pub(super) enum Piece {
     Move(Point),
     Line(Point),
-    CurveLeaf { end: Point, length: [f64; 2] },
+    CurveLeaf {
+        controls: [Point; 4],
+        length: [f64; 2],
+    },
     Close,
 }
 
@@ -57,29 +60,16 @@ impl<F: FnMut(Piece) -> Result<()>> Flatten<'_, F> {
         if first_error.max(second_error) <= self.limits.tolerance && upper - lower <= length_budget
         {
             return (self.sink)(Piece::CurveLeaf {
-                end,
+                controls: points,
                 length: [lower, upper],
             });
         }
         if depth == self.limits.depth {
             return Err(Error::Limit);
         }
-        let leading = midpoint(start, first);
-        let middle = midpoint(first, second);
-        let trailing = midpoint(second, end);
-        let left = midpoint(leading, middle);
-        let right = midpoint(middle, trailing);
-        let split = midpoint(left, right);
-        self.cubic(
-            [start, leading, left, split],
-            depth + 1,
-            length_budget * 0.5,
-        )?;
-        self.cubic(
-            [split, right, trailing, end],
-            depth + 1,
-            length_budget * 0.5,
-        )
+        let [left, right] = split_cubic(points, 0.5);
+        self.cubic(left, depth + 1, length_budget * 0.5)?;
+        self.cubic(right, depth + 1, length_budget * 0.5)
     }
 }
 
@@ -87,8 +77,16 @@ fn distance(a: Point, b: Point) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
-fn midpoint(a: Point, b: Point) -> Point {
-    [a[0] * 0.5 + b[0] * 0.5, a[1] * 0.5 + b[1] * 0.5]
+/// de Casteljau 分割也供描邊的弧長反解重用。
+pub(super) fn split_cubic([start, first, second, end]: [Point; 4], t: f64) -> [[Point; 4]; 2] {
+    let lerp = |p: Point, q: Point| [p[0] * (1. - t) + q[0] * t, p[1] * (1. - t) + q[1] * t];
+    let leading = lerp(start, first);
+    let middle = lerp(first, second);
+    let trailing = lerp(second, end);
+    let left = lerp(leading, middle);
+    let right = lerp(middle, trailing);
+    let split = lerp(left, right);
+    [[start, leading, left, split], [split, right, trailing, end]]
 }
 
 /// 逐段交付。收到錯誤時，呼叫端須丟棄已交付的暫存。
@@ -194,7 +192,11 @@ mod tests {
         let mut previous = [0., 0.];
         let (mut lower, mut upper) = (0., 0.);
         for piece in &points[1..points.len() - 1] {
-            let Piece::CurveLeaf { end: p, length } = *piece else {
+            let Piece::CurveLeaf {
+                controls: [_, _, _, p],
+                length,
+            } = *piece
+            else {
                 panic!("每個葉片是直線")
             };
             let t = p[0] / 3.;

@@ -1,4 +1,9 @@
 //! 描邊的虛線相位。以呼叫端確認的使用者空間弧長為輸入。
+mod arc;
+mod outline;
+mod runs;
+mod scene;
+
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
@@ -10,6 +15,7 @@ pub(super) struct Dash<'a> {
     pattern: &'a [f64],
     index: usize,
     count: usize,
+    item: usize,
     remaining: f64,
     work: usize,
     cancel: &'a AtomicBool,
@@ -33,6 +39,7 @@ impl<'a> Dash<'a> {
             pattern,
             index: 0,
             count,
+            item: 0,
             remaining: pattern[0],
             work,
             cancel,
@@ -78,16 +85,22 @@ impl<'a> Dash<'a> {
     fn advance(&mut self) -> Result<()> {
         self.index = self.index.checked_add(1).ok_or(Error::Limit)? % self.count;
         self.remaining = self.pattern[self.index % self.pattern.len()];
+        self.item = self.item.checked_add(1).ok_or(Error::Limit)?;
         Ok(())
     }
 
     /// 交付線段局部的開啟區間。零長的開啟段交給端帽處理。
     /// 邊界恰位在終點時，零長項留給下一段或子路徑收尾。
     /// 任一錯誤後由呼叫端捨棄整條子路徑的暫存與此游標。
-    pub(super) fn spans(
+    #[cfg(test)]
+    fn spans(&mut self, length: f64, mut emit: impl FnMut(Range<f64>) -> Result<()>) -> Result<()> {
+        self.walk(length, |_, span| emit(span))
+    }
+
+    fn walk(
         &mut self,
         length: f64,
-        mut emit: impl FnMut(Range<f64>) -> Result<()>,
+        mut emit: impl FnMut(usize, Range<f64>) -> Result<()>,
     ) -> Result<()> {
         cancelled(self.cancel)?;
         if !length.is_finite() || length < 0. {
@@ -107,7 +120,7 @@ impl<'a> Dash<'a> {
                 return Err(Error::InvalidGeometry);
             }
             if self.index % 2 == 0 {
-                emit(offset..next)?;
+                emit(self.item, offset..next)?;
             }
             offset = next;
             if taken >= self.remaining {
@@ -119,6 +132,17 @@ impl<'a> Dash<'a> {
                 }
                 self.remaining = remaining;
             }
+        }
+        cancelled(self.cancel)
+    }
+
+    fn finish(&mut self, mut dot: impl FnMut() -> Result<()>) -> Result<()> {
+        while self.remaining == 0. {
+            self.tick()?;
+            if self.index % 2 == 0 {
+                dot()?;
+            }
+            self.advance()?;
         }
         cancelled(self.cancel)
     }
