@@ -280,6 +280,46 @@ pub(crate) fn page(
     page_with_failure(scene, settings, pool, cancel).map_err(|failure| failure.code)
 }
 
+#[cfg(test)]
+pub(crate) fn inspect_glyph_fill(
+    scene: &Scene,
+    index: usize,
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<(ManagedVec<u8>, Matrix)> {
+    let Some(Event::Text(text)) = scene.events.get(index) else {
+        return Err(Error::InvalidGeometry);
+    };
+    if !matches!(text.mode, 0 | 2 | 4 | 6) || text.clip_id.is_some() {
+        return Err(Error::Unsupported);
+    }
+    let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
+    let map = device(scene.geometry, settings.width, settings.height)?;
+    let target = Target {
+        scene,
+        clip: Clip {
+            rect: text.clip,
+            node: text.clip_id,
+        },
+        map,
+        settings: scan::Settings {
+            width: settings.width,
+            height: settings.height,
+            edges: settings.edges,
+            levels: settings.levels,
+            work: settings.per_paint,
+            sampling: scan::Sampling::Area,
+        },
+        pool,
+        cancel,
+    };
+    let coverage = clip::path_mask(&target, outline.segments(), FillRule::NonZero, |p| {
+        text.glyph_transform.point(p)
+    })?;
+    Ok((coverage, map))
+}
+
 pub(crate) fn page_with_failure(
     scene: &Scene,
     settings: Settings,

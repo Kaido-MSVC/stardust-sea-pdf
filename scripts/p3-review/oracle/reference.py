@@ -191,6 +191,11 @@ def main():
             print(f"{name} depth={depth} width={width} nodes={nodes} "
                   f"q={q8(lo)}..{q8(hi)} elapsed_ms={(perf_counter()-start)*1000:.3f}")
         assert width <= F(1, 4096) and q8(lo) == alpha == q8(hi)
+    # 兩條三次曲線 x³、(1−x)³ 在 x=1/2 相交。
+    lo, hi, nodes = graph_intersection((0, 0, 0, 1), (1, -3, 3, -1), 12)
+    assert lo <= F(1, 32) <= hi and hi - lo <= F(1, 4096)
+    assert q8(lo) == q8(hi) == 8
+    print(f"cubic-curve depth=12 width={hi-lo} nodes={nodes} q=8..8")
     # 直接比較閾值是不充分的。區間跨過量化分界仍需裁決。
     low, high = F(1, 2) - F(1, 16384), F(1, 2) + F(1, 16384)
     assert high - low < F(1, 4096) and (q8(low), q8(high)) == (127, 128)

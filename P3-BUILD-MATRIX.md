@@ -1,5 +1,16 @@
 # P3-0 建置與執行矩陣
 
+## ADR-007　曲邊覆蓋檢查點
+
+| 環境／檢查 | 結果 |
+|---|---|
+| Windows x64 MSVC Rust 1.85.0 | `cargo +1.85.0 test --workspace --locked --offline` 通過 170 項。保留接續提交 161 項測試，加入曲邊、精化失敗、池、取消、垂直 TrueType、CFF、Type 3 與描邊法向回歸 |
+| Windows stable 格式及靜態檢查 | fmt、工作區嚴格 Clippy 及本次變更範圍台灣繁體中文 `zhtw-guard` default 檢查通過。沿用既有 stable 工具元件，JPEG 路徑相依保留既有 9 則警告 |
+| Windows 1.85.0 Release | 六檔十頁 Scene 10/10、整頁輸出 0/10；逐頁資料及字形遮罩 SHA-256 見 [實檔阻塞清冊](P3-REPLAY-INVENTORY.md) |
+| 獨立參考 | 5/6 px² → A8 213、361 組直線比對、短虛線、削角、曲邊與直邊／曲邊的交集及首個實檔字形覆蓋通過 |
+| P2 正式保留證據 | 108/108 個檔案大小及 SHA-256 與 manifest 相符 |
+| Windows stable／Ubuntu 完整產品回歸 | 等待十頁完整交付和必要功能驗收 |
+
 ## ADR-007　實檔阻塞修正檢查點
 
 | 環境／檢查 | 實際結果 |

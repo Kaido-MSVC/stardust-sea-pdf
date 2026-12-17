@@ -2,6 +2,8 @@
 mod blend;
 mod clip;
 mod coverage;
+mod curve;
+mod interval;
 mod path;
 pub(crate) mod replay;
 mod sample;

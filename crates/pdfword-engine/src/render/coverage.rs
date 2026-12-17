@@ -83,6 +83,31 @@ impl Rational {
         Ok([floor, ceil])
     }
 
+    /// 轉換到二進位格位的向外界，保留原值所在的閉區間。
+    pub(super) fn grid(self, bits: u32) -> Result<[i64; 2]> {
+        let denominator = self.den.unsigned_abs();
+        let mut remainder = self.num.rem_euclid(self.den).unsigned_abs();
+        let mut value = self.num.div_euclid(self.den);
+        for _ in 0..bits {
+            remainder *= 2;
+            value = value.checked_mul(2).ok_or(Error::Limit)?;
+            if remainder >= denominator {
+                value += 1;
+                remainder -= denominator;
+            }
+        }
+        let low = i64::try_from(value).map_err(|_| Error::Limit)?;
+        Ok([
+            low,
+            low.checked_add(i64::from(remainder != 0))
+                .ok_or(Error::Limit)?,
+        ])
+    }
+
+    pub(super) fn ratio(self) -> [i128; 2] {
+        [self.num, self.den]
+    }
+
     fn scaled(self, rhs: Self) -> Result<(i128, i128, i128)> {
         let g = gcd(self.den, rhs.den);
         let left = checked_mul(self.num, rhs.den / g)?;

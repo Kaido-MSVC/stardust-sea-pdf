@@ -793,23 +793,26 @@ mod replay_tests {
         }
     }
 
-    #[test]
-    fn text_clip_applies_nonzero_to_combined_straight_glyph_subpaths() {
+    fn font_stream(font: &[u8], attributes: &str) -> String {
         use std::fmt::Write as _;
-
-        let font = include_bytes!("../tests/fixtures/p3-font/test.ttf");
         let mut program = format!(
-            "<< /Filter /ASCIIHexDecode /Length {} >>\nstream\n",
+            "<< {attributes} /Filter /ASCIIHexDecode /Length {} >>\nstream\n",
             font.len() * 2 + 1
         );
         for byte in font {
             write!(&mut program, "{byte:02X}").expect("合成字型");
         }
         program.push_str(">\nendstream");
+        program
+    }
+
+    #[test]
+    fn text_clip_applies_nonzero_to_combined_straight_glyph_subpaths() {
+        let font = include_bytes!("../tests/fixtures/p3-font/test.ttf");
         let objects = [
             "<< /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /DescendantFonts [6 0 R] >>".to_owned(),
             "<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /FontFile2 7 0 R >> >>".to_owned(),
-            program,
+            font_stream(font, ""),
         ];
         // 第二個 Tm 交換三角形底邊兩端，保留頂點，形狀相同而繞向相反。
         for (second, ink) in [("1 0 0 1 1 1", [255, 0, 0, 128]), ("-1 0 1 1 2 1", [0; 4])] {
@@ -835,6 +838,93 @@ mod replay_tests {
             drop(canvas);
             assert_eq!(pool.usage().live, baseline);
         }
+    }
+
+    #[test]
+    fn quadratic_truetype_outline_replays_with_vertical_displacement() {
+        let mut font = *include_bytes!("../tests/fixtures/p3-font/test.ttf");
+        assert_eq!(&font[12..16], b"glyf");
+        let address: [u8; 4] = font[20..24].try_into().expect("glyf 位址");
+        let glyph = usize::try_from(u32::from_be_bytes(address)).expect("合成字型位置");
+        // 合成 glyf 的第二點由 on-curve 改成 off-curve，GID 保持不變。
+        assert_eq!(font[glyph + 15], 51);
+        font[glyph + 15] = 50;
+        let objects = [
+            "<< /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-V /DescendantFonts [6 0 R] >>".to_owned(),
+            "<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /FontFile2 7 0 R >> /DW2 [0 -100] /W2 [1 [-100 0 0]] >>".to_owned(),
+            font_stream(&font, ""),
+        ];
+        let bytes = pdf_with_resources(
+            "1 0 0 rg BT /F 10 Tf 1 0 0 1 1 2 Tm <00010001> Tj ET",
+            0,
+            "/Font << /F 5 0 R >>",
+            &objects,
+        );
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("垂直文字 PDF");
+        let scene = doc.read_scene(0).expect("二次字形與垂直位移");
+        let pool = doc.resolver.pool();
+        let baseline = pool.usage().live;
+        let image = replay::page(&scene, settings(2, 2), &pool, &cancel).expect("垂直曲邊重放");
+        let mut pixels = Vec::new();
+        image
+            .rows(&pool, &cancel, |row| {
+                pixels.extend_from_slice(row);
+                Ok(())
+            })
+            .expect("交付垂直文字像素");
+        // 兩個字各在一個像素，二次曲線與斜弦的解析面積為 5/6−1/2。
+        assert_eq!(
+            pixels,
+            [[255, 0, 0, 85], [0; 4], [255, 0, 0, 85], [0; 4]].as_flattened()
+        );
+        drop(image);
+        assert_eq!(pool.usage().live, baseline);
+    }
+
+    #[test]
+    fn cff_cubic_charstring_replays_its_integrated_ink() {
+        let mut font = include_bytes!("../tests/fixtures/p3-font/cid.cff").to_vec();
+        let end = font.len();
+        assert_eq!(
+            &font[end - 14..],
+            [14, 14, 28, 1, 244, 139, 139, 21, 239, 139, 139, 239, 5, 14]
+        );
+        // 將合成 charstring 的相對直線換成 (0,0) 起筆的 rrcurveto，
+        // 控制點 (100,0)、(100,100)，終點 (0,100)。
+        font[end - 14] += 2;
+        font.truncate(end - 6);
+        font.extend_from_slice(&[239, 139, 139, 239, 39, 139, 8, 14]);
+        let objects = [
+            "<< /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /DescendantFonts [6 0 R] >>".to_owned(),
+            "<< /Subtype /CIDFontType0 /FontDescriptor << /FontFile3 7 0 R >> >>".to_owned(),
+            font_stream(&font, "/Subtype /CIDFontType0C"),
+        ];
+        let bytes = pdf_with_resources(
+            "0 0 1 rg BT /F 10 Tf 1 0 0 1 1 1 Tm <002A> Tj ET",
+            0,
+            "/Font << /F 5 0 R >>",
+            &objects,
+        );
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("CFF PDF");
+        let scene = doc.read_scene(0).expect("解析三次字形");
+        let pool = doc.resolver.pool();
+        let baseline = pool.usage().live;
+        let image = replay::page(&scene, settings(2, 2), &pool, &cancel).expect("CFF 曲線重放");
+        let mut rgba = Vec::new();
+        image
+            .rows(&pool, &cancel, |row| {
+                rgba.extend_from_slice(row);
+                Ok(())
+            })
+            .expect("交付 CFF 曲邊像素");
+        assert_eq!(
+            rgba,
+            [[0; 4], [0; 4], [0, 0, 255, 153], [0; 4]].as_flattened()
+        );
+        drop(image);
+        assert_eq!(pool.usage().live, baseline);
     }
 
     #[test]
@@ -887,7 +977,15 @@ mod replay_tests {
 
     #[test]
     fn late_render_failure_returns_scene_budget() {
-        let bytes = pdf("1 0 0 rg 1 1 1 1 re f 1 1 m 1 2 2 2 2 1 c h f", 0);
+        let bytes = pdf_with_resources(
+            "1 0 0 rg 1 1 1 1 re f BT /F 10 Tf <41> Tj ET",
+            0,
+            "/Font << /F 5 0 R >>",
+            &[
+                "<< /Subtype /TrueType /BaseFont /Unresolved /Encoding /WinAnsiEncoding >>"
+                    .to_owned(),
+            ],
+        );
         let cancel = AtomicBool::new(false);
         let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
         let scene = doc.read_scene(0).expect("Scene");
@@ -907,8 +1005,41 @@ mod replay_tests {
     }
 
     #[test]
-    #[ignore = "以 P3_PDF_FIXTURES 指定本機唯讀 PDF 目錄"]
-    fn real_document_replay_inventory() {
+    fn curved_type3_charproc_is_integrated_inside_a_pixel() {
+        // x=3t(1−t)、y=3t²−2t³，沿右側曲線的精確面積是 3/5。
+        let glyph = "1 0 d0 0 0 1 rg 0 0 m 1 0 1 1 0 1 c h f";
+        let objects = [
+            "<< /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [.1 0 0 .1 0 0] /Encoding << /Differences [65 /A] >> /CharProcs << /A 6 0 R >> /FirstChar 65 /LastChar 65 /Widths [1] >>".to_owned(),
+            format!("<< /Length {} >>\nstream\n{glyph}\nendstream", glyph.len()),
+        ];
+        let bytes = pdf_with_resources(
+            "BT /F 10 Tf 1 0 0 1 1 1 Tm (A) Tj ET",
+            0,
+            "/Font << /F 5 0 R >>",
+            &objects,
+        );
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("Type 3 PDF");
+        let scene = doc.read_scene(0).expect("保留曲邊 CharProc");
+        let pool = doc.resolver.pool();
+        let baseline = pool.usage().live;
+        let canvas = replay::page(&scene, settings(2, 2), &pool, &cancel).expect("曲邊面積");
+        let mut rgba = Vec::new();
+        canvas
+            .rows(&pool, &cancel, |row| {
+                rgba.extend_from_slice(row);
+                Ok(())
+            })
+            .expect("交付兩列");
+        assert_eq!(
+            rgba,
+            [[0; 4], [0; 4], [0, 0, 255, 153], [0; 4]].as_flattened()
+        );
+        drop(canvas);
+        assert_eq!(pool.usage().live, baseline);
+    }
+
+    fn ordered_real_inputs() -> Vec<std::path::PathBuf> {
         let location = std::env::var_os("P3_PDF_FIXTURES").expect("指定實檔資料夾");
         let mut inputs: Vec<_> = std::fs::read_dir(location)
             .expect("資料夾")
@@ -920,7 +1051,15 @@ mod replay_tests {
             .collect();
         inputs.sort();
         assert_eq!(inputs.len(), 6, "P2 基準文件");
+        inputs
+    }
+
+    #[test]
+    #[ignore = "以 P3_PDF_FIXTURES 指定本機唯讀 PDF 目錄"]
+    fn real_document_replay_inventory() {
+        let inputs = ordered_real_inputs();
         let output = std::env::var_os("P3_RGBA_OUTPUT").map(std::path::PathBuf::from);
+        let probe = glyph_probe_location();
         let mut pages = 0;
         let mut scenes = 0;
         let mut complete = 0;
@@ -942,6 +1081,12 @@ mod replay_tests {
                     Ok(scene) => {
                         scenes += 1;
                         let before = pool.usage().live;
+                        if let Some((dir, probe_file, probe_page, event)) = &probe {
+                            if (*probe_file, *probe_page) == (file, page) {
+                                write_glyph_probe(dir, &scene, *event, &pool, &cancel);
+                                assert_eq!(pool.usage().live, before);
+                            }
+                        }
                         let started = Instant::now();
                         let result =
                             replay::page_with_failure(&scene, settings(128, 128), &pool, &cancel);
@@ -1005,6 +1150,77 @@ mod replay_tests {
             "real_files={} pages={pages} scenes={scenes} complete={complete}",
             inputs.len()
         );
+    }
+
+    fn glyph_probe_location() -> Option<(std::path::PathBuf, usize, usize, usize)> {
+        std::env::var_os("P3_GLYPH_PROBE").map(|dir| {
+            let location = std::env::var("P3_GLYPH_INDEX").expect("指定檔案、頁、事件索引");
+            let index = location
+                .split(',')
+                .map(|i| i.parse::<usize>().expect("索引是整數"))
+                .collect::<Vec<_>>();
+            let [file, page, event]: [usize; 3] = index.try_into().expect("三個索引");
+            (std::path::PathBuf::from(dir), file, page, event)
+        })
+    }
+
+    fn write_glyph_probe(
+        dir: &std::path::Path,
+        scene: &crate::content::Scene,
+        index: usize,
+        pool: &std::rc::Rc<crate::buffers::BufferPool>,
+        cancel: &AtomicBool,
+    ) {
+        use crate::content::{Event, PathSegment};
+
+        let Some(Event::Text(text)) = scene.events.get(index) else {
+            panic!("探針須指定文字事件");
+        };
+        let start = Instant::now();
+        let (mask, map) =
+            replay::inspect_glyph_fill(scene, index, settings(128, 128), pool, cancel)
+                .expect("字形覆蓋");
+        println!(
+            "glyph_probe event={index} elapsed_us={} live={} peak={}",
+            start.elapsed().as_micros(),
+            pool.usage().live,
+            pool.usage().peak
+        );
+        let create = |name| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(name))
+                .expect("建立字形參考資料")
+        };
+        create("glyph.a8").write_all(&mask).expect("儲存遮罩");
+        let mut geometry = create("glyph.path");
+        writeln!(geometry, "128 128").expect("畫布尺寸");
+        let output_point = |out: &mut std::fs::File, [x, y]: [f64; 2]| {
+            write!(out, " {x:.17e} {y:.17e}").expect("輸出裝置座標");
+        };
+        if let Some([l, b, r, t]) = text.clip {
+            write!(geometry, "R").expect("寫入矩形標記");
+            for p in [[l, b], [r, t]] {
+                output_point(&mut geometry, map.point(p).expect("映射矩形"));
+            }
+            writeln!(geometry).expect("矩形列結束");
+        }
+        let outline = text.outline.as_ref().expect("已取得輪廓");
+        for segment in outline.segments() {
+            let (kind, points) = match segment {
+                PathSegment::Move(p) => ("M", std::slice::from_ref(p)),
+                PathSegment::Line(p) => ("L", std::slice::from_ref(p)),
+                PathSegment::Cubic(p) => ("C", p.as_slice()),
+                PathSegment::Close => ("Z", &[][..]),
+            };
+            write!(geometry, "{kind}").expect("輪廓指令");
+            for &point in points {
+                let page = text.glyph_transform.point(point).expect("映射字形輪廓");
+                output_point(&mut geometry, map.point(page).expect("映射裝置座標"));
+            }
+            writeln!(geometry).expect("輪廓列結束");
+        }
     }
 
     fn replay_event_details(event: &crate::content::Event) {

@@ -27,11 +27,18 @@ pub(super) struct Limits {
     pub(super) depth: u8,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum LengthUse {
+    DashPhase,
+    SolidOutline,
+}
+
 struct Flatten<'a, F, G> {
     cancel: &'a AtomicBool,
     sink: F,
     accept: G,
     limits: Limits,
+    length_use: LengthUse,
 }
 
 impl<F: FnMut(Piece) -> Result<()>, G: FnMut([Point; 4]) -> Result<bool>> Flatten<'_, F, G> {
@@ -59,7 +66,8 @@ impl<F: FnMut(Piece) -> Result<()>, G: FnMut([Point; 4]) -> Result<bool>> Flatte
         }
         let upper = upper.max(lower);
         if first_error.max(second_error) <= self.limits.tolerance
-            && upper - lower <= length_budget
+            && (matches!(self.length_use, LengthUse::SolidOutline)
+                || upper - lower <= length_budget)
             && (self.accept)(points)?
         {
             return (self.sink)(Piece::CurveLeaf {
@@ -101,12 +109,21 @@ pub(super) fn flatten(
     map: impl FnMut(Point) -> Result<Point>,
     sink: impl FnMut(Piece) -> Result<()>,
 ) -> Result<()> {
-    flatten_with(segments, limits, cancel, map, |_| Ok(true), sink)
+    flatten_with(
+        segments,
+        limits,
+        LengthUse::DashPhase,
+        cancel,
+        map,
+        |_| Ok(true),
+        sink,
+    )
 }
 
 pub(super) fn flatten_with(
     segments: &[PathSegment],
     limits: Limits,
+    length_use: LengthUse,
     cancel: &AtomicBool,
     mut map: impl FnMut(Point) -> Result<Point>,
     accept: impl FnMut([Point; 4]) -> Result<bool>,
@@ -125,6 +142,7 @@ pub(super) fn flatten_with(
         sink,
         accept,
         limits,
+        length_use,
     };
     let mut point = |p| {
         let p = map(p)?;
@@ -177,7 +195,7 @@ pub(super) fn flatten_with(
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use super::{AtomicBool, Error, Limits, PathSegment, Piece, flatten};
+    use super::{AtomicBool, Error, LengthUse, Limits, PathSegment, Piece, flatten, flatten_with};
     use crate::buffers::{BufferPool, ManagedVec};
 
     const CURVE: [PathSegment; 3] = [
@@ -185,6 +203,40 @@ mod tests {
         PathSegment::Cubic([[1., 1.], [2., 1.], [3., 0.]]),
         PathSegment::Close,
     ];
+
+    #[test]
+    fn solid_outline_uses_geometric_cutoff_without_dash_length_budget() {
+        let curve = [
+            PathSegment::Move([0., 0.]),
+            PathSegment::Cubic([[0., 1.], [1., 1.], [1., 0.]]),
+        ];
+        let cancel = AtomicBool::new(false);
+        let limits = || Limits {
+            tolerance: 2.,
+            length_tolerance: 1e-20,
+            work: 64,
+            depth: 1,
+        };
+        let mut leaves = 0;
+        flatten_with(
+            &curve,
+            limits(),
+            LengthUse::SolidOutline,
+            &cancel,
+            Ok,
+            |_| Ok(true),
+            |piece| {
+                leaves += usize::from(matches!(piece, Piece::CurveLeaf { .. }));
+                Ok(())
+            },
+        )
+        .expect("實線弦偏差符合門檻");
+        assert_eq!(leaves, 1);
+        assert_eq!(
+            flatten(&curve, limits(), &cancel, Ok, |_| Ok(())),
+            Err(Error::Limit)
+        );
+    }
 
     fn limits(work: usize) -> Limits {
         Limits {

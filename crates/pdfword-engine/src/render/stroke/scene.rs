@@ -195,9 +195,15 @@ fn render(
     limits.tolerance = limits.tolerance.min(settings.tolerance / conservative / 2.);
     let allowance = Q::from_f64(settings.tolerance)?.mul(Q::HALF)?;
     let radius = Q::from_f64(style.width)?.mul(Q::HALF)?.mul(scale)?;
+    let length_use = if style.pattern.is_empty() {
+        path::LengthUse::SolidOutline
+    } else {
+        path::LengthUse::DashPhase
+    };
     path::flatten_with(
         segments,
         limits,
+        length_use,
         cancel,
         |p| coordinates.source_to_user.point(p),
         |points| {
@@ -218,6 +224,14 @@ fn render(
                     Piece::Move(origin.ok_or(Error::InvalidGeometry)?),
                     pool,
                 )?;
+            }
+            // 實線輪廓至少逐點計數及逐點生成各一次。即使每一段都
+            // 退化為零長度，也無法在既有額度內處理超過一半的頂點。
+            if matches!(length_use, path::LengthUse::SolidOutline)
+                && piece != Piece::Close
+                && subpath.len() >= settings.work_per_subpath / 2
+            {
+                return Err(Error::Limit);
             }
             push(&mut subpath, piece, pool)?;
             if piece == Piece::Close {

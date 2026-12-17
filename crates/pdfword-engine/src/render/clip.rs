@@ -9,6 +9,7 @@ use crate::syntax::object::cancelled;
 use crate::{Error, Result};
 
 use super::coverage::Rational as Q;
+use super::curve::{self, Cubic, Shape};
 use super::scan::{self, Layer, Point, Settings};
 use super::storage::push;
 
@@ -21,6 +22,7 @@ pub(super) struct Clip {
 struct Contours {
     points: ManagedVec<Point>,
     ranges: ManagedVec<(usize, usize)>,
+    curves: ManagedVec<Cubic>,
     rule: FillRule,
 }
 
@@ -29,6 +31,7 @@ impl Contours {
         Self {
             points: ManagedVec::new(pool),
             ranges: ManagedVec::new(pool),
+            curves: ManagedVec::new(pool),
             rule,
         }
     }
@@ -121,12 +124,19 @@ impl Build<'_> {
                     };
                     let [a, b, end] = points.map(&mut to_page);
                     let [a, b, end] = [self.point(a?)?, self.point(b?)?, self.point(end?)?];
-                    // 只有同一直線、依參數依序前進的曲線才可精確化為直邊。
-                    if !straight([current, a, b, end])? {
-                        return Err(Error::Unsupported);
-                    }
                     if start_at == result.points.len() {
                         push(&mut result.points, origin, self.pool)?;
+                    }
+                    // I128 交叉乘積超界時保留曲線，由有誤差界的掃描處理。
+                    if !matches!(straight([current, a, b, end]), Ok(true)) {
+                        push(
+                            &mut result.curves,
+                            Cubic {
+                                end: result.points.len(),
+                                inner: [a, b],
+                            },
+                            self.pool,
+                        )?;
                     }
                     push(&mut result.points, end, self.pool)?;
                 }
@@ -137,7 +147,7 @@ impl Build<'_> {
     }
 }
 
-/// 直邊填色與裁切共用同一個精確座標轉接。
+/// 填色與裁切共用同一個座標轉接。
 pub(super) fn path_mask(
     target: &Target<'_>,
     path: &[PathSegment],
@@ -145,12 +155,11 @@ pub(super) fn path_mask(
     to_page: impl FnMut([f64; 2]) -> Result<[f64; 2]>,
 ) -> Result<ManagedVec<u8>> {
     let Target {
-        scene,
-        clip,
         map,
         settings,
         pool,
         cancel,
+        ..
     } = *target;
     let mut build = Build {
         map,
@@ -166,20 +175,21 @@ pub(super) fn path_mask(
         build.tick()?;
         contours.push(&path_data.points[start..end])?;
     }
-    mask(
-        scene,
-        clip,
-        Layer {
-            contours: &contours,
-            rule,
+    mask_impl(
+        &Target {
+            settings: Settings {
+                work: build.remaining,
+                ..settings
+            },
+            ..*target
         },
-        map,
-        Settings {
-            work: build.remaining,
-            ..settings
+        Shape {
+            layer: Layer {
+                contours: &contours,
+                rule,
+            },
+            curves: &path_data.curves,
         },
-        pool,
-        cancel,
     )
 }
 
@@ -198,12 +208,10 @@ pub(super) fn triangle_mask(
     triangles: &[[[f64; 2]; 3]],
 ) -> Result<ManagedVec<u8>> {
     let Target {
-        scene,
-        clip,
-        map,
         settings,
         pool,
         cancel,
+        ..
     } = *target;
     if triangles.len().checked_mul(3).ok_or(Error::Limit)? > settings.edges {
         return Err(Error::Limit);
@@ -226,20 +234,21 @@ pub(super) fn triangle_mask(
         build.tick()?;
         contours.push(&triangle[..])?;
     }
-    mask(
-        scene,
-        clip,
-        Layer {
-            contours: &contours,
-            rule: FillRule::NonZero,
+    mask_impl(
+        &Target {
+            settings: Settings {
+                work: build.remaining,
+                ..settings
+            },
+            ..*target
         },
-        map,
-        Settings {
-            work: build.remaining,
-            ..settings
+        Shape {
+            layer: Layer {
+                contours: &contours,
+                rule: FillRule::NonZero,
+            },
+            curves: &[],
         },
-        pool,
-        cancel,
     )
 }
 
@@ -269,16 +278,42 @@ fn straight([start, first, second, end]: [Point; 4]) -> Result<bool> {
     Ok(true)
 }
 
-/// 幾何邊界交集，曲邊仍須等待覆蓋區間接線。
+#[cfg(test)]
 pub(super) fn mask(
     scene: &Scene,
     clip: Clip,
     paint: Layer<'_>,
     map: Matrix,
-    mut settings: Settings,
+    settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) -> Result<ManagedVec<u8>> {
+    mask_impl(
+        &Target {
+            scene,
+            clip,
+            map,
+            settings,
+            pool,
+            cancel,
+        },
+        Shape {
+            layer: paint,
+            curves: &[],
+        },
+    )
+}
+
+/// 所有裁切形狀與繪製區域共同求交，再量化有效幾何。
+fn mask_impl(target: &Target<'_>, paint: Shape<'_>) -> Result<ManagedVec<u8>> {
+    let Target {
+        scene,
+        clip,
+        map,
+        mut settings,
+        pool,
+        cancel,
+    } = *target;
     let mut build = Build {
         map,
         remaining: settings.work,
@@ -339,18 +374,51 @@ pub(super) fn mask(
         }
         groups.push(refs)?;
     }
-    let mut layers = ManagedVec::new(pool);
-    layers.reserve_total(count.checked_add(1).ok_or(Error::Limit)?)?;
-    layers.push(paint)?;
+    let mut shapes = ManagedVec::new(pool);
+    shapes.reserve_total(count.checked_add(1).ok_or(Error::Limit)?)?;
+    shapes.push(paint)?;
     for (refs, item) in groups.iter().zip(owned.iter()) {
         build.tick()?;
-        layers.push(Layer {
-            contours: refs,
-            rule: item.rule,
+        shapes.push(Shape {
+            layer: Layer {
+                contours: refs,
+                rule: item.rule,
+            },
+            curves: &item.curves,
         })?;
     }
     settings.work = build.remaining;
-    scan::masked(&layers, settings, pool, cancel)
+    raster(&shapes, settings, pool, cancel)
+}
+
+fn raster(
+    shapes: &[Shape<'_>],
+    mut settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<ManagedVec<u8>> {
+    if shapes.iter().all(|shape| shape.curves.is_empty()) {
+        let mut work = scan::Work {
+            left: settings.work,
+            cancel,
+        };
+        let mut layers = ManagedVec::new(pool);
+        layers.reserve_total(shapes.len())?;
+        for shape in shapes {
+            work.pay(1)?;
+            layers.push(shape.layer)?;
+        }
+        match scan::masked_work(&layers, settings, pool, &mut work) {
+            Err(Error::Limit)
+                if work.left != 0 && matches!(settings.sampling, scan::Sampling::Area) =>
+            {
+                // 數值超界可改用證明量化一致的包絡，沿用原繪製剩餘額度。
+                settings.work = work.left;
+            }
+            result => return result,
+        }
+    }
+    curve::masked(shapes, settings, pool, cancel)
 }
 
 #[cfg(test)]

@@ -34,16 +34,21 @@ pub(super) struct Settings {
     pub(super) sampling: Sampling,
 }
 
-struct Work<'a> {
-    left: usize,
-    cancel: &'a AtomicBool,
+pub(super) struct Work<'a> {
+    pub(super) left: usize,
+    pub(super) cancel: &'a AtomicBool,
 }
 
 impl Work<'_> {
-    fn pay(&mut self, cost: usize) -> Result<()> {
+    pub(super) fn pay(&mut self, cost: usize) -> Result<()> {
         cancelled(self.cancel)?;
-        self.left = self.left.checked_sub(cost).ok_or(Error::Limit)?;
-        Ok(())
+        if let Some(left) = self.left.checked_sub(cost) {
+            self.left = left;
+            Ok(())
+        } else {
+            self.left = 0;
+            Err(Error::Limit)
+        }
     }
 }
 
@@ -413,6 +418,19 @@ pub(super) fn masked<'a>(
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) -> Result<ManagedVec<u8>> {
+    let mut work = Work {
+        left: settings.work,
+        cancel,
+    };
+    masked_work(layers, settings, pool, &mut work)
+}
+
+pub(super) fn masked_work<'a>(
+    layers: &'a [Layer<'a>],
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    work: &mut Work<'_>,
+) -> Result<ManagedVec<u8>> {
     if layers.is_empty() {
         return Err(Error::InvalidGeometry);
     }
@@ -421,13 +439,12 @@ pub(super) fn masked<'a>(
         height,
         edges,
         levels,
-        work,
         sampling,
+        ..
     } = settings;
     if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
         return Err(Error::Limit);
     }
-    let mut work = Work { left: work, cancel };
     let capacity = width.checked_mul(height).ok_or(Error::Limit)?;
     work.pay(capacity)?;
     let mut table = Table {
@@ -454,18 +471,12 @@ pub(super) fn masked<'a>(
             for (&a, &b) in contour.iter().zip(contour.iter().cycle().skip(1)) {
                 work.pay(1)?;
                 if let Some(edge) = Edge::line([a, b], index)? {
-                    insert(
-                        &mut table.edges,
-                        edge,
-                        Edge::compare,
-                        EqualKey::Keep,
-                        &mut work,
-                    )?;
+                    insert(&mut table.edges, edge, Edge::compare, EqualKey::Keep, work)?;
                 }
             }
         }
     }
-    table.combine_coincident_edges(&mut work)?;
+    table.combine_coincident_edges(work)?;
     let mut winding = Winding {
         layers,
         counts: ManagedVec::new(pool),
@@ -485,13 +496,17 @@ pub(super) fn masked<'a>(
         work.pay(1)?;
         let lo = Q::from_usize(y)?;
         let hi = lo.add(Q::ONE)?;
-        table.update(lo, hi, &mut work)?;
+        table.update(lo, hi, work)?;
+        if table.active.is_empty() {
+            // 沒有穿過這一列的輪廓。初始化的透明列已是精確結果。
+            continue;
+        }
         match sampling {
-            Sampling::Center => table.centers(row, &mut winding, lo.add(Q::HALF)?, &mut work)?,
+            Sampling::Center => table.centers(row, &mut winding, lo.add(Q::HALF)?, work)?,
             Sampling::Area => {
                 work.pay(width)?;
                 area.fill(Area::ZERO);
-                table.accumulate(&mut area, &mut winding, lo, hi, &mut work)?;
+                table.accumulate(&mut area, &mut winding, lo, hi, work)?;
                 for (byte, &coverage) in row.iter_mut().zip(area.iter()) {
                     work.pay(1)?;
                     *byte = coverage.alpha()?;
@@ -499,7 +514,7 @@ pub(super) fn masked<'a>(
             }
         }
     }
-    cancelled(cancel)?;
+    cancelled(work.cancel)?;
     Ok(canvas)
 }
 
