@@ -2,7 +2,7 @@
 use std::rc::Rc;
 
 use crate::buffers::ManagedVec;
-use crate::content::Matrix;
+use crate::content::{BlendMode, Matrix};
 use crate::font::with_value;
 use crate::syntax::object::{Dict, ObjectRef, Value, field, required};
 use crate::syntax::resolver::{Object, Resolver};
@@ -28,6 +28,13 @@ impl ImageAsset {
     }
 }
 
+/// PDF Image 的插值旗標。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interpolation {
+    Off,
+    On,
+}
+
 /// 一次圖片繪製與共用像素。
 #[derive(Debug)]
 pub struct Placement {
@@ -39,6 +46,8 @@ pub struct Placement {
     pub clip: Option<[f64; 4]>,
     pub clip_id: Option<usize>,
     pub alpha: f64,
+    pub interpolate: Interpolation,
+    pub blend_mode: BlendMode,
 }
 
 fn lookup<T>(
@@ -50,6 +59,15 @@ fn lookup<T>(
     field(dict, key)
         .map(|value| with_value(resolver, value, |_, v| parse(v)))
         .transpose()
+}
+
+pub(crate) fn interpolate(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Interpolation> {
+    Ok(lookup(resolver, dict, b"Interpolate", |value| match value {
+        Value::True => Ok(Interpolation::On),
+        Value::False => Ok(Interpolation::Off),
+        _ => Err(Error::Malformed),
+    })?
+    .unwrap_or(Interpolation::Off))
 }
 
 #[derive(Clone, Copy)]

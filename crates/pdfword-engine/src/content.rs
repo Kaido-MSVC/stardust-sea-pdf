@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
+use crate::buffers::{BufferPool, ManagedVec};
 use crate::font::{Font, with_value};
 use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, cancelled, push, required};
 use crate::syntax::resolver::Resolver;
@@ -88,9 +89,51 @@ pub enum FillRule {
     EvenOdd,
 }
 
+/// 圖形狀態的混合模式，供重放保留來源語意。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+}
+
+/// 共用且由文件預算管理的虛線間隔。
+#[derive(Debug, Clone, Default)]
+pub struct DashPattern(Option<Rc<ManagedVec<f64>>>);
+
+impl std::ops::Deref for DashPattern {
+    type Target = [f64];
+
+    fn deref(&self) -> &[f64] {
+        self.0.as_ref().map_or(&[], |dash| &dash[..])
+    }
+}
+
+/// 文字描邊時的 PDF 圖形狀態。
+#[derive(Debug, Clone)]
+pub struct TextStroke {
+    pub ctm: Matrix,
+    pub width: f64,
+    pub cap: u8,
+    pub join: u8,
+    pub miter: f64,
+    pub dash: DashPattern,
+    pub phase: f64,
+}
+
+impl Default for TextStroke {
+    fn default() -> Self {
+        Graphics::default().text_stroke()
+    }
+}
+
 /// 已解譯的向量繪製事件。
 #[derive(Debug)]
 pub struct Path {
+    pub source: Source,
+    /// 路徑控制點已在頁面空間。此矩陣是執行繪製指令時的 CTM。
+    pub stroke_ctm: Matrix,
+    pub blend_mode: BlendMode,
     pub glyph_path: bool,
     pub segments: Vec<PathSegment>,
     pub stroke: Option<[f64; 3]>,
@@ -99,7 +142,7 @@ pub struct Path {
     pub line_cap: u8,
     pub line_join: u8,
     pub miter_limit: f64,
-    pub dash: Vec<f64>,
+    pub dash: DashPattern,
     pub dash_phase: f64,
     pub clip: Option<[f64; 4]>,
     pub clip_id: Option<usize>,
@@ -110,6 +153,8 @@ pub struct Path {
 /// 一個來源字碼及其頁面空間排版證據。
 #[derive(Debug)]
 pub struct Text {
+    pub stroke_style: TextStroke,
+    pub blend_mode: BlendMode,
     pub cluster: Cluster,
     pub outline: Option<Rc<GlyphOutline>>,
     pub glyph_transform: Matrix,
@@ -129,6 +174,7 @@ pub struct Text {
 
 /// 依 PDF 繪製順序排列的輸出事件。
 #[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "事件內嵌可避免逐字形的額外配置")]
 pub enum Event {
     Text(Text),
     Path(Path),
@@ -224,7 +270,8 @@ struct Graphics {
     cap: u8,
     join: u8,
     miter: f64,
-    dash: Rc<[f64]>,
+    dash: DashPattern,
+    blend_mode: BlendMode,
     phase: f64,
     text: TextStyle,
     clip: Option<[f64; 4]>,
@@ -244,13 +291,28 @@ impl Default for Graphics {
             cap: 0,
             join: 0,
             miter: 10.,
-            dash: Rc::from([]),
+            dash: DashPattern::default(),
+            blend_mode: BlendMode::Normal,
             phase: 0.,
             text: TextStyle::default(),
             clip: None,
             clip_id: None,
             fill_alpha: 1.,
             stroke_alpha: 1.,
+        }
+    }
+}
+
+impl Graphics {
+    fn text_stroke(&self) -> TextStroke {
+        TextStroke {
+            ctm: self.transform,
+            width: self.width,
+            cap: self.cap,
+            join: self.join,
+            miter: self.miter,
+            dash: self.dash.clone(),
+            phase: self.phase,
         }
     }
 }
@@ -566,13 +628,13 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             b"Do" => self.xobject(resources, only(args)?.name()?, &frame.graphics, source),
             b"gs" => self.ext_state(resources, only(args)?.name()?, &mut frame.graphics),
             b"w" | b"J" | b"j" | b"M" | b"d" | b"g" | b"G" | b"rg" | b"RG" | b"k" | b"K" => {
-                graphics_parameter(op, args, &mut frame.graphics)
+                graphics_parameter(op, args, &mut frame.graphics, self.resolver)
             }
             b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" | b"W" | b"W*" => {
                 path_operator(op, args, frame)
             }
             b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" => {
-                self.paint(op, args, frame)
+                self.paint(op, args, frame, source)
             }
             b"BT" | b"ET" | b"Tf" | b"Tm" | b"Td" | b"TD" | b"T*" | b"Tc" | b"Tw" | b"Tz"
             | b"TL" | b"Ts" | b"Tr" | b"Tj" | b"TJ" | b"'" | b"\"" => {
@@ -609,7 +671,13 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         Ok(())
     }
 
-    fn paint(&mut self, op: &[u8], args: &[Value], frame: &mut Frame) -> Result<()> {
+    fn paint(
+        &mut self,
+        op: &[u8],
+        args: &[Value],
+        frame: &mut Frame,
+        source: Source,
+    ) -> Result<()> {
         empty(args)?;
         let mut path = std::mem::take(&mut frame.path);
         let g = &mut frame.graphics;
@@ -632,6 +700,9 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 },
             ));
             self.event(Event::Path(Path {
+                source,
+                stroke_ctm: g.transform,
+                blend_mode: g.blend_mode,
                 glyph_path: g.glyph_path,
                 segments: path.pieces,
                 stroke,
@@ -640,7 +711,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 line_cap: g.cap,
                 line_join: g.join,
                 miter_limit: g.miter,
-                dash: g.dash.to_vec(),
+                dash: g.dash.clone(),
                 dash_phase: g.phase,
                 clip: old_clip.0,
                 clip_id: old_clip.1,
@@ -744,7 +815,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             self.images.insert(key, Rc::clone(&asset));
             asset
         };
-        self.commit_image(asset, graphics, source)
+        let interpolate = crate::image::interpolate(self.resolver, object.value.dict()?)?;
+        self.commit_image(asset, graphics, source, interpolate)
     }
 
     fn inline_image(
@@ -783,7 +855,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         if !parser.peek().is_some_and(crate::syntax::is_pdf_whitespace) || parser.word()? != b"EI" {
             return Err(Error::Malformed);
         }
-        self.commit_image(Rc::new(asset), graphics, source)
+        let interpolate = crate::image::interpolate(self.resolver, &dict)?;
+        self.commit_image(Rc::new(asset), graphics, source, interpolate)
     }
 
     fn commit_image(
@@ -791,6 +864,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         asset: Rc<crate::image::ImageAsset>,
         graphics: &Graphics,
         source: Source,
+        interpolate: crate::image::Interpolation,
     ) -> Result<()> {
         use crate::image::Placement;
         let remaining = crate::image::MAX_PAGE_PIXELS
@@ -818,6 +892,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             clip: graphics.clip,
             clip_id: graphics.clip_id,
             alpha: graphics.fill_alpha,
+            interpolate,
+            blend_mode: graphics.blend_mode,
         }))?;
         self.image_pixels += count;
         Ok(())
@@ -830,19 +906,26 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             b"ExtGState",
             name,
             |resolver, value| {
-                with_value(resolver, value, |_, value| {
+                with_value(resolver, value, |resolver, value| {
                     for (key, val) in value.dict()? {
                         match key.as_slice() {
                             b"Type" | b"SA" | b"AIS" | b"TK" => {}
                             b"ca" => graphics.fill_alpha = opacity(val.number()?)?,
                             b"CA" => graphics.stroke_alpha = opacity(val.number()?)?,
-                            b"BM" if matches!(val.name()?, b"Normal" | b"Compatible") => {}
+                            b"BM" => {
+                                graphics.blend_mode =
+                                    with_value(resolver, val, |_, value| match value.name()? {
+                                        b"Normal" | b"Compatible" => Ok(BlendMode::Normal),
+                                        b"Multiply" => Ok(BlendMode::Multiply),
+                                        _ => Err(Error::Unsupported),
+                                    })?;
+                            }
                             b"SMask" if val.name()? == b"None" => {}
                             b"LW" => graphics.width = nonnegative(val.number()?)?,
                             b"LC" => graphics.cap = enum_int(val, 2)?,
                             b"LJ" => graphics.join = enum_int(val, 2)?,
                             b"ML" => graphics.miter = nonnegative(val.number()?)?,
-                            b"D" => set_dash(val.array()?, graphics)?,
+                            b"D" => set_dash(val.array()?, graphics, &resolver.pool())?,
                             _ => return Err(Error::Unsupported),
                         }
                     }
@@ -986,27 +1069,33 @@ fn enum_int(value: &Value, max: u8) -> Result<u8> {
     }
 }
 
-fn set_dash(args: &[Value], graphics: &mut Graphics) -> Result<()> {
+fn set_dash(args: &[Value], graphics: &mut Graphics, pool: &Rc<BufferPool>) -> Result<()> {
     let [dash, phase] = args else {
         return Err(Error::Malformed);
     };
-    let mut result = Vec::new();
+    let mut result = ManagedVec::new(pool);
     let numbers = dash.array()?;
     if numbers.len() > 256 {
         return Err(Error::Limit);
     }
+    result.reserve_total(numbers.len())?;
     for n in numbers {
-        push(&mut result, nonnegative(n.number()?)?)?;
+        result.push(nonnegative(n.number()?)?)?;
     }
     if !result.is_empty() && result.iter().all(|&n| n == 0.) {
         return Err(Error::Malformed);
     }
-    graphics.dash = Rc::from(result);
     graphics.phase = nonnegative(phase.number()?)?;
+    graphics.dash = DashPattern((!result.is_empty()).then(|| Rc::new(result)));
     Ok(())
 }
 
-fn graphics_parameter(op: &[u8], args: &[Value], graphics: &mut Graphics) -> Result<()> {
+fn graphics_parameter(
+    op: &[u8],
+    args: &[Value],
+    graphics: &mut Graphics,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
     let color = match op {
         b"w" => {
             graphics.width = nonnegative(only(args)?.number()?)?;
@@ -1024,7 +1113,7 @@ fn graphics_parameter(op: &[u8], args: &[Value], graphics: &mut Graphics) -> Res
             graphics.miter = nonnegative(only(args)?.number()?)?;
             return Ok(());
         }
-        b"d" => return set_dash(args, graphics),
+        b"d" => return set_dash(args, graphics, &resolver.pool()),
         b"g" | b"G" => [only(args)?.number()?; 3],
         b"rg" | b"RG" => numbers(args)?,
         b"k" | b"K" => {
@@ -1490,6 +1579,8 @@ impl Interpreter<'_, '_> {
                 }
             }
             self.event(Event::Text(Text {
+                stroke_style: graphics.text_stroke(),
+                blend_mode: graphics.blend_mode,
                 cluster,
                 outline,
                 glyph_transform,
@@ -1595,4 +1686,29 @@ fn bounds(matrix: Matrix, [l, b, r, t]: [f64; 4]) -> Result<[f64; 4]> {
         ];
     }
     Ok(bounds)
+}
+
+#[cfg(test)]
+mod stroke_state_tests {
+    use super::{BufferPool, Error, Graphics, Value, set_dash};
+    use std::mem::size_of;
+
+    #[test]
+    fn dash_reserves_before_replacing_live_state_and_returns_budget() {
+        let pool = BufferPool::new(2 * size_of::<f64>());
+        let mut state = Graphics::default();
+        let args = [
+            Value::Array(vec![Value::Int(1), Value::Int(2)]),
+            Value::Int(0),
+        ];
+        set_dash(&args, &mut state, &pool).expect("雙間隔預算");
+        assert_eq!(pool.usage().live, 2 * size_of::<f64>());
+        let saved = state.clone();
+        assert_eq!(set_dash(&args, &mut state, &pool), Err(Error::Limit));
+        assert_eq!(&*state.dash, &[1., 2.]);
+        drop(state);
+        assert_eq!(pool.usage().live, 2 * size_of::<f64>());
+        drop(saved);
+        assert_eq!(pool.usage().live, 0);
+    }
 }

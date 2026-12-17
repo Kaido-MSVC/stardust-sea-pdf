@@ -79,7 +79,9 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
     for event in &scene.events {
         match event {
             Event::Text(text) => {
-                if text.clip_id.is_some() || !(opaque(text.fill_alpha) && opaque(text.stroke_alpha))
+                if text.blend_mode != pdfword_engine::content::BlendMode::Normal
+                    || text.clip_id.is_some()
+                    || !(opaque(text.fill_alpha) && opaque(text.stroke_alpha))
                 {
                     return Err(Error::Unsupported);
                 }
@@ -92,7 +94,9 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
             Event::TextClip(_) | Event::Image(_) => return Err(Error::Unsupported),
             Event::Path(path) => {
                 previous_text = None;
-                if path.clip_id.is_some() || !(opaque(path.fill_alpha) && opaque(path.stroke_alpha))
+                if path.blend_mode != pdfword_engine::content::BlendMode::Normal
+                    || path.clip_id.is_some()
+                    || !(opaque(path.fill_alpha) && opaque(path.stroke_alpha))
                 {
                     return Err(Error::Unsupported);
                 }
@@ -339,6 +343,8 @@ mod tests {
             offset: 40,
         };
         let make_text = |source| Text {
+            stroke_style: pdfword_engine::content::TextStroke::default(),
+            blend_mode: pdfword_engine::content::BlendMode::Normal,
             outline: None,
             glyph_transform: Matrix([1., 0., 0., 1., 0., 0.]),
             cluster: Cluster {

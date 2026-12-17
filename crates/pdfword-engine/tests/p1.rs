@@ -1170,7 +1170,7 @@ fn p3_direct_type3_uses_charproc_paint_for_all_visible_modes() {
     let mut pdf = Pdf::new();
     let mut entries = pdf.pages(CATALOG, PAGES,
         b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F << /Subtype /Type3 /FontMatrix [.001 0 0 .001 0 0] /FontBBox [0 0 300 300] /CharProcs << /A 5 0 R >> /Encoding << /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [500] >> >> >> /Contents 4 0 R >>");
-    let content = b"0 1 0 rg BT /F 10 Tf 1 0 0 1 50 70 Tm 0 Tr (A) Tj 1 Tr (A) Tj 2 Tr (A) Tj 3 Tr (A) Tj 4 Tr (A) Tj 5 Tr (A) Tj 6 Tr (A) Tj 7 Tr (A) Tj ET 20 25 10 10 re f";
+    let content = b"0 1 0 rg 2 w 1 J 2 j 4 M [.5 .5] .25 d BT /F 10 Tf 1 0 0 1 50 70 Tm 0 Tr (A) Tj 1 Tr (A) Tj 2 Tr (A) Tj 3 Tr (A) Tj 4 Tr (A) Tj 5 Tr (A) Tj 6 Tr (A) Tj 7 Tr (A) Tj ET 20 25 10 10 re f";
     let proc = b"500 0 d0 1 0 0 rg 0 0 100 100 re f*";
     entries.extend([
         (
@@ -1225,7 +1225,7 @@ fn p3_text_clipping_preserves_glyph_indices_until_end_text() {
         PAGES,
         b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>",
     );
-    let content = b"BT /F 10 Tf 1 0 0 1 50 70 Tm 0 Tr <002A> Tj 1 Tr <002A> Tj 2 Tr <002A> Tj 3 Tr <002A> Tj 4 Tr <002A> Tj 5 Tr <002A> Tj 6 Tr <002A> Tj 7 Tr <002A> Tj ET 20 25 10 10 re f";
+    let content = b"2 w 1 J 2 j 4 M [.5 .5] .25 d BT /F 10 Tf 1 0 0 1 50 70 Tm 0 Tr <002A> Tj 1 Tr <002A> Tj 2 Tr <002A> Tj 3 Tr <002A> Tj 4 Tr <002A> Tj 5 Tr <002A> Tj 6 Tr <002A> Tj 7 Tr <002A> Tj ET 20 25 10 10 re f";
     let program = include_bytes!("fixtures/p3-font/cid.cff");
     entries.extend([
         (4, pdf.stream(4, &format!("/Length {}", content.len()), content), 0, 'n'),
@@ -1244,6 +1244,17 @@ fn p3_text_clipping_preserves_glyph_indices_until_end_text() {
             panic!("文字裁切應在 ET 生效")
         };
         assert_eq!(text.mode, mode);
+        assert_eq!(text.stroke_style.ctm.0, [1., 0., 0., 1., 0., 0.]);
+        assert_eq!((text.stroke_style.cap, text.stroke_style.join), (1, 2));
+        assert_eq!(
+            [
+                text.stroke_style.width,
+                text.stroke_style.miter,
+                text.stroke_style.phase
+            ],
+            [2., 4., 0.25]
+        );
+        assert_eq!(&*text.stroke_style.dash, &[0.5, 0.5]);
         assert_eq!(text.outline.as_ref().expect("輪廓").gid, 1);
         assert_eq!(text.origin, [50. + f64::from(mode) * 5., 70.]);
     }
@@ -1263,7 +1274,9 @@ fn p3_inline_images_use_raw_length_and_flate_stream_boundary() {
     assert!(compressed.windows(4).any(|w| w == b" EI "));
     let mut content = b"BI /W 2 /H 1 /CS /RGB /BPC 8 ID ".to_vec();
     content.extend_from_slice(raw);
-    content.extend_from_slice(b" EI q 1 0 0 1 10 20 cm BI /W 2 /H 1 /CS /RGB /BPC 8 /F /Fl ID\r\n");
+    content.extend_from_slice(
+        b" EI q 1 0 0 1 10 20 cm BI /W 2 /H 1 /CS /RGB /BPC 8 /I true /F /Fl ID\r\n",
+    );
     content.extend_from_slice(&compressed);
     content.extend_from_slice(b" EI Q 10 20 1 1 re f");
     let mut pdf = Pdf::new();
@@ -1291,6 +1304,8 @@ fn p3_inline_images_use_raw_length_and_flate_stream_boundary() {
     assert_eq!(a.asset.rgba(), b.asset.rgba());
     assert_eq!(b.corners, [[10., 21.], [11., 21.], [11., 20.], [10., 20.]]);
     assert_ne!(a.source.offset, b.source.offset);
+    assert_eq!(a.interpolate, pdfword_engine::image::Interpolation::Off);
+    assert_eq!(b.interpolate, pdfword_engine::image::Interpolation::On);
     assert!(document.buffer_usage().live >= 16);
     drop(scene);
     assert_eq!(document.buffer_usage().live, 0);
@@ -1498,5 +1513,61 @@ fn p3_scene_preserves_nested_nonrectangular_clips_and_opacity() {
     );
     assert!(doc.buffer_usage().live > 0);
     drop(scene);
+    assert_eq!(doc.buffer_usage().live, 0);
+}
+
+#[test]
+fn p3_scene_distinguishes_stroke_ctm_from_path_construction_ctm() {
+    use pdfword_engine::content::{BlendMode, Event, PathSegment};
+
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(
+        CATALOG,
+        PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /ExtGState << /G << /BM /Multiply >> >> >> >>",
+    );
+    let content = b"2 w [.5 .5] .25 d 20 30 m 28 30 l S q /G gs 20 30 m 28 30 l 0 2 -3 0 5 6 cm S Q 20 30 m 28 30 l S";
+    entries.push((
+        4,
+        pdf.stream(4, &format!("/Length {}", content.len()), content),
+        0,
+        'n',
+    ));
+    pdf.table(&entries, "/Size 5 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("合成描邊 PDF");
+    let scene = doc.read_scene(0).expect("保留繪製當下的 CTM");
+    let [
+        Event::Path(first),
+        Event::Path(rotated),
+        Event::Path(restored),
+    ] = scene.events.as_slice()
+    else {
+        panic!("三次描邊應保持來源順序");
+    };
+    for path in [first, rotated, restored] {
+        assert_eq!(
+            path.segments,
+            [PathSegment::Move([20., 30.]), PathSegment::Line([28., 30.])]
+        );
+        assert_eq!(&*path.dash, &[0.5, 0.5]);
+    }
+    assert_eq!(first.stroke_ctm.0, [1., 0., 0., 1., 0., 0.]);
+    assert_eq!(rotated.stroke_ctm.0, [0., 2., -3., 0., 5., 6.]);
+    assert_eq!(restored.stroke_ctm, first.stroke_ctm);
+    assert_eq!(
+        [first.blend_mode, rotated.blend_mode, restored.blend_mode],
+        [BlendMode::Normal, BlendMode::Multiply, BlendMode::Normal]
+    );
+    assert!(first.source.op < rotated.source.op && rotated.source.op < restored.source.op);
+    assert!(doc.buffer_usage().live >= 16);
+    drop(scene);
+    assert_eq!(doc.buffer_usage().live, 0);
+
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(matches!(
+        doc.read_scene(0),
+        Err(error) if error.code == pdfword_engine::Error::Cancelled
+    ));
     assert_eq!(doc.buffer_usage().live, 0);
 }
