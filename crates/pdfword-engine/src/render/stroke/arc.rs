@@ -9,6 +9,11 @@ use super::outline::Point;
 
 type Cubic = [Point; 4];
 
+pub(super) struct Cut {
+    pub(super) point: Point,
+    pub(super) tangent: Point,
+}
+
 pub(super) struct ArcWork<'a> {
     pub(super) remaining: usize,
     pub(super) cancel: &'a AtomicBool,
@@ -67,7 +72,7 @@ impl ArcWork<'_> {
         controls: Cubic,
         target: [f64; 2],
         tolerance: f64,
-    ) -> Result<Point> {
+    ) -> Result<Cut> {
         let [lower, upper] = target;
         if !(tolerance.is_finite()
             && tolerance > 0.
@@ -91,7 +96,12 @@ impl ArcWork<'_> {
             } else if a > upper + tolerance * 0.5 {
                 hi = t;
             } else if b - lower <= tolerance && upper - a <= tolerance {
-                return Ok(prefix[3]);
+                let end = prefix[3];
+                let previous = prefix[2];
+                return Ok(Cut {
+                    point: end,
+                    tangent: [end[0] - previous[0], end[1] - previous[1]],
+                });
             } else {
                 return Err(Error::Limit);
             }
@@ -119,16 +129,17 @@ mod tests {
             .locate(controls, [distance; 2], tolerance)
             .expect("可判定切點");
         // x=3t, y=3t(1-t)，以閉式積分反算候選點的 d。
-        let u = 1. - 2. * p[0] / 3.;
+        let u = 1. - 2. * p.point[0] / 3.;
         let primitive = |v: f64| v * v.hypot(1.) + v.asinh();
         let observed = 0.75 * (primitive(1.) - primitive(u));
         assert!((observed - distance).abs() <= tolerance);
+        assert!((p.tangent[1] / p.tangent[0] - u).abs() < 1e-12);
         let controls = [[0., 0.], [0., 0.], [0., 0.], [8., 0.]];
         let p = work
             .locate(controls, [0.5; 2], tolerance)
             .expect("非均速曲線");
-        assert!((p[0] - 0.5).abs() <= tolerance);
-        assert!(p[1].abs() < f64::EPSILON);
+        assert!((p.point[0] - 0.5).abs() <= tolerance);
+        assert!(p.point[1].abs() < f64::EPSILON);
     }
 
     #[test]
@@ -139,9 +150,18 @@ mod tests {
             remaining: 1,
             cancel: &cancel,
         };
-        assert_eq!(work.locate(controls, [0.5, 0.6], 0.01), Err(Error::Limit));
-        assert_eq!(work.locate(controls, [0.5; 2], 0.01), Err(Error::Limit));
+        assert!(matches!(
+            work.locate(controls, [0.5, 0.6], 0.01),
+            Err(Error::Limit)
+        ));
+        assert!(matches!(
+            work.locate(controls, [0.5; 2], 0.01),
+            Err(Error::Limit)
+        ));
         cancel.store(true, Ordering::Relaxed);
-        assert_eq!(work.locate(controls, [0.5; 2], 0.01), Err(Error::Cancelled));
+        assert!(matches!(
+            work.locate(controls, [0.5; 2], 0.01),
+            Err(Error::Cancelled)
+        ));
     }
 }

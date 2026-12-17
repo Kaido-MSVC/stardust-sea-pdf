@@ -10,7 +10,8 @@ use crate::{Error, Result};
 
 use super::Dash;
 use super::outline::{self, Cap, Ends, Join, Run, Style, Triangle};
-use super::runs::{dashed, push};
+use super::runs::dashed;
+use crate::render::storage::push;
 
 pub(in crate::render) struct Settings {
     pub(in crate::render) path: path::Limits,

@@ -5,27 +5,12 @@ use std::rc::Rc;
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::content::Matrix;
 use crate::render::path::Piece;
+use crate::render::storage::push;
 use crate::{Error, Result};
 
 use super::Dash;
-use super::arc::ArcWork;
+use super::arc::{ArcWork, Cut};
 use super::outline::{self, Ends, Point, Run, Triangle};
-
-/// 擴容時舊塊仍活著。先對新塊完整扣款，再移交內容。
-pub(super) fn push<T: Copy>(
-    slot: &mut ManagedVec<T>,
-    value: T,
-    pool: &Rc<BufferPool>,
-) -> Result<()> {
-    if slot.len() == slot.capacity() {
-        let next = slot.capacity().checked_mul(2).ok_or(Error::Limit)?.max(4);
-        let mut replacement = ManagedVec::new(pool);
-        replacement.reserve_total(next)?;
-        replacement.extend_from_slice(slot)?;
-        *slot = replacement;
-    }
-    slot.push(value)
-}
 
 #[derive(Clone, Copy)]
 struct SpanRun {
@@ -133,6 +118,12 @@ enum Segment {
     Cubic([Point; 4], [f64; 2]),
 }
 
+#[derive(Clone, Copy)]
+enum Endpoint {
+    Start,
+    End,
+}
+
 impl Segment {
     fn ends(self) -> [Point; 2] {
         match self {
@@ -157,20 +148,45 @@ impl Segment {
         }
     }
 
-    fn point(
+    fn endpoint(self, endpoint: Endpoint) -> Cut {
+        let at_end = matches!(endpoint, Endpoint::End);
+        let [a, b] = self.ends();
+        let tangent = if let Self::Cubic(points, _) = self {
+            if at_end {
+                points[..3]
+                    .iter()
+                    .rev()
+                    .map(|p| [b[0] - p[0], b[1] - p[1]])
+                    .find(|v| v[0].abs() > 0. || v[1].abs() > 0.)
+            } else {
+                points[1..]
+                    .iter()
+                    .map(|p| [p[0] - a[0], p[1] - a[1]])
+                    .find(|v| v[0].abs() > 0. || v[1].abs() > 0.)
+            }
+        } else {
+            None
+        };
+        Cut {
+            point: if at_end { b } else { a },
+            tangent: tangent.unwrap_or([b[0] - a[0], b[1] - a[1]]),
+        }
+    }
+
+    fn cut(
         self,
         offset: f64,
         length: f64,
         error: f64,
         tol: f64,
         arc: &mut ArcWork<'_>,
-    ) -> Result<Point> {
+    ) -> Result<Cut> {
         let [a, b] = self.ends();
         if offset <= 0. {
-            return Ok(a);
+            return Ok(self.endpoint(Endpoint::Start));
         }
         if offset >= length {
-            return Ok(b);
+            return Ok(self.endpoint(Endpoint::End));
         }
         match self {
             Self::Line(..) => {
@@ -178,17 +194,15 @@ impl Segment {
                     return Err(Error::Limit);
                 }
                 let t = offset / length;
-                Ok([a[0] * (1. - t) + b[0] * t, a[1] * (1. - t) + b[1] * t])
+                Ok(Cut {
+                    point: [a[0] * (1. - t) + b[0] * t, a[1] * (1. - t) + b[1] * t],
+                    tangent: [b[0] - a[0], b[1] - a[1]],
+                })
             }
             Self::Cubic(controls, _) => {
                 arc.locate(controls, [(offset - error).max(0.), offset + error], tol)
             }
         }
-    }
-
-    fn direction(self) -> Point {
-        let [a, b] = self.ends();
-        [b[0] - a[0], b[1] - a[1]]
     }
 }
 
@@ -227,7 +241,7 @@ impl Dashes<'_> {
             return Ok(());
         }
         let at_start = self.last_direction.is_none();
-        self.last_direction = Some(segment.direction());
+        self.last_direction = Some(segment.endpoint(Endpoint::End).tangent);
         if let Some(last) = self.runs.spans.last_mut() {
             last.contacts.end = false;
         }
@@ -238,17 +252,17 @@ impl Dashes<'_> {
         }
         self.error = error;
         self.dash.walk(estimate, |item, Range { start, end }| {
-            let a = segment.point(start, estimate, error, self.tolerance, &mut self.arc)?;
-            let b = segment.point(end, estimate, error, self.tolerance, &mut self.arc)?;
+            let a = segment.cut(start, estimate, error, self.tolerance, &mut self.arc)?;
+            let b = segment.cut(end, estimate, error, self.tolerance, &mut self.arc)?;
             // 虛線切點不同但落在相同可表示座標時明確失敗。
-            if end > start && a == b {
+            if end > start && a.point == b.point {
                 return Err(Error::Limit);
             }
-            let dot = (end <= start).then(|| segment.direction());
+            let dot = (end <= start).then_some(a.tangent);
             self.runs.append(
                 item,
-                a,
-                b,
+                a.point,
+                b.point,
                 dot,
                 Contacts {
                     start: at_start && start <= 0.,

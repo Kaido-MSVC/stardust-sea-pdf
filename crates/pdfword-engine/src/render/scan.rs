@@ -10,7 +10,13 @@ use crate::{Error, Result};
 
 use super::coverage::{self, Rational as Q};
 
-type Point = [Q; 2];
+pub(super) type Point = [Q; 2];
+
+#[derive(Clone, Copy)]
+pub(super) struct Layer<'a> {
+    pub(super) contours: &'a [&'a [Point]],
+    pub(super) rule: FillRule,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Sampling {
@@ -48,10 +54,11 @@ struct Edge {
     slope: Q,
     intercept: Q,
     winding: i32,
+    layer: usize,
 }
 
 impl Edge {
-    fn line([a, b]: [Point; 2]) -> Result<Option<Self>> {
+    fn line([a, b]: [Point; 2], layer: usize) -> Result<Option<Self>> {
         let (low, high, winding) = match a[1].compare(b[1])? {
             Ordering::Less => (a, b, 1),
             Ordering::Equal => return Ok(None),
@@ -65,6 +72,7 @@ impl Edge {
             slope,
             intercept,
             winding,
+            layer,
         }))
     }
 
@@ -136,6 +144,46 @@ fn enabled(rule: FillRule, winding: i32) -> bool {
     match rule {
         FillRule::NonZero => winding != 0,
         FillRule::EvenOdd => winding % 2 != 0,
+    }
+}
+
+struct Winding<'a> {
+    layers: &'a [Layer<'a>],
+    counts: ManagedVec<i32>,
+    inside: usize,
+}
+
+impl Winding<'_> {
+    fn apply(&mut self, edge: Edge) -> Result<bool> {
+        let count = self
+            .counts
+            .get_mut(edge.layer)
+            .ok_or(Error::InvalidGeometry)?;
+        let rule = self.layers[edge.layer].rule;
+        let was = enabled(rule, *count);
+        *count = count.checked_add(edge.winding).ok_or(Error::Limit)?;
+        match (was, enabled(rule, *count)) {
+            (false, true) => self.inside = self.inside.checked_add(1).ok_or(Error::Limit)?,
+            (true, false) => {
+                self.inside = self.inside.checked_sub(1).ok_or(Error::InvalidGeometry)?;
+            }
+            _ => {}
+        }
+        Ok(self.all())
+    }
+
+    fn all(&self) -> bool {
+        self.inside == self.layers.len()
+    }
+
+    fn finish(&self, work: &mut Work<'_>) -> Result<()> {
+        for &count in self.counts.iter() {
+            work.pay(1)?;
+            if count != 0 {
+                return Err(Error::InvalidGeometry);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -218,7 +266,7 @@ impl Table {
     fn accumulate(
         &mut self,
         row: &mut [Q],
-        rule: FillRule,
+        winding: &mut Winding<'_>,
         lo: Q,
         hi: Q,
         work: &mut Work<'_>,
@@ -230,13 +278,12 @@ impl Table {
             let to = self.levels.get(i).copied().unwrap_or(hi);
             let height = to.sub(from)?;
             self.sort_at(from.midpoint(to)?, work)?;
-            let mut fill = 0i32;
             let mut entry = None;
             for &(_, edge) in self.ordered.iter() {
                 work.pay(1)?;
-                let previous = enabled(rule, fill);
-                fill = fill.checked_add(edge.winding).ok_or(Error::Limit)?;
-                match (previous, enabled(rule, fill)) {
+                let previous = winding.all();
+                let next = winding.apply(edge)?;
+                match (previous, next) {
                     (false, true) => entry = Some(edge),
                     (true, false) => {
                         let left = entry.take().ok_or(Error::InvalidGeometry)?;
@@ -265,40 +312,40 @@ impl Table {
                     _ => {}
                 }
             }
-            if fill != 0 {
-                return Err(Error::InvalidGeometry);
-            }
+            winding.finish(work)?;
             from = to;
         }
         Ok(())
     }
 
-    fn centers(&mut self, row: &mut [u8], rule: FillRule, y: Q, work: &mut Work<'_>) -> Result<()> {
+    fn centers(
+        &mut self,
+        row: &mut [u8],
+        winding: &mut Winding<'_>,
+        y: Q,
+        work: &mut Work<'_>,
+    ) -> Result<()> {
         self.sort_at(y, work)?;
-        // 在 x 中心或更左方的邊不納入向右射線。
-        let mut index = 0;
-        let mut winding = 0i32;
-        for &(_, edge) in self.ordered.iter() {
-            work.pay(1)?;
-            winding = winding.checked_add(edge.winding).ok_or(Error::Limit)?;
-        }
-        if winding != 0 {
-            return Err(Error::InvalidGeometry);
-        }
+        let mut edges = self.ordered.iter().peekable();
         for (x, byte) in row.iter_mut().enumerate() {
             work.pay(1)?;
             let x = Q::from_usize(x)?.add(Q::HALF)?;
-            while let Some(&(crossing, edge)) = self.ordered.get(index) {
+            while let Some(&&(crossing, edge)) = edges.peek() {
                 work.pay(1)?;
                 if above(crossing, x)? {
                     break;
                 }
-                winding = winding.checked_sub(edge.winding).ok_or(Error::Limit)?;
-                index += 1;
+                winding.apply(edge)?;
+                edges.next();
             }
-            *byte = if enabled(rule, winding) { 255 } else { 0 };
+            // 封閉輪廓的左右射線繞數符號相反，內外判定一致。
+            *byte = if winding.all() { 255 } else { 0 };
         }
-        Ok(())
+        for &(_, edge) in edges {
+            work.pay(1)?;
+            winding.apply(edge)?;
+        }
+        winding.finish(work)
     }
 }
 
@@ -311,6 +358,19 @@ pub(super) fn raster(
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) -> Result<ManagedVec<u8>> {
+    masked(&[Layer { contours, rule }], settings, pool, cancel)
+}
+
+/// 每組路徑各自取填色區域，再求交。邊界在同一子列共同分段。
+pub(super) fn masked<'a>(
+    layers: &'a [Layer<'a>],
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<ManagedVec<u8>> {
+    if layers.is_empty() {
+        return Err(Error::InvalidGeometry);
+    }
     let Settings {
         width,
         height,
@@ -333,29 +393,40 @@ pub(super) fn raster(
         next: 0,
     };
     let mut point_count = 0usize;
-    for contour in contours {
+    for layer in layers {
         work.pay(1)?;
-        point_count = point_count.checked_add(contour.len()).ok_or(Error::Limit)?;
-        if point_count > edges {
-            return Err(Error::Limit);
-        }
-    }
-    table.edges.reserve_total(point_count)?;
-    for contour in contours {
-        for (&a, &b) in contour.iter().zip(contour.iter().cycle().skip(1)) {
+        for contour in layer.contours {
             work.pay(1)?;
-            if let Some(edge) = Edge::line([a, b])? {
-                insert(
-                    &mut table.edges,
-                    edge,
-                    edge.ymin,
-                    |v| v.ymin,
-                    EqualKey::Keep,
-                    &mut work,
-                )?;
+            point_count = point_count.checked_add(contour.len()).ok_or(Error::Limit)?;
+            if point_count > edges {
+                return Err(Error::Limit);
             }
         }
     }
+    table.edges.reserve_total(point_count)?;
+    for (index, layer) in layers.iter().enumerate() {
+        for contour in layer.contours {
+            for (&a, &b) in contour.iter().zip(contour.iter().cycle().skip(1)) {
+                work.pay(1)?;
+                if let Some(edge) = Edge::line([a, b], index)? {
+                    insert(
+                        &mut table.edges,
+                        edge,
+                        edge.ymin,
+                        |v| v.ymin,
+                        EqualKey::Keep,
+                        &mut work,
+                    )?;
+                }
+            }
+        }
+    }
+    let mut winding = Winding {
+        layers,
+        counts: ManagedVec::new(pool),
+        inside: 0,
+    };
+    winding.counts.resize(layers.len(), 0)?;
     table.active.reserve_total(table.edges.len())?;
     table.ordered.reserve_total(table.edges.len())?;
     let mut area = ManagedVec::new(pool);
@@ -371,11 +442,11 @@ pub(super) fn raster(
         let hi = lo.add(Q::ONE)?;
         table.update(lo, hi, &mut work)?;
         match sampling {
-            Sampling::Center => table.centers(row, rule, lo.add(Q::HALF)?, &mut work)?,
+            Sampling::Center => table.centers(row, &mut winding, lo.add(Q::HALF)?, &mut work)?,
             Sampling::Area => {
                 work.pay(width)?;
                 area.fill(Q::ZERO);
-                table.accumulate(&mut area, rule, lo, hi, &mut work)?;
+                table.accumulate(&mut area, &mut winding, lo, hi, &mut work)?;
                 for (byte, &coverage) in row.iter_mut().zip(area.iter()) {
                     work.pay(1)?;
                     *byte = coverage.alpha()?;
