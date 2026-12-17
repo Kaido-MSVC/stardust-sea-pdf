@@ -15,7 +15,7 @@ pub(super) enum Piece {
     Close,
 }
 
-/// 呼叫端提供誤差及工作上限，細分工作與發送命令共用計數。
+/// 呼叫端提供誤差及工作上限，細分工作與傳送命令共用計數。
 pub(super) struct Limits {
     pub(super) tolerance: f64,
     /// 每條原始曲線可接受的弧長區間寬度。
