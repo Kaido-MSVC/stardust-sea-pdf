@@ -4,13 +4,14 @@ use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::content::{Matrix, Path, PathSegment, Text};
+use crate::render::coverage::Rational as Q;
 use crate::render::path::{self, Piece};
 use crate::syntax::object::cancelled;
 use crate::{Error, Result};
 
-use super::Dash;
 use super::outline::{self, Cap, Ends, Join, Run, Style, Triangle};
 use super::runs::dashed;
+use super::{Dash, normal};
 use crate::render::storage::push;
 
 pub(in crate::render) struct Settings {
@@ -181,11 +182,32 @@ fn render(
         Ok(())
     };
 
-    path::flatten(
+    let mut limits = settings.path;
+    let matrix = coordinates.user_to_device;
+    let mut scale = Q::ZERO;
+    for coefficient in &matrix.0[..4] {
+        scale = scale.add(Q::from_f64(coefficient.abs())?)?;
+    }
+    let conservative = matrix.0[..4].iter().fold(0_f64, |a, b| a.max(b.abs())) * 4.;
+    if !conservative.is_finite() || conservative <= 0. {
+        return Err(Error::InvalidGeometry);
+    }
+    limits.tolerance = limits.tolerance.min(settings.tolerance / conservative / 2.);
+    let allowance = Q::from_f64(settings.tolerance)?.mul(Q::HALF)?;
+    let radius = Q::from_f64(style.width)?.mul(Q::HALF)?.mul(scale)?;
+    path::flatten_with(
         segments,
-        settings.path,
+        limits,
         cancel,
         |p| coordinates.source_to_user.point(p),
+        |points| {
+            if style.width == 0. {
+                let [start, first, second, end] = points.map(|point| matrix.point(point));
+                normal::within([start?, first?, second?, end?], Q::HALF, allowance)
+            } else {
+                normal::within(points, radius, allowance)
+            }
+        },
         |piece| {
             if let Piece::Move(p) = piece {
                 flush(&mut subpath)?;
@@ -334,6 +356,7 @@ mod tests {
         let mut segments = ManagedVec::new(&pool);
         segments.extend_from_slice(&local).expect("字形素材");
         let text = Text {
+            char_proc: false,
             stroke_style: TextStroke {
                 ctm: STROKE,
                 width: 2.,

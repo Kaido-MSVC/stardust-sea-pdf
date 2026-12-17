@@ -604,3 +604,229 @@ fn rotation(value: &Value) -> Result<Rotation> {
         _ => Err(Error::InvalidGeometry),
     }
 }
+
+#[cfg(test)]
+mod replay_tests {
+    use super::PdfDocument;
+    use crate::render::replay;
+    use crate::{Error, Limits};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn settings(width: usize, height: usize) -> replay::Settings {
+        replay::Settings {
+            width,
+            height,
+            background: [0; 4],
+            work: 1_000_000_000,
+            per_paint: 196_608,
+            edges: 4096,
+            levels: 128,
+            stroke_tolerance: 1. / 65536.,
+        }
+    }
+
+    fn pdf(content: &str, rotation: usize) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let bodies = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_owned(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 4 4] /CropBox [1 1 3 3] /Rotate {rotation} /UserUnit 2 /Contents 4 0 R /Resources << /ExtGState << /M << /BM /Multiply /ca .5 >> >> >> >>"
+            ),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ];
+        let mut offsets = [0; 4];
+        for (index, body) in bodies.iter().enumerate() {
+            offsets[index] = pdf.len();
+            writeln!(pdf, "{} 0 obj\n{body}\nendobj", index + 1).expect("物件");
+        }
+        let xref = pdf.len();
+        writeln!(pdf, "xref\n0 5\n0000000000 65535 f ").expect("xref");
+        for offset in offsets {
+            writeln!(pdf, "{offset:010} 00000 n ").expect("xref entry");
+        }
+        writeln!(
+            pdf,
+            "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+        )
+        .expect("trailer");
+        pdf
+    }
+
+    #[test]
+    fn rotated_cropped_pages_multiply_and_yield_complete_rows() {
+        for (rotation, red_index) in [(0, 2), (90, 0), (180, 1), (270, 3)] {
+            let contents =
+                "1 1 1 rg 1 1 2 2 re f 1 0 0 rg 1 1 1 1 re f q /M gs 0 1 1 rg 1 1 1 1 re f Q";
+            let bytes = pdf(contents, rotation);
+            let cancel = AtomicBool::new(false);
+            let mut doc =
+                PdfDocument::open(&bytes, Limits::default(), &cancel).expect("開啟合成 PDF");
+            let scene = doc.read_scene(0).expect("解析 Scene");
+            let pool = doc.resolver.pool();
+            let base = pool.usage().live;
+            let image = replay::page(&scene, settings(2, 2), &pool, &cancel).expect("整頁重放");
+            let mut rgba = Vec::new();
+            let mut rows = 0;
+            image
+                .rows(&pool, &cancel, |row| {
+                    rows += 1;
+                    assert_eq!(row.len(), 8);
+                    rgba.extend_from_slice(row);
+                    Ok(())
+                })
+                .expect("交付兩列");
+            assert_eq!(rows, 2);
+            let mut reference = [[255u8; 4]; 4];
+            reference[red_index] = [128, 0, 0, 255];
+            assert_eq!(rgba, reference.concat());
+            drop(image);
+            assert_eq!(pool.usage().live, base);
+            let error = replay::page(&scene, settings(4097, 2), &pool, &cancel);
+            assert!(matches!(error, Err(Error::Limit)));
+            cancel.store(true, Ordering::Relaxed);
+            assert!(matches!(
+                replay::page(&scene, settings(2, 2), &pool, &cancel),
+                Err(Error::Cancelled)
+            ));
+            assert_eq!(pool.usage().live, base);
+        }
+    }
+
+    #[test]
+    fn inline_picture_replays_through_complete_pixel_rows() {
+        let content = "q 2 0 0 2 1 1 cm BI /W 2 /H 2 /BPC 8 /CS /RGB ID R000G000BWWW EI Q";
+        let bytes = pdf(content, 0);
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("圖片 PDF");
+        let scene = doc.read_scene(0).expect("解碼圖片並保存放置");
+        let pool = doc.resolver.pool();
+        let before = pool.usage().live;
+        let image = replay::page(&scene, settings(2, 2), &pool, &cancel).expect("整頁圖片");
+        let mut output = Vec::new();
+        image
+            .rows(&pool, &cancel, |row| {
+                output.extend_from_slice(row);
+                Ok(())
+            })
+            .expect("兩列");
+        assert_eq!(
+            output,
+            [
+                82, 48, 48, 255, 48, 71, 48, 255, 48, 48, 66, 255, 87, 87, 87, 255
+            ]
+        );
+        drop(image);
+        assert_eq!(pool.usage().live, before);
+    }
+
+    #[test]
+    fn late_render_failure_returns_scene_budget() {
+        let bytes = pdf("1 0 0 rg 1 1 1 1 re f 1 1 m 1 2 2 2 2 1 c h f", 0);
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+        let scene = doc.read_scene(0).expect("Scene");
+        let pool = doc.resolver.pool();
+        let baseline = pool.usage().live;
+        assert!(matches!(
+            replay::page(&scene, settings(2, 2), &pool, &cancel),
+            Err(Error::Unsupported)
+        ));
+        assert_eq!(pool.usage().live, baseline);
+        let tiny = crate::buffers::BufferPool::new(15);
+        assert!(matches!(
+            replay::page(&scene, settings(2, 2), &tiny, &cancel),
+            Err(Error::Limit)
+        ));
+        assert_eq!(tiny.usage().live, 0);
+    }
+
+    #[test]
+    #[ignore = "以 P3_PDF_FIXTURES 指定本機唯讀 PDF 目錄"]
+    fn real_document_replay_inventory() {
+        let location = std::env::var_os("P3_PDF_FIXTURES").expect("指定實檔資料夾");
+        let mut inputs: Vec<_> = std::fs::read_dir(location)
+            .expect("資料夾")
+            .map(|entry| entry.expect("項目").path())
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+            })
+            .collect();
+        inputs.sort();
+        assert_ne!(inputs.len(), 0, "至少一份實檔");
+        let mut pages = 0;
+        let mut complete = 0;
+        for (file, path) in inputs.iter().enumerate() {
+            let data = std::fs::read(path).expect("讀取 PDF");
+            let cancel = AtomicBool::new(false);
+            let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).expect("實檔結構");
+            let pool = doc.resolver.pool();
+            for page in 0..doc.pages().len() {
+                pages += 1;
+                match doc.read_scene(page) {
+                    Ok(scene) => {
+                        let before = pool.usage().live;
+                        let result =
+                            replay::page_with_failure(&scene, settings(128, 128), &pool, &cancel);
+                        match result {
+                            Ok(canvas) => {
+                                let mut rows = 0;
+                                canvas
+                                    .rows(&pool, &cancel, |row| {
+                                        assert_eq!(row.len(), 512);
+                                        rows += 1;
+                                        Ok(())
+                                    })
+                                    .expect("完整實檔像素");
+                                assert_eq!(rows, 128);
+                                complete += 1;
+                                println!(
+                                    "file={file} page={page} scene={before} peak={} complete",
+                                    pool.usage().peak
+                                );
+                            }
+                            Err(error) => {
+                                use crate::content::{Event, PathSegment};
+                                let kind = match error.event.and_then(|i| scene.events.get(i)) {
+                                    Some(Event::Path(path))
+                                        if path
+                                            .segments
+                                            .iter()
+                                            .any(|p| matches!(p, PathSegment::Cubic(_))) =>
+                                    {
+                                        "cubic-path"
+                                    }
+                                    Some(Event::Path(_)) => "line-path",
+                                    Some(Event::Text(text)) if text.outline.is_none() => {
+                                        "text-no-outline"
+                                    }
+                                    Some(Event::Text(_)) => "text-outline",
+                                    Some(Event::TextClip(_)) => "text-clip",
+                                    Some(Event::Image(_)) => "image",
+                                    None => "page",
+                                };
+                                println!(
+                                    "file={file} page={page} scene={before} peak={} {kind} event={:?} {:?}",
+                                    pool.usage().peak,
+                                    error.event,
+                                    error.code
+                                );
+                            }
+                        }
+                        assert_eq!(pool.usage().live, before);
+                    }
+                    Err(error) => println!("file={file} page={page} parse={:?}", error.code),
+                }
+            }
+        }
+        println!(
+            "real_files={} pages={pages} complete={complete}",
+            inputs.len()
+        );
+    }
+}

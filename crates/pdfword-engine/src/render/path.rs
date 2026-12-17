@@ -27,13 +27,14 @@ pub(super) struct Limits {
     pub(super) depth: u8,
 }
 
-struct Flatten<'a, F> {
+struct Flatten<'a, F, G> {
     cancel: &'a AtomicBool,
     sink: F,
+    accept: G,
     limits: Limits,
 }
 
-impl<F: FnMut(Piece) -> Result<()>> Flatten<'_, F> {
+impl<F: FnMut(Piece) -> Result<()>, G: FnMut([Point; 4]) -> Result<bool>> Flatten<'_, F, G> {
     fn tick(&mut self) -> Result<()> {
         cancelled(self.cancel)?;
         self.limits.work = self.limits.work.checked_sub(1).ok_or(Error::Limit)?;
@@ -57,7 +58,9 @@ impl<F: FnMut(Piece) -> Result<()>> Flatten<'_, F> {
             return Err(Error::InvalidGeometry);
         }
         let upper = upper.max(lower);
-        if first_error.max(second_error) <= self.limits.tolerance && upper - lower <= length_budget
+        if first_error.max(second_error) <= self.limits.tolerance
+            && upper - lower <= length_budget
+            && (self.accept)(points)?
         {
             return (self.sink)(Piece::CurveLeaf {
                 controls: points,
@@ -90,11 +93,23 @@ pub(super) fn split_cubic([start, first, second, end]: [Point; 4], t: f64) -> [[
 }
 
 /// 逐段交付。收到錯誤時，呼叫端須丟棄已交付的暫存。
+#[cfg(test)]
 pub(super) fn flatten(
     segments: &[PathSegment],
     limits: Limits,
     cancel: &AtomicBool,
+    map: impl FnMut(Point) -> Result<Point>,
+    sink: impl FnMut(Piece) -> Result<()>,
+) -> Result<()> {
+    flatten_with(segments, limits, cancel, map, |_| Ok(true), sink)
+}
+
+pub(super) fn flatten_with(
+    segments: &[PathSegment],
+    limits: Limits,
+    cancel: &AtomicBool,
     mut map: impl FnMut(Point) -> Result<Point>,
+    accept: impl FnMut([Point; 4]) -> Result<bool>,
     sink: impl FnMut(Piece) -> Result<()>,
 ) -> Result<()> {
     if limits.depth > 32
@@ -108,6 +123,7 @@ pub(super) fn flatten(
     let mut flatten = Flatten {
         cancel,
         sink,
+        accept,
         limits,
     };
     let mut point = |p| {

@@ -153,6 +153,8 @@ pub struct Path {
 /// 一個來源字碼及其頁面空間排版證據。
 #[derive(Debug)]
 pub struct Text {
+    /// Type 3 的可見內容由後續 `CharProc` 事件交付。
+    pub char_proc: bool,
     pub stroke_style: TextStroke,
     pub blend_mode: BlendMode,
     pub cluster: Cluster,
@@ -1579,6 +1581,7 @@ impl Interpreter<'_, '_> {
                 }
             }
             self.event(Event::Text(Text {
+                char_proc: font.type3.is_some(),
                 stroke_style: graphics.text_stroke(),
                 blend_mode: graphics.blend_mode,
                 cluster,

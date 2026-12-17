@@ -59,7 +59,7 @@ struct Edge {
 
 impl Edge {
     fn line([a, b]: [Point; 2], layer: usize) -> Result<Option<Self>> {
-        let (low, high, winding) = match a[1].compare(b[1])? {
+        let (low, high, winding) = match a[1].compare(b[1]) {
             Ordering::Less => (a, b, 1),
             Ordering::Equal => return Ok(None),
             Ordering::Greater => (b, a, -1),
@@ -88,10 +88,10 @@ impl Edge {
             .intercept
             .sub(self.intercept)?
             .div(self.slope.sub(other.slope)?)?;
-        if above(y, self.ymin)?
-            && above(y, other.ymin)?
-            && above(self.ymax, y)?
-            && above(other.ymax, y)?
+        if above(y, self.ymin)
+            && above(y, other.ymin)
+            && above(self.ymax, y)
+            && above(other.ymax, y)
         {
             Ok(Some(y))
         } else {
@@ -100,8 +100,8 @@ impl Edge {
     }
 }
 
-fn above(a: Q, b: Q) -> Result<bool> {
-    Ok(a.compare(b)? == Ordering::Greater)
+fn above(a: Q, b: Q) -> bool {
+    a.compare(b) == Ordering::Greater
 }
 
 #[derive(Clone, Copy)]
@@ -124,7 +124,7 @@ fn insert<T: Copy>(
     while lo < hi {
         work.pay(1)?;
         let middle = lo + (hi - lo) / 2;
-        match get_key(values[middle]).compare(key)? {
+        match get_key(values[middle]).compare(key) {
             Ordering::Less => lo = middle + 1,
             Ordering::Equal if matches!(equal, EqualKey::Skip) => return Ok(()),
             _ => hi = middle,
@@ -201,7 +201,7 @@ impl Table {
         for i in 0..self.active.len() {
             work.pay(1)?;
             let edge = self.active[i];
-            if above(edge.ymax, lo)? {
+            if above(edge.ymax, lo) {
                 self.active[retained] = edge;
                 retained += 1;
             }
@@ -209,10 +209,10 @@ impl Table {
         self.active.truncate(retained);
         while let Some(&edge) = self.edges.get(self.next) {
             work.pay(1)?;
-            if !above(hi, edge.ymin)? {
+            if !above(hi, edge.ymin) {
                 break;
             }
-            if above(edge.ymax, lo)? {
+            if above(edge.ymax, lo) {
                 self.active.push(edge)?;
             }
             self.next += 1;
@@ -224,7 +224,7 @@ impl Table {
         self.ordered.truncate(0);
         for &edge in self.active.iter() {
             work.pay(1)?;
-            if !above(edge.ymin, y)? && above(edge.ymax, y)? {
+            if !above(edge.ymin, y) && above(edge.ymax, y) {
                 let x = edge.x(y)?;
                 insert(
                     &mut self.ordered,
@@ -243,7 +243,7 @@ impl Table {
         self.levels.truncate(0);
         let level = |y, levels: &mut ManagedVec<Q>, work: &mut Work<'_>| {
             work.pay(1)?;
-            if above(y, lo)? && above(hi, y)? {
+            if above(y, lo) && above(hi, y) {
                 insert(levels, y, y, |v| v, EqualKey::Skip, work)?;
             }
             Ok(())
@@ -254,7 +254,7 @@ impl Table {
             for &other in &self.active[..i] {
                 work.pay(1)?;
                 if let Some(y) = edge.crossing(other)? {
-                    if above(y, lo)? && above(hi, y)? {
+                    if above(y, lo) && above(hi, y) {
                         level(y, &mut self.levels, work)?;
                     }
                 }
@@ -332,7 +332,7 @@ impl Table {
             let x = Q::from_usize(x)?.add(Q::HALF)?;
             while let Some(&&(crossing, edge)) = edges.peek() {
                 work.pay(1)?;
-                if above(crossing, x)? {
+                if above(crossing, x) {
                     break;
                 }
                 winding.apply(edge)?;

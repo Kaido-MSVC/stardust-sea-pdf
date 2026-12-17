@@ -1,8 +1,9 @@
 //! 描邊的虛線相位。以呼叫端確認的使用者空間弧長為輸入。
 mod arc;
+mod normal;
 mod outline;
 mod runs;
-mod scene;
+pub(super) mod scene;
 
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;

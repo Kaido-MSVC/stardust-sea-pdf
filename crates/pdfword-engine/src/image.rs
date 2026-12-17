@@ -19,6 +19,7 @@ pub struct ImageAsset {
     pub height: usize,
     pub(crate) mask_pixels: usize,
     rgba: ManagedVec<u8>,
+    pub(crate) mask_grid: Option<([usize; 2], Interpolation)>,
 }
 
 impl ImageAsset {
@@ -447,6 +448,7 @@ impl<'a> ImageSpec<'a> {
             width: self.width,
             height: self.height,
             mask_pixels: 0,
+            mask_grid: None,
             rgba,
         })
     }
@@ -612,14 +614,16 @@ pub(crate) fn load<'a>(
         if mask_spec.target_pixels()? > remaining {
             return Err(Error::Limit);
         }
-        Some((mask, mask_kind, mask_spec))
+        let interpolation = interpolate(resolver, mask_dict)?;
+        Some((mask, mask_kind, mask_spec, interpolation))
     } else {
         None
     };
     let mut asset = spec.decode_object(resolver, object, kind, paint, remaining_pixels)?;
-    if let Some((mask, mask_kind, mask_spec)) = mask {
+    if let Some((mask, mask_kind, mask_spec, interpolation)) = mask {
         let mask = mask_spec.decode_object(resolver, &mask, mask_kind, [1.; 3], remaining)?;
-        asset.mask_pixels = mask.width * mask.height;
+        asset.mask_pixels = mask.width.checked_mul(mask.height).ok_or(Error::Limit)?;
+        asset.mask_grid = Some(([mask.width, mask.height], interpolation));
         for (y, row) in asset.rgba.chunks_exact_mut(asset.width * 4).enumerate() {
             resolver.check_cancel()?;
             let sy = y * mask.height / asset.height;

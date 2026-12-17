@@ -1,7 +1,10 @@
 //! P3-3 組合式整頁重放的內部模組。
+mod blend;
 mod clip;
 mod coverage;
 mod path;
+pub(crate) mod replay;
+mod sample;
 mod scan;
 mod storage;
 mod stroke;

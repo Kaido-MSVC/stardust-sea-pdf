@@ -117,9 +117,15 @@ impl Rational {
         self.mul(Self::new(rhs.den, rhs.num)?)
     }
 
-    pub(super) fn compare(self, rhs: Self) -> Result<Ordering> {
-        let (a, b, _) = self.scaled(rhs)?;
-        Ok(a.cmp(&b))
+    pub(super) fn compare(self, rhs: Self) -> Ordering {
+        if self.den == rhs.den || self.sign() != rhs.sign() {
+            return self.num.cmp(&rhs.num);
+        }
+        if let Ok((left, right, _)) = self.scaled(rhs) {
+            return left.cmp(&right);
+        }
+        let order = compare_positive(self.num.abs(), self.den, rhs.num.abs(), rhs.den);
+        if self.num < 0 { order.reverse() } else { order }
     }
 
     pub(super) fn sign(self) -> Ordering {
@@ -135,9 +141,44 @@ impl Rational {
         if self.num < 0 || self.num > self.den {
             return Err(Error::InvalidGeometry);
         }
-        // 負值已在前面排除，整數除法等同 floor。
-        let v = self.mul(Self::new(255, 1)?)?.add(Self::HALF)?;
-        u8::try_from(v.num / v.den).map_err(|_| Error::InvalidGeometry)
+        if let Ok(v) = self.mul(Self::new(255, 1)?).and_then(|v| v.add(Self::HALF)) {
+            return u8::try_from(v.num / v.den).map_err(|_| Error::InvalidGeometry);
+        }
+        // 每個半階都是 (2k-1)/510。用不會溢位的精確比較找最後一階。
+        let (mut lo, mut hi) = (0u16, 256u16);
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let threshold = Self::new(i128::from(2 * mid - 1), 510)?;
+            if self.compare(threshold) == Ordering::Less {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        u8::try_from(lo).map_err(|_| Error::InvalidGeometry)
+    }
+}
+
+/// 以連分數比較。取倒數時翻轉順序，分母依 Euclid 步驟遞減。
+fn compare_positive(mut an: i128, mut ad: i128, mut bn: i128, mut bd: i128) -> Ordering {
+    let mut direction = Ordering::Less;
+    loop {
+        let quotient = (an / ad).cmp(&(bn / bd));
+        let (ar, br) = (an % ad, bn % bd);
+        let current = if quotient != Ordering::Equal {
+            quotient
+        } else if ar == 0 || br == 0 {
+            ar.cmp(&br)
+        } else {
+            (an, ad, bn, bd) = (ad, ar, bd, br);
+            direction = direction.reverse();
+            continue;
+        };
+        return if direction == Ordering::Less {
+            current
+        } else {
+            current.reverse()
+        };
     }
 }
 
@@ -175,7 +216,7 @@ fn clamped(a: Rational, b: Rational) -> Result<Rational> {
 
 /// 以區間量化時，區間內每個值必須落在同一個位元組。
 pub(super) fn alpha_interval([low, high]: [Rational; 2]) -> Result<u8> {
-    if low.compare(high)? == Ordering::Greater {
+    if low.compare(high) == Ordering::Greater {
         return Err(Error::InvalidGeometry);
     }
     let a = low.alpha()?;
@@ -226,20 +267,20 @@ impl CurveWork<'_> {
         let mut low = points[0][1];
         let mut high = low;
         for [_, y] in points {
-            if y.compare(low)? == Ordering::Less {
+            if y.compare(low) == Ordering::Less {
                 low = y;
             }
-            if y.compare(high)? == Ordering::Greater {
+            if y.compare(high) == Ordering::Greater {
                 high = y;
             }
         }
         if high.sign() != Ordering::Greater {
             return Ok([Rational::ZERO; 2]);
         }
-        if low.compare(Rational::ONE)? != Ordering::Less {
+        if low.compare(Rational::ONE) != Ordering::Less {
             return Ok([width; 2]);
         }
-        if low.sign() != Ordering::Less && high.compare(Rational::ONE)? != Ordering::Greater {
+        if low.sign() != Ordering::Less && high.compare(Rational::ONE) != Ordering::Greater {
             return Ok([integral(points)?; 2]);
         }
         if depth == 0 {
@@ -248,7 +289,7 @@ impl CurveWork<'_> {
             } else {
                 low
             };
-            let high = if high.compare(Rational::ONE)? == Ordering::Greater {
+            let high = if high.compare(Rational::ONE) == Ordering::Greater {
                 Rational::ONE
             } else {
                 high
@@ -274,7 +315,7 @@ pub(super) fn curve_alpha(
         return Err(Error::Limit);
     }
     for pair in points.windows(2) {
-        if pair[0][0].compare(pair[1][0])? == Ordering::Greater {
+        if pair[0][0].compare(pair[1][0]) == Ordering::Greater {
             return Err(Error::InvalidGeometry);
         }
     }
@@ -349,6 +390,25 @@ mod tests {
             alpha_interval([fraction(4999, 10000), fraction(5001, 10000)]),
             Err(Error::Limit)
         );
+    }
+
+    #[test]
+    fn exact_order_and_quantization_survive_cross_product_overflow() {
+        use std::cmp::Ordering;
+        let n = i128::MAX;
+        let a = Q::new(n - 1, n).expect("有理數");
+        let b = Q::new(n - 2, n - 1).expect("有理數");
+        assert_eq!(a.compare(b), Ordering::Greater);
+        assert_eq!(
+            Q::ZERO
+                .sub(a)
+                .expect("負數")
+                .compare(Q::ZERO.sub(b).expect("負數")),
+            Ordering::Less
+        );
+        assert_eq!(a.alpha(), Ok(255));
+        assert_eq!(Q::new(n / 2, n).and_then(Q::alpha), Ok(127));
+        assert_eq!(Q::new(n / 2 + 1, n).and_then(Q::alpha), Ok(128));
     }
 
     #[test]

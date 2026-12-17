@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, ManagedVec};
-use crate::content::{ClipShape, FillRule, Matrix, PathSegment, Scene};
+use crate::content::{ClipShape, Event, FillRule, Matrix, PathSegment, Scene};
 use crate::syntax::object::cancelled;
 use crate::{Error, Result};
 
@@ -78,7 +78,17 @@ impl Build<'_> {
 
     fn path(&mut self, pieces: &[PathSegment], rule: FillRule) -> Result<Contours> {
         let mut result = Contours::new(self.pool, rule);
-        let mut start_at = 0;
+        self.append(&mut result, pieces, Ok)?;
+        Ok(result)
+    }
+
+    fn append(
+        &mut self,
+        result: &mut Contours,
+        pieces: &[PathSegment],
+        mut to_page: impl FnMut([f64; 2]) -> Result<[f64; 2]>,
+    ) -> Result<()> {
+        let mut start_at = result.points.len();
         let mut origin = None;
         for &piece in pieces {
             self.tick()?;
@@ -86,7 +96,7 @@ impl Build<'_> {
                 PathSegment::Move(point) => {
                     result.range(start_at..result.points.len(), self.pool)?;
                     start_at = result.points.len();
-                    let point = self.point(point)?;
+                    let point = self.point(to_page(point)?)?;
                     push(&mut result.points, point, self.pool)?;
                     origin = Some(point);
                 }
@@ -95,22 +105,171 @@ impl Build<'_> {
                     if start_at == result.points.len() {
                         push(&mut result.points, start, self.pool)?;
                     }
-                    push(&mut result.points, self.point(point)?, self.pool)?;
+                    push(&mut result.points, self.point(to_page(point)?)?, self.pool)?;
                 }
                 PathSegment::Close => {
                     origin.ok_or(Error::InvalidGeometry)?;
                     result.range(start_at..result.points.len(), self.pool)?;
                     start_at = result.points.len();
                 }
-                PathSegment::Cubic(_) => return Err(Error::Unsupported),
+                PathSegment::Cubic(points) => {
+                    let origin = origin.ok_or(Error::InvalidGeometry)?;
+                    let current = if start_at == result.points.len() {
+                        origin
+                    } else {
+                        *result.points.last().ok_or(Error::InvalidGeometry)?
+                    };
+                    let [a, b, end] = points.map(&mut to_page);
+                    let [a, b, end] = [self.point(a?)?, self.point(b?)?, self.point(end?)?];
+                    // 只有同一直線、依參數依序前進的曲線才可精確化為直邊。
+                    if !straight([current, a, b, end])? {
+                        return Err(Error::Unsupported);
+                    }
+                    if start_at == result.points.len() {
+                        push(&mut result.points, origin, self.pool)?;
+                    }
+                    push(&mut result.points, end, self.pool)?;
+                }
             }
         }
         result.range(start_at..result.points.len(), self.pool)?;
-        Ok(result)
+        Ok(())
     }
 }
 
-/// 幾何邊界交集，文字與曲線路徑須等待完整邊界驗收後接入。
+/// 直邊填色與裁切共用同一個精確座標轉接。
+pub(super) fn path_mask(
+    target: &Target<'_>,
+    path: &[PathSegment],
+    rule: FillRule,
+    to_page: impl FnMut([f64; 2]) -> Result<[f64; 2]>,
+) -> Result<ManagedVec<u8>> {
+    let Target {
+        scene,
+        clip,
+        map,
+        settings,
+        pool,
+        cancel,
+    } = *target;
+    let mut build = Build {
+        map,
+        remaining: settings.work,
+        pool,
+        cancel,
+    };
+    let mut path_data = Contours::new(pool, rule);
+    build.append(&mut path_data, path, to_page)?;
+    let mut contours = ManagedVec::new(pool);
+    contours.reserve_total(path_data.ranges.len())?;
+    for &(start, end) in path_data.ranges.iter() {
+        build.tick()?;
+        contours.push(&path_data.points[start..end])?;
+    }
+    mask(
+        scene,
+        clip,
+        Layer {
+            contours: &contours,
+            rule,
+        },
+        map,
+        Settings {
+            work: build.remaining,
+            ..settings
+        },
+        pool,
+        cancel,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Target<'a> {
+    pub(super) scene: &'a Scene,
+    pub(super) clip: Clip,
+    pub(super) map: Matrix,
+    pub(super) settings: Settings,
+    pub(super) pool: &'a Rc<BufferPool>,
+    pub(super) cancel: &'a AtomicBool,
+}
+
+pub(super) fn triangle_mask(
+    target: &Target<'_>,
+    triangles: &[[[f64; 2]; 3]],
+) -> Result<ManagedVec<u8>> {
+    let Target {
+        scene,
+        clip,
+        map,
+        settings,
+        pool,
+        cancel,
+    } = *target;
+    if triangles.len().checked_mul(3).ok_or(Error::Limit)? > settings.edges {
+        return Err(Error::Limit);
+    }
+    let mut build = Build {
+        map: Matrix([1., 0., 0., 1., 0., 0.]),
+        remaining: settings.work,
+        pool,
+        cancel,
+    };
+    let mut entries = ManagedVec::new(pool);
+    entries.reserve_total(triangles.len())?;
+    for &[a, b, c] in triangles {
+        build.tick()?;
+        entries.push([build.point(a)?, build.point(b)?, build.point(c)?])?;
+    }
+    let mut contours = ManagedVec::new(pool);
+    contours.reserve_total(entries.len())?;
+    for triangle in entries.iter() {
+        build.tick()?;
+        contours.push(&triangle[..])?;
+    }
+    mask(
+        scene,
+        clip,
+        Layer {
+            contours: &contours,
+            rule: FillRule::NonZero,
+        },
+        map,
+        Settings {
+            work: build.remaining,
+            ..settings
+        },
+        pool,
+        cancel,
+    )
+}
+
+fn straight([start, first, second, end]: [Point; 4]) -> Result<bool> {
+    if start == end {
+        return Ok(first == start && second == start);
+    }
+    let dx = end[0].sub(start[0])?;
+    let dy = end[1].sub(start[1])?;
+    let mut previous = Q::ZERO;
+    for point in [first, second] {
+        let x = point[0].sub(start[0])?;
+        let y = point[1].sub(start[1])?;
+        if x.mul(dy)? != y.mul(dx)? {
+            return Ok(false);
+        }
+        let t = if dx == Q::ZERO {
+            y.div(dy)?
+        } else {
+            x.div(dx)?
+        };
+        if t.compare(previous).is_lt() || t.compare(Q::ONE).is_gt() {
+            return Ok(false);
+        }
+        previous = t;
+    }
+    Ok(true)
+}
+
+/// 幾何邊界交集，曲邊仍須等待覆蓋區間接線。
 pub(super) fn mask(
     scene: &Scene,
     clip: Clip,
@@ -152,7 +311,20 @@ pub(super) fn mask(
         build.tick()?;
         match &scene.clips[id].shape {
             ClipShape::Path(path) => owned.push(build.path(path.segments(), path.fill_rule)?)?,
-            ClipShape::Text(_) => return Err(Error::Unsupported),
+            ClipShape::Text(clip) => {
+                let mut glyphs = Contours::new(pool, FillRule::NonZero);
+                for &index in clip.glyph_events() {
+                    build.tick()?;
+                    let Some(Event::Text(text)) = scene.events.get(index) else {
+                        return Err(Error::InvalidGeometry);
+                    };
+                    let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
+                    build.append(&mut glyphs, outline.segments(), |p| {
+                        text.glyph_transform.point(p)
+                    })?;
+                }
+                owned.push(glyphs)?;
+            }
         }
     }
     let mut groups = ManagedVec::new(pool);
@@ -268,6 +440,23 @@ mod tests {
             Err(Error::InvalidGeometry)
         ));
         assert_eq!(pool.usage().live, 0);
+    }
+
+    #[test]
+    fn exact_linear_cubics_preserve_certified_clip_edges() {
+        let p = |x, y| [Q::new(x, 1).expect("整數"), Q::new(y, 1).expect("整數")];
+        assert_eq!(
+            super::straight([p(0, 0), p(1, 2), p(2, 4), p(3, 6)]),
+            Ok(true)
+        );
+        assert_eq!(
+            super::straight([p(0, 0), p(2, 4), p(1, 2), p(3, 6)]),
+            Ok(false)
+        );
+        assert_eq!(
+            super::straight([p(0, 0), p(1, 1), p(2, 4), p(3, 6)]),
+            Ok(false)
+        );
     }
 
     #[test]
