@@ -79,6 +79,40 @@ def affine_coverage(start, end):
                 for left, right in zip(breaks, breaks[1:])), F(0))
 
 
+def graph_intersection(a, b, depth):
+    """以冪次多項式包住兩條高度圖的交集面積，兩圖高度均在 [0, 1]。"""
+    difference = tuple(p - q for p, q in zip(a, b, strict=True))
+
+    def integrate(coefficients, left, right):
+        return sum((c * (right ** i - left ** i) / i
+                    for i, c in enumerate(coefficients, start=1)), F(0))
+
+    def bound(left, right, remaining):
+        low = high = F(0)
+        for i, c in enumerate(difference):
+            start, end = c * left ** i, c * right ** i
+            low += min(start, end)
+            high += max(start, end)
+        if high <= 0:
+            exact = integrate(a, left, right)
+            return exact, exact, 1
+        if low >= 0:
+            exact = integrate(b, left, right)
+            return exact, exact, 1
+        if remaining == 0:
+            integral_a = integrate(a, left, right)
+            integral_b = integrate(b, left, right)
+            width = right - left
+            return (max(integral_a - width * high, integral_b + width * low),
+                    min(integral_a, integral_b), 1)
+        mid = (left + right) / 2
+        lo_a, hi_a, nodes_a = bound(left, mid, remaining - 1)
+        lo_b, hi_b, nodes_b = bound(mid, right, remaining - 1)
+        return lo_a + lo_b, hi_a + hi_b, 1 + nodes_a + nodes_b
+
+    return bound(F(0), F(1), depth)
+
+
 def q8(value):
     return int(255 * max(F(0), min(F(1), value)) + F(1, 2))
 
@@ -142,6 +176,21 @@ def main():
         assert upper == F(2, 4**depth)
         print(f"quadratic depth={depth} leaves={2**depth} bound={upper} "
               f"elapsed_ms={(perf_counter()-start)*1000:.3f}")
+    # A=4x(1−x)。分別在 x=3/4、x=1/5 交換較低的邊界。
+    for name, other, exact, alpha in [
+        ("curve-line", (0, 1, 0), F(37, 96), 98),
+        ("curve-curve", (1, -2, 1), F(6, 25), 61),
+    ]:
+        previous_width = F(1)
+        for depth in (4, 8, 12):
+            start = perf_counter()
+            lo, hi, nodes = graph_intersection((0, 4, -4), other, depth)
+            width = hi - lo
+            assert lo <= exact <= hi and width <= previous_width
+            previous_width = width
+            print(f"{name} depth={depth} width={width} nodes={nodes} "
+                  f"q={q8(lo)}..{q8(hi)} elapsed_ms={(perf_counter()-start)*1000:.3f}")
+        assert width <= F(1, 4096) and q8(lo) == alpha == q8(hi)
     # 直接比較閾值是不充分的。區間跨過量化分界仍需裁決。
     low, high = F(1, 2) - F(1, 16384), F(1, 2) + F(1, 16384)
     assert high - low < F(1, 4096) and (q8(low), q8(high)) == (127, 128)

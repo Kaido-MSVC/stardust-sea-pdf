@@ -1090,6 +1090,63 @@ fn p3_embedded_outlines_keep_gid_and_pdf_advance_when_actual_text_replaces_unico
 }
 
 #[test]
+fn p3_simple_truetype_uses_builtin_byte_map_without_pdf_encoding() {
+    use pdfword_engine::content::{Event, PathSegment};
+
+    let original = include_bytes!("fixtures/p3-font/test.ttf");
+    let table_count = u16::from_be_bytes([original[4], original[5]]);
+    let end = 12 + 16 * usize::from(table_count);
+    let offset = u32::try_from(original.len() + 16).expect("合成字型大小");
+    let mut font = original[..12].to_vec();
+    font[4..6].copy_from_slice(&(table_count + 1).to_be_bytes());
+    font.extend_from_slice(b"cmap");
+    font.extend_from_slice(&[0; 4]); // 解析測例無須驗證表校驗碼。
+    font.extend_from_slice(&offset.to_be_bytes());
+    font.extend_from_slice(&274u32.to_be_bytes());
+    for table in original[12..end].chunks_exact(16) {
+        let address = u32::from_be_bytes(table[8..12].try_into().expect("表位址"));
+        font.extend_from_slice(&table[..8]);
+        font.extend_from_slice(&(address + 16).to_be_bytes());
+        font.extend_from_slice(&table[12..]);
+    }
+    font.extend_from_slice(&original[end..]);
+    // Macintosh (1, 0) format 0。原始字碼 0x81 指向 GID 1，
+    // Unicode U+6F22 僅供擷取，不能用來反查此表。
+    font.extend_from_slice(&[0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 12, 0, 0, 1, 6, 0, 0]);
+    let mut glyphs = [0u8; 256];
+    glyphs[0x81] = 1;
+    font.extend_from_slice(&glyphs);
+
+    let mut pdf = Pdf::new();
+    let mut entries = pdf.pages(
+        CATALOG,
+        PAGES,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    let text = b"BT /F 10 Tf 1 0 0 1 50 70 Tm <8182> Tj ET";
+    let unicode =
+        b"1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <81> <6F22> endbfchar";
+    entries.extend([
+        (4, pdf.stream(4, &format!("/Length {}", text.len()), text), 0, 'n'),
+        (5, pdf.object(5, 0, b"<< /Subtype /TrueType /BaseFont /Synthetic /FirstChar 129 /LastChar 130 /Widths [810 400] /FontDescriptor << /Flags 4 /Ascent 800 /Descent -200 /FontFile2 6 0 R >> /ToUnicode 7 0 R >>"), 0, 'n'),
+        (6, pdf.stream(6, &format!("/Length {}", font.len()), &font), 0, 'n'),
+        (7, pdf.stream(7, &format!("/Length {}", unicode.len()), unicode), 0, 'n'),
+    ]);
+    pdf.table(&entries, "/Size 8 /Root 1 0 R");
+    let cancel = AtomicBool::new(false);
+    let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("合成 PDF");
+    let scene = doc.read_scene(0).expect("讀取內建編碼字型");
+    let [Event::Text(first), Event::Text(unmapped)] = scene.events.as_slice() else {
+        panic!("合成頁應保留兩個文字事件");
+    };
+    let glyph = first.outline.as_ref().expect("原始字碼 0x81 有輪廓");
+    assert_eq!(glyph.gid, 1);
+    assert_eq!(first.cluster.text, "漢");
+    assert!(glyph.segments().contains(&PathSegment::Line([100., 0.])));
+    assert!(unmapped.outline.is_none(), "未定義字碼不可變成空白字形");
+}
+
+#[test]
 fn p2_form_resources_and_budget_and_cycle() {
     use pdfword_engine::content::{Event, PathSegment};
     let mut pdf = Pdf::new();

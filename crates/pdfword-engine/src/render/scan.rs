@@ -8,7 +8,7 @@ use crate::content::FillRule;
 use crate::syntax::object::cancelled;
 use crate::{Error, Result};
 
-use super::coverage::{self, Rational as Q};
+use super::coverage::{self, Area, Rational as Q};
 
 pub(super) type Point = [Q; 2];
 
@@ -58,6 +58,15 @@ struct Edge {
 }
 
 impl Edge {
+    fn compare(self, other: Self) -> Ordering {
+        self.ymin
+            .compare(other.ymin)
+            .then_with(|| self.ymax.compare(other.ymax))
+            .then_with(|| self.layer.cmp(&other.layer))
+            .then_with(|| self.slope.compare(other.slope))
+            .then_with(|| self.intercept.compare(other.intercept))
+    }
+
     fn line([a, b]: [Point; 2], layer: usize) -> Result<Option<Self>> {
         let (low, high, winding) = match a[1].compare(b[1]) {
             Ordering::Less => (a, b, 1),
@@ -80,22 +89,36 @@ impl Edge {
         self.intercept.add(self.slope.mul(y)?)
     }
 
-    fn crossing(self, other: Self) -> Result<Option<Q>> {
-        if self.slope == other.slope {
+    fn crossing(self, other: Self, lo: Q, hi: Q) -> Result<Option<Q>> {
+        let lower = [self.ymin, other.ymin]
+            .into_iter()
+            .fold(lo, |a, b| if above(a, b) { a } else { b });
+        let upper = [self.ymax, other.ymax]
+            .into_iter()
+            .fold(hi, |a, b| if above(a, b) { b } else { a });
+        if !above(upper, lower) || self.slope == other.slope {
             return Ok(None);
         }
-        let y = other
-            .intercept
-            .sub(self.intercept)?
-            .div(self.slope.sub(other.slope)?)?;
-        if above(y, self.ymin)
-            && above(y, other.ymin)
-            && above(self.ymax, y)
-            && above(other.ymax, y)
-        {
-            Ok(Some(y))
-        } else {
-            Ok(None)
+        let intersection = || {
+            other
+                .intercept
+                .sub(self.intercept)?
+                .div(self.slope.sub(other.slope)?)
+        };
+        match intersection() {
+            Ok(y) => Ok((above(y, lower) && above(upper, y)).then_some(y)),
+            Err(Error::Limit) => {
+                // 線性差值只會在端點順序相反時於共同開區間內有交點。
+                // 若可證明交點在區間外，無須表示該交點的有理數。
+                let first = self.x(lower)?.compare(other.x(lower)?);
+                let last = self.x(upper)?.compare(other.x(upper)?);
+                if first == Ordering::Equal || last != first.reverse() {
+                    Ok(None)
+                } else {
+                    Err(Error::Limit)
+                }
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -114,8 +137,7 @@ enum EqualKey {
 fn insert<T: Copy>(
     values: &mut ManagedVec<T>,
     item: T,
-    key: Q,
-    get_key: impl Fn(T) -> Q,
+    compare: impl Fn(T, T) -> Ordering,
     equal: EqualKey,
     work: &mut Work<'_>,
 ) -> Result<()> {
@@ -124,7 +146,7 @@ fn insert<T: Copy>(
     while lo < hi {
         work.pay(1)?;
         let middle = lo + (hi - lo) / 2;
-        match get_key(values[middle]).compare(key) {
+        match compare(values[middle], item) {
             Ordering::Less => lo = middle + 1,
             Ordering::Equal if matches!(equal, EqualKey::Skip) => return Ok(()),
             _ => hi = middle,
@@ -196,6 +218,32 @@ struct Table {
 }
 
 impl Table {
+    fn combine_coincident_edges(&mut self, work: &mut Work<'_>) -> Result<()> {
+        let mut write = 0;
+        let mut index = 0;
+        while let Some(&edge) = self.edges.get(index) {
+            work.pay(1)?;
+            let mut winding = edge.winding;
+            index += 1;
+            while let Some(&next) = self.edges.get(index) {
+                work.pay(1)?;
+                if edge.compare(next) != Ordering::Equal {
+                    break;
+                }
+                winding = winding.checked_add(next.winding).ok_or(Error::Limit)?;
+                index += 1;
+            }
+            // 同層、同區間、同一直線的交點繞數須同時更新。相反
+            // 的內邊完全相消，避免描邊三角化引入額外有理數積分。
+            if winding != 0 {
+                self.edges[write] = Edge { winding, ..edge };
+                write += 1;
+            }
+        }
+        self.edges.truncate(write);
+        Ok(())
+    }
+
     fn update(&mut self, lo: Q, hi: Q, work: &mut Work<'_>) -> Result<()> {
         let mut retained = 0;
         for i in 0..self.active.len() {
@@ -229,8 +277,7 @@ impl Table {
                 insert(
                     &mut self.ordered,
                     (x, edge),
-                    x,
-                    |v| v.0,
+                    |left, right| left.0.compare(right.0),
                     EqualKey::Keep,
                     work,
                 )?;
@@ -244,7 +291,7 @@ impl Table {
         let level = |y, levels: &mut ManagedVec<Q>, work: &mut Work<'_>| {
             work.pay(1)?;
             if above(y, lo) && above(hi, y) {
-                insert(levels, y, y, |v| v, EqualKey::Skip, work)?;
+                insert(levels, y, Q::compare, EqualKey::Skip, work)?;
             }
             Ok(())
         };
@@ -253,10 +300,8 @@ impl Table {
             level(edge.ymax, &mut self.levels, work)?;
             for &other in &self.active[..i] {
                 work.pay(1)?;
-                if let Some(y) = edge.crossing(other)? {
-                    if above(y, lo) && above(hi, y) {
-                        level(y, &mut self.levels, work)?;
-                    }
+                if let Some(y) = edge.crossing(other, lo, hi)? {
+                    level(y, &mut self.levels, work)?;
                 }
             }
         }
@@ -265,7 +310,7 @@ impl Table {
 
     fn accumulate(
         &mut self,
-        row: &mut [Q],
+        row: &mut [Area],
         winding: &mut Winding<'_>,
         lo: Q,
         hi: Q,
@@ -306,7 +351,7 @@ impl Table {
                             } else {
                                 coverage::pixel(left, right, Q::from_usize(x)?, height)?
                             };
-                            *value = value.add(area)?;
+                            value.add(area)?;
                         }
                     }
                     _ => {}
@@ -412,8 +457,7 @@ pub(super) fn masked<'a>(
                     insert(
                         &mut table.edges,
                         edge,
-                        edge.ymin,
-                        |v| v.ymin,
+                        Edge::compare,
                         EqualKey::Keep,
                         &mut work,
                     )?;
@@ -421,6 +465,7 @@ pub(super) fn masked<'a>(
             }
         }
     }
+    table.combine_coincident_edges(&mut work)?;
     let mut winding = Winding {
         layers,
         counts: ManagedVec::new(pool),
@@ -432,7 +477,7 @@ pub(super) fn masked<'a>(
     let mut area = ManagedVec::new(pool);
     if matches!(sampling, Sampling::Area) {
         table.levels.reserve_total(levels)?;
-        area.resize(width, Q::ZERO)?;
+        area.resize(width, Area::ZERO)?;
     }
     let mut canvas = ManagedVec::new(pool);
     canvas.resize(capacity, 0)?;
@@ -445,7 +490,7 @@ pub(super) fn masked<'a>(
             Sampling::Center => table.centers(row, &mut winding, lo.add(Q::HALF)?, &mut work)?,
             Sampling::Area => {
                 work.pay(width)?;
-                area.fill(Q::ZERO);
+                area.fill(Area::ZERO);
                 table.accumulate(&mut area, &mut winding, lo, hi, &mut work)?;
                 for (byte, &coverage) in row.iter_mut().zip(area.iter()) {
                     work.pay(1)?;
@@ -592,6 +637,25 @@ mod tests {
         let out = triangles(&[a, b, a], settings(1, 1, Sampling::Area), &pool, &cancel)
             .expect("重疊同繞向三角形");
         assert_eq!(&out[..], &[255]);
+    }
+
+    #[test]
+    fn narrow_triangulated_strip_does_not_integrate_its_internal_diagonal() {
+        let pool = BufferPool::new(1 << 18);
+        let cancel = AtomicBool::new(false);
+        let a = [0.123_456_789_012_345, 0.789_123_456_789_123];
+        let b = [1.876_543_210_987_654, a[1]];
+        let c = [b[0], 0.862_345_678_901_234];
+        let d = [a[0], c[1]];
+        // 每格覆蓋其寬與高的乘積，兩格皆落在 alpha 16 的量化區間。
+        let out = triangles(
+            &[[a, b, c], [a, c, d]],
+            settings(2, 1, Sampling::Area),
+            &pool,
+            &cancel,
+        )
+        .expect("內部共邊不改變矩形覆蓋");
+        assert_eq!(&out[..], &[16, 16]);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use skrifa::raw::ps::cff::{CffFontRef, index::Index};
 use skrifa::raw::ps::cs::{self, CharstringContext, CharstringKind, NopFilterSink, TransformSink};
 use skrifa::raw::ps::error::Error as PsError;
 use skrifa::raw::ps::string::Sid;
+use skrifa::raw::tables::cmap::PlatformId;
 use skrifa::raw::types::Fixed;
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
@@ -27,6 +28,7 @@ pub(super) struct Embedded {
     data: ManagedVec<u8>,
     cid_map: Option<ManagedVec<u8>>,
     raw_cff: bool,
+    builtin_truetype_encoding: bool,
 }
 
 impl Embedded {
@@ -71,6 +73,8 @@ impl Embedded {
             data,
             cid_map,
             raw_cff,
+            builtin_truetype_encoding: field(dict, b"Encoding").is_none()
+                && field(dict, b"Subtype").map(Value::name).transpose()? == Some(b"TrueType"),
         }))
     }
 
@@ -118,6 +122,8 @@ impl Embedded {
                             .map_or(0, |bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
                     });
                     Some(GlyphId::new(u32::from(mapped)))
+                } else if self.builtin_truetype_encoding {
+                    builtin_glyph_id(&font, code, cancel)?
                 } else {
                     character.and_then(|ch| font.charmap().map(ch))
                 };
@@ -153,6 +159,53 @@ impl Embedded {
             })
         }))
     }
+}
+
+// ISO 32000-1 §9.6.6.4：沒有 Encoding 的簡單 TrueType 字型
+// 以 PDF 原始字碼查內建 cmap，ToUnicode 只用於文字擷取。
+fn builtin_glyph_id(font: &FontRef<'_>, code: u32, cancel: &AtomicBool) -> Result<Option<GlyphId>> {
+    if code > u32::from(u8::MAX) {
+        return Err(Error::Malformed);
+    }
+    let Ok(cmap) = font.cmap() else {
+        return Ok(None);
+    };
+    let mut mac_roman = None;
+    for record in cmap.encoding_records() {
+        cancelled(cancel)?;
+        if record.encoding_id() != 0 {
+            continue;
+        }
+        match record.platform_id() {
+            PlatformId::Windows => {
+                let subtable = record
+                    .subtable(cmap.offset_data())
+                    .map_err(|_| Error::Malformed)?;
+                let mut hits = [0, 0xf000, 0xf100, 0xf200]
+                    .into_iter()
+                    .filter_map(|prefix| subtable.map_codepoint(prefix + code))
+                    .filter(|gid| *gid != GlyphId::NOTDEF);
+                let first = hits.next();
+                if hits.any(|other| Some(other) != first) {
+                    return Err(Error::Malformed);
+                }
+                return Ok(first);
+            }
+            PlatformId::Macintosh if mac_roman.is_none() => mac_roman = Some(record),
+            _ => {}
+        }
+    }
+    mac_roman
+        .map(|record| {
+            let subtable = record
+                .subtable(cmap.offset_data())
+                .map_err(|_| Error::Malformed)?;
+            Ok(subtable
+                .map_codepoint(code)
+                .filter(|gid| *gid != GlyphId::NOTDEF))
+        })
+        .transpose()
+        .map(Option::flatten)
 }
 
 fn read_program(resolver: &mut Resolver<'_>, value: &Value) -> Result<ManagedVec<u8>> {

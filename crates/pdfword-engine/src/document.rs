@@ -612,6 +612,7 @@ mod replay_tests {
     use crate::{Error, Limits};
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
 
     fn settings(width: usize, height: usize) -> replay::Settings {
         replay::Settings {
@@ -627,31 +628,41 @@ mod replay_tests {
     }
 
     fn pdf(content: &str, rotation: usize) -> Vec<u8> {
+        pdf_with_resources(content, rotation, "", &[])
+    }
+
+    fn pdf_with_resources(
+        content: &str,
+        rotation: usize,
+        resources: &str,
+        objects: &[String],
+    ) -> Vec<u8> {
         let mut pdf = b"%PDF-1.7\n".to_vec();
         let bodies = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
             "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_owned(),
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 4 4] /CropBox [1 1 3 3] /Rotate {rotation} /UserUnit 2 /Contents 4 0 R /Resources << /ExtGState << /M << /BM /Multiply /ca .5 >> >> >> >>"
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 4 4] /CropBox [1 1 3 3] /Rotate {rotation} /UserUnit 2 /Contents 4 0 R /Resources << /ExtGState << /M << /BM /Multiply /ca .5 >> >> {resources} >> >>"
             ),
             format!(
                 "<< /Length {} >>\nstream\n{content}\nendstream",
                 content.len()
             ),
         ];
-        let mut offsets = [0; 4];
-        for (index, body) in bodies.iter().enumerate() {
-            offsets[index] = pdf.len();
+        let mut offsets = Vec::new();
+        for (index, body) in bodies.iter().chain(objects).enumerate() {
+            offsets.push(pdf.len());
             writeln!(pdf, "{} 0 obj\n{body}\nendobj", index + 1).expect("物件");
         }
         let xref = pdf.len();
-        writeln!(pdf, "xref\n0 5\n0000000000 65535 f ").expect("xref");
+        let size = offsets.len() + 1;
+        writeln!(pdf, "xref\n0 {size}\n0000000000 65535 f ").expect("xref");
         for offset in offsets {
             writeln!(pdf, "{offset:010} 00000 n ").expect("xref entry");
         }
         writeln!(
             pdf,
-            "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+            "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
         )
         .expect("trailer");
         pdf
@@ -725,6 +736,156 @@ mod replay_tests {
     }
 
     #[test]
+    fn external_masks_replay_from_their_own_sample_grid() {
+        use crate::content::Event;
+
+        for (key, mask, alphas) in [
+            (
+                "SMask",
+                "/ColorSpace /DeviceGray /BitsPerComponent 8 /Interpolate true /Length 5 >>\nstream\nFF00>",
+                [0, 32, 96, 0],
+            ),
+            (
+                "Mask",
+                "/ImageMask true /BitsPerComponent 1 /Length 3 >>\nstream\n80>",
+                [128, 128, 0, 0],
+            ),
+        ] {
+            let images = [
+                format!(
+                    "<< /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Interpolate true /{key} 6 0 R /Filter /ASCIIHexDecode /Length 7 >>\nstream\n00FF00>\nendstream"
+                ),
+                format!(
+                    "<< /Subtype /Image /Width 2 /Height 1 /Decode [1 0] /Filter /ASCIIHexDecode {mask}\nendstream"
+                ),
+            ];
+            let bytes = pdf_with_resources(
+                "q /M gs 1 1 1.5 2 re W n 2 0 0 2 1 1 cm /Im Do Q q 2 0 0 2 9 1 cm /Im Do Q",
+                0,
+                "/XObject << /Im 5 0 R >>",
+                &images,
+            );
+            let cancel = AtomicBool::new(false);
+            let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+            let pool = doc.resolver.pool();
+            let scene = doc.read_scene(0).expect("Scene");
+            let [Event::Image(first), Event::Image(second)] = scene.events.as_slice() else {
+                panic!("同一圖片有兩個放置事件");
+            };
+            assert!(std::rc::Rc::ptr_eq(&first.asset, &second.asset));
+            let baseline = pool.usage().live;
+            let canvas = replay::page(&scene, settings(4, 1), &pool, &cancel).expect("外部遮罩");
+            let expected = alphas.map(|a| if a == 0 { [0; 4] } else { [0, 255, 0, a] });
+            let mut rows = 0;
+            canvas
+                .rows(&pool, &cancel, |row| {
+                    rows += 1;
+                    assert_eq!(row, expected.as_flattened(), "{key}");
+                    Ok(())
+                })
+                .expect("交付遮罩列");
+            assert_eq!(rows, 1);
+            drop(canvas);
+            assert_eq!(pool.usage().live, baseline);
+            drop(scene);
+            drop(doc);
+            assert_eq!(pool.usage().live, 0);
+        }
+    }
+
+    #[test]
+    fn text_clip_applies_nonzero_to_combined_straight_glyph_subpaths() {
+        use std::fmt::Write as _;
+
+        let font = include_bytes!("../tests/fixtures/p3-font/test.ttf");
+        let mut program = format!(
+            "<< /Filter /ASCIIHexDecode /Length {} >>\nstream\n",
+            font.len() * 2 + 1
+        );
+        for byte in font {
+            write!(&mut program, "{byte:02X}").expect("合成字型");
+        }
+        program.push_str(">\nendstream");
+        let objects = [
+            "<< /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /DescendantFonts [6 0 R] >>".to_owned(),
+            "<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /FontFile2 7 0 R >> >>".to_owned(),
+            program,
+        ];
+        // 第二個 Tm 交換三角形底邊兩端，保留頂點，形狀相同而繞向相反。
+        for (second, ink) in [("1 0 0 1 1 1", [255, 0, 0, 128]), ("-1 0 1 1 2 1", [0; 4])] {
+            let contents = format!(
+                "BT /F 10 Tf 7 Tr 1 0 0 1 1 1 Tm <0001> Tj {second} Tm <0001> Tj ET 1 0 0 rg 1 1 2 2 re f"
+            );
+            let bytes = pdf_with_resources(&contents, 0, "/Font << /F 5 0 R >>", &objects);
+            let cancel = AtomicBool::new(false);
+            let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+            let scene = doc.read_scene(0).expect("保留 ET 的兩個字形");
+            let pool = doc.resolver.pool();
+            let baseline = pool.usage().live;
+            let canvas =
+                replay::page(&scene, settings(2, 2), &pool, &cancel).expect("文字幾何裁切");
+            let mut rgba = Vec::new();
+            canvas
+                .rows(&pool, &cancel, |row| {
+                    rgba.extend_from_slice(row);
+                    Ok(())
+                })
+                .expect("交付兩列");
+            assert_eq!(rgba, [[0; 4], [0; 4], ink, [0; 4]].as_flattened());
+            drop(canvas);
+            assert_eq!(pool.usage().live, baseline);
+        }
+    }
+
+    #[test]
+    fn text_clip_rejects_unresolved_outline_even_for_byte_twenty_hex() {
+        let bytes = pdf_with_resources(
+            "BT /F 10 Tf 7 Tr <20> Tj ET 1 1 2 2 re f",
+            0,
+            "/Font << /F 5 0 R >>",
+            &["<< /Subtype /TrueType /BaseFont /Unresolved /Encoding << /Differences [32 /A] >> >>".to_owned()],
+        );
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+        let error = doc.read_scene(0).expect_err("必要的裁切輪廓缺失");
+        assert_eq!(error.code, Error::Unsupported);
+    }
+
+    #[test]
+    fn type3_charproc_replay_respects_font_matrix_and_order() {
+        let glyph = "1 0 d0 0 1 0 rg 0 0 1 1 re f";
+        let objects = [
+            "<< /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [.1 0 0 .1 .02 0] /Encoding << /Differences [65 /A] >> /CharProcs << /A 6 0 R >> /FirstChar 65 /LastChar 65 /Widths [1] >>".to_owned(),
+            format!("<< /Length {} >>\nstream\n{glyph}\nendstream", glyph.len()),
+        ];
+        let bytes = pdf_with_resources(
+            "1 0 0 rg 1 1 2 1 re f BT /F 10 Tf 1 0 0 1 1 1 Tm (A) Tj ET 0 0 1 rg 2 1 1 1 re f",
+            0,
+            "/Font << /F 5 0 R >>",
+            &objects,
+        );
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("Type 3 PDF");
+        let scene = doc.read_scene(0).expect("保存 CharProc 事件");
+        let pool = doc.resolver.pool();
+        let baseline = pool.usage().live;
+        let canvas = replay::page(&scene, settings(2, 2), &pool, &cancel).expect("重放 CharProc");
+        let mut rgba = Vec::new();
+        canvas
+            .rows(&pool, &cancel, |row| {
+                rgba.extend_from_slice(row);
+                Ok(())
+            })
+            .expect("交付兩列");
+        assert_eq!(
+            rgba,
+            [0, 0, 0, 0, 0, 0, 0, 0, 51, 204, 0, 255, 0, 0, 255, 255]
+        );
+        drop(canvas);
+        assert_eq!(pool.usage().live, baseline);
+    }
+
+    #[test]
     fn late_render_failure_returns_scene_budget() {
         let bytes = pdf("1 0 0 rg 1 1 1 1 re f 1 1 m 1 2 2 2 2 1 c h f", 0);
         let cancel = AtomicBool::new(false);
@@ -758,27 +919,48 @@ mod replay_tests {
             })
             .collect();
         inputs.sort();
-        assert_ne!(inputs.len(), 0, "至少一份實檔");
+        assert_eq!(inputs.len(), 6, "P2 基準文件");
+        let output = std::env::var_os("P3_RGBA_OUTPUT").map(std::path::PathBuf::from);
         let mut pages = 0;
+        let mut scenes = 0;
         let mut complete = 0;
         for (file, path) in inputs.iter().enumerate() {
+            println!(
+                "file={file} input={:?}",
+                path.file_name().expect("輸入檔名")
+            );
             let data = std::fs::read(path).expect("讀取 PDF");
             let cancel = AtomicBool::new(false);
             let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).expect("實檔結構");
             let pool = doc.resolver.pool();
             for page in 0..doc.pages().len() {
                 pages += 1;
-                match doc.read_scene(page) {
+                let started = Instant::now();
+                let parsed = doc.read_scene(page);
+                let scene_us = started.elapsed().as_micros();
+                let render_us = match parsed {
                     Ok(scene) => {
+                        scenes += 1;
                         let before = pool.usage().live;
+                        let started = Instant::now();
                         let result =
                             replay::page_with_failure(&scene, settings(128, 128), &pool, &cancel);
                         match result {
                             Ok(canvas) => {
+                                let mut artifact = output.as_ref().map(|dir| {
+                                    std::fs::OpenOptions::new()
+                                        .create_new(true)
+                                        .write(true)
+                                        .open(dir.join(format!("file-{file}-page-{page}.rgba")))
+                                        .expect("建立逐頁 RGBA8 證據")
+                                });
                                 let mut rows = 0;
                                 canvas
                                     .rows(&pool, &cancel, |row| {
                                         assert_eq!(row.len(), 512);
+                                        if let Some(file) = &mut artifact {
+                                            file.write_all(row).expect("寫入 RGBA8 列");
+                                        }
                                         rows += 1;
                                         Ok(())
                                     })
@@ -791,42 +973,97 @@ mod replay_tests {
                                 );
                             }
                             Err(error) => {
-                                use crate::content::{Event, PathSegment};
-                                let kind = match error.event.and_then(|i| scene.events.get(i)) {
-                                    Some(Event::Path(path))
-                                        if path
-                                            .segments
-                                            .iter()
-                                            .any(|p| matches!(p, PathSegment::Cubic(_))) =>
-                                    {
-                                        "cubic-path"
-                                    }
-                                    Some(Event::Path(_)) => "line-path",
-                                    Some(Event::Text(text)) if text.outline.is_none() => {
-                                        "text-no-outline"
-                                    }
-                                    Some(Event::Text(_)) => "text-outline",
-                                    Some(Event::TextClip(_)) => "text-clip",
-                                    Some(Event::Image(_)) => "image",
-                                    None => "page",
-                                };
                                 println!(
-                                    "file={file} page={page} scene={before} peak={} {kind} event={:?} {:?}",
+                                    "file={file} page={page} scene={before} peak={} event={:?} {:?}",
                                     pool.usage().peak,
                                     error.event,
                                     error.code
                                 );
+                                if let Some(event) = error.event.and_then(|i| scene.events.get(i)) {
+                                    replay_event_details(event);
+                                }
                             }
                         }
                         assert_eq!(pool.usage().live, before);
+                        Some(started.elapsed().as_micros())
                     }
-                    Err(error) => println!("file={file} page={page} parse={:?}", error.code),
-                }
+                    Err(error) => {
+                        println!("file={file} page={page} parse={:?}", error.code);
+                        None
+                    }
+                };
+                println!(
+                    "file={file} page={page} scene_us={scene_us} render_us={render_us:?} live_after_scene={}",
+                    pool.usage().live
+                );
             }
+            drop(doc);
+            assert_eq!(pool.usage().live, 0, "實檔池最終歸還");
         }
+        assert_eq!(pages, 10, "P2 基準頁數");
         println!(
-            "real_files={} pages={pages} complete={complete}",
+            "real_files={} pages={pages} scenes={scenes} complete={complete}",
             inputs.len()
         );
+    }
+
+    fn replay_event_details(event: &crate::content::Event) {
+        use crate::content::{Event, PathSegment};
+        match event {
+            Event::Path(path) => {
+                let cubics = path
+                    .segments
+                    .iter()
+                    .filter(|segment| matches!(segment, PathSegment::Cubic(_)))
+                    .count();
+                println!(
+                    "path source={:?} points={:?} cubics={cubics} fill={:?} stroke={:?} ctm={:?} width={} cap={} join={} miter={} dash={:?} phase={} clip={:?}/{:?} alpha={}/{} blend={:?}",
+                    path.source,
+                    path.segments,
+                    path.fill,
+                    path.stroke,
+                    path.stroke_ctm,
+                    path.line_width,
+                    path.line_cap,
+                    path.line_join,
+                    path.miter_limit,
+                    path.dash,
+                    path.dash_phase,
+                    path.clip,
+                    path.clip_id,
+                    path.fill_alpha,
+                    path.stroke_alpha,
+                    path.blend_mode,
+                );
+            }
+            Event::Text(text) => {
+                let glyph = text.outline.as_ref().map(|outline| {
+                    let segments = outline.segments();
+                    let cubics = segments
+                        .iter()
+                        .filter(|s| matches!(s, PathSegment::Cubic(_)));
+                    (outline.gid, segments.len(), cubics.count())
+                });
+                println!(
+                    "text source={:?} font={:?} cid={:?} glyph={glyph:?} char_proc={} mode={} size={} matrix={:?} glyph_matrix={:?} stroke={:?} clip={:?}/{:?} alpha={}/{} blend={:?}",
+                    text.cluster.source,
+                    String::from_utf8_lossy(&text.font),
+                    text.cluster.cid,
+                    text.char_proc,
+                    text.mode,
+                    text.font_size,
+                    text.transform,
+                    text.glyph_transform,
+                    text.stroke_style,
+                    text.clip,
+                    text.clip_id,
+                    text.fill_alpha,
+                    text.stroke_alpha,
+                    text.blend_mode,
+                );
+            }
+            Event::TextClip(clip) => println!("text_clip glyphs={}", clip.glyph_events().len()),
+            Event::Image(image) => println!("image source={:?}", image.source),
+        }
     }
 }

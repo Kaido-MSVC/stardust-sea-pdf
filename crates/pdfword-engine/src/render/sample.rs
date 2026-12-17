@@ -2,7 +2,7 @@
 use std::sync::atomic::AtomicBool;
 
 use crate::content::Matrix;
-use crate::image::{Interpolation, Placement};
+use crate::image::{ExternalMask, Interpolation, Placement};
 use crate::syntax::object::cancelled;
 use crate::{Error, Result};
 
@@ -77,6 +77,7 @@ struct Image<'a> {
 
 pub(super) struct Sampler<'a> {
     image: Image<'a>,
+    mask: Option<&'a ExternalMask>,
     inverse: Transform,
     cancel: &'a AtomicBool,
 }
@@ -89,26 +90,27 @@ impl<'a> Sampler<'a> {
     ) -> Result<Self> {
         cancelled(cancel)?;
         let asset = &placement.asset;
-        if let Some((dims, mode)) = asset.mask_grid {
-            // 既有 RGBA 已合入外部遮罩。相同格位且皆最近鄰時，
-            // 合併 alpha 可直接重用。其餘情形需保留獨立遮罩格位。
-            if dims != [asset.width, asset.height]
-                || mode != Interpolation::Off
-                || placement.interpolate != Interpolation::Off
-            {
-                return Err(Error::Unsupported);
-            }
-        }
-        Self::new(
+        let mask = asset.external.as_ref();
+        let mut sampler = Self::new(
             Image {
                 width: asset.width,
                 height: asset.height,
-                rgba: asset.rgba(),
+                rgba: mask.map_or_else(|| asset.rgba(), |mask| &mask.source_rgba[..]),
                 interpolation: placement.interpolate,
             },
             page_to_device.composed(Transform::new(placement.transform)?)?,
             cancel,
-        )
+        )?;
+        if let Some(mask) = mask {
+            if mask.width == 0
+                || mask.height == 0
+                || mask.width.checked_mul(mask.height) != Some(mask.opacity.len())
+            {
+                return Err(Error::InvalidGeometry);
+            }
+        }
+        sampler.mask = mask;
+        Ok(sampler)
     }
 
     fn new(image: Image<'a>, map: Transform, cancel: &'a AtomicBool) -> Result<Self> {
@@ -122,6 +124,7 @@ impl<'a> Sampler<'a> {
         }
         Ok(Self {
             image,
+            mask: None,
             inverse: map.inverse()?,
             cancel,
         })
@@ -165,37 +168,66 @@ impl<'a> Sampler<'a> {
     }
 
     fn at(&self, u: Q, v: Q) -> Result<Premul> {
-        let u = u.mul(Q::from_usize(self.image.width)?)?;
-        let v = v.mul(Q::from_usize(self.image.height)?)?;
-        match self.image.interpolation {
-            Interpolation::Off => self.tap(u.pixel_bounds()?[0], v.pixel_bounds()?[0]),
-            Interpolation::On => self.bilinear(u.sub(Q::HALF)?, v.sub(Q::HALF)?),
+        let mut pixel = sample(
+            [u, v],
+            [self.image.width, self.image.height],
+            self.image.interpolation,
+            |index| {
+                let raw = self
+                    .image
+                    .rgba
+                    .get(index.checked_mul(4).ok_or(Error::Limit)?..)
+                    .and_then(|tail| tail.first_chunk::<4>())
+                    .ok_or(Error::InvalidGeometry)?;
+                Ok(Premul::rgba8(*raw)?.0)
+            },
+        )?;
+        if let Some(mask) = self.mask {
+            // PDF 圖片與外部遮罩共用放置的單位方形，各依自己的格位與旗標取樣。
+            let [opacity] = sample(
+                [u, v],
+                [mask.width, mask.height],
+                mask.interpolation,
+                |index| {
+                    let value = *mask.opacity.get(index).ok_or(Error::InvalidGeometry)?;
+                    Ok([Q::new(i128::from(value), 255)?])
+                },
+            )?;
+            for channel in &mut pixel {
+                *channel = channel.mul(opacity)?;
+            }
         }
+        Ok(Premul(pixel))
     }
+}
 
-    fn tap(&self, x: i128, y: i128) -> Result<Premul> {
-        let clamp = |n: i128, size: usize| {
-            let max = i128::try_from(size.checked_sub(1).ok_or(Error::InvalidGeometry)?)
-                .map_err(|_| Error::Limit)?;
-            usize::try_from(n.clamp(0, max)).map_err(|_| Error::Limit)
-        };
-        let x = clamp(x, self.image.width)?;
-        let y = clamp(y, self.image.height)?;
+fn sample<const N: usize>(
+    [u, v]: [Q; 2],
+    [width, height]: [usize; 2],
+    interpolation: Interpolation,
+    tap: impl Fn(usize) -> Result<[Q; N]>,
+) -> Result<[Q; N]> {
+    let clamp = |n: i128, size: usize| {
+        let max = i128::try_from(size.checked_sub(1).ok_or(Error::InvalidGeometry)?)
+            .map_err(|_| Error::Limit)?;
+        usize::try_from(n.clamp(0, max)).map_err(|_| Error::Limit)
+    };
+    let at = |x, y| {
+        let x = clamp(x, width)?;
+        let y = clamp(y, height)?;
         let offset = y
-            .checked_mul(self.image.width)
+            .checked_mul(width)
             .and_then(|row| row.checked_add(x))
-            .and_then(|index| index.checked_mul(4))
             .ok_or(Error::Limit)?;
-        let raw = self
-            .image
-            .rgba
-            .get(offset..)
-            .and_then(|tail| tail.first_chunk::<4>())
-            .ok_or(Error::InvalidGeometry)?;
-        Premul::rgba8(*raw)
-    }
-
-    fn bilinear(&self, u: Q, v: Q) -> Result<Premul> {
+        tap(offset)
+    };
+    let u = u.mul(Q::from_usize(width)?)?;
+    let v = v.mul(Q::from_usize(height)?)?;
+    if interpolation == Interpolation::Off {
+        at(u.pixel_bounds()?[0], v.pixel_bounds()?[0])
+    } else {
+        let u = u.sub(Q::HALF)?;
+        let v = v.sub(Q::HALF)?;
         let left = u.pixel_bounds()?[0];
         let top = v.pixel_bounds()?[0];
         let right = left.checked_add(1).ok_or(Error::Limit)?;
@@ -203,17 +235,17 @@ impl<'a> Sampler<'a> {
         let dx = u.sub(Q::new(left, 1)?)?;
         let dy = v.sub(Q::new(top, 1)?)?;
         let weights = |t| -> Result<[Q; 2]> { Ok([Q::ONE.sub(t)?, t]) };
-        let mut sample = [Q::ZERO; 4];
+        let mut sample = [Q::ZERO; N];
         for (y, wy) in [top, bottom].into_iter().zip(weights(dy)?) {
             for (x, wx) in [left, right].into_iter().zip(weights(dx)?) {
                 let weight = wx.mul(wy)?;
-                let tap = self.tap(x, y)?;
-                for (out, value) in sample.iter_mut().zip(tap.0) {
+                let tap = at(x, y)?;
+                for (out, value) in sample.iter_mut().zip(tap) {
                     *out = out.add(value.mul(weight)?)?;
                 }
             }
         }
-        Ok(Premul(sample))
+        Ok(sample)
     }
 }
 

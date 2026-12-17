@@ -211,6 +211,12 @@ fn positive(a: Rational, b: Rational) -> Result<Rational> {
 }
 
 fn clamped(a: Rational, b: Rational) -> Result<Rational> {
+    if a.sign() != Ordering::Greater && b.sign() != Ordering::Greater {
+        return Ok(Rational::ZERO);
+    }
+    if a.compare(Rational::ONE) != Ordering::Less && b.compare(Rational::ONE) != Ordering::Less {
+        return Ok(Rational::ONE);
+    }
     positive(a, b)?.sub(positive(a.sub(Rational::ONE)?, b.sub(Rational::ONE)?)?)
 }
 
@@ -222,6 +228,78 @@ pub(super) fn alpha_interval([low, high]: [Rational; 2]) -> Result<u8> {
     let a = low.alpha()?;
     let b = high.alpha()?;
     if a == b { Ok(a) } else { Err(Error::Limit) }
+}
+
+/// 維持精確面積，分母合併超出 i128 時改保留向外取界的面積。
+/// 只有上下界量化一致時才交付 alpha。
+#[derive(Clone, Copy)]
+pub(super) enum Area {
+    Exact(Rational),
+    Bounded([u64; 2]),
+}
+
+impl Area {
+    pub(super) const ZERO: Self = Self::Exact(Rational::ZERO);
+    const FRACTION_BITS: u32 = 62;
+    const SCALE: u64 = 1 << Self::FRACTION_BITS;
+
+    fn bounds(area: Rational) -> Result<[u64; 2]> {
+        if area.num < 0 || area.num > area.den {
+            return Err(Error::InvalidGeometry);
+        }
+        if area.num == area.den {
+            return Ok([Self::SCALE; 2]);
+        }
+        let mut remainder = area.num.unsigned_abs();
+        let denominator = area.den.unsigned_abs();
+        let mut lower = 0;
+        // 二進位長除法。每一步餘數小於 i128::MAX，兩倍可用 u128 表示。
+        for _ in 0..Self::FRACTION_BITS {
+            remainder *= 2;
+            lower *= 2;
+            if remainder >= denominator {
+                lower += 1;
+                remainder -= denominator;
+            }
+        }
+        Ok([lower, lower + u64::from(remainder != 0)])
+    }
+
+    pub(super) fn add(&mut self, area: Rational) -> Result<()> {
+        let [lower, upper] = match *self {
+            Self::Exact(total) => match total.add(area) {
+                Ok(sum) => {
+                    *self = Self::Exact(sum);
+                    return Ok(());
+                }
+                Err(Error::Limit) => Self::bounds(total)?,
+                Err(error) => return Err(error),
+            },
+            Self::Bounded(bounds) => bounds,
+        };
+        let [lo, hi] = Self::bounds(area)?;
+        let lower = lower.checked_add(lo).ok_or(Error::Limit)?;
+        let upper = upper.checked_add(hi).ok_or(Error::Limit)?;
+        if lower > Self::SCALE {
+            return Err(Error::InvalidGeometry);
+        }
+        // 掃描的帶與同帶的內部區間互斥，像素幾何覆蓋不超過 1。
+        *self = Self::Bounded([lower, upper.min(Self::SCALE)]);
+        Ok(())
+    }
+
+    pub(super) fn alpha(self) -> Result<u8> {
+        match self {
+            Self::Exact(area) => area.alpha(),
+            Self::Bounded([lower, upper]) => {
+                let scale = i128::from(Self::SCALE);
+                alpha_interval([
+                    Rational::new(i128::from(lower), scale)?,
+                    Rational::new(i128::from(upper), scale)?,
+                ])
+            }
+        }
+    }
 }
 
 type Knot = [Rational; 2];
@@ -347,7 +425,7 @@ pub(super) fn pixel(
 
 #[cfg(test)]
 mod tests {
-    use super::{Rational as Q, alpha_interval, curve_alpha, pixel};
+    use super::{Area, Rational as Q, alpha_interval, curve_alpha, pixel};
     use crate::Error;
 
     #[test]
@@ -361,6 +439,27 @@ mod tests {
         for (numerator, expected) in [(4999, 127), (5000, 128), (5001, 128)] {
             assert_eq!(Q::new(numerator, 10000).and_then(Q::alpha), Ok(expected));
         }
+    }
+
+    #[test]
+    fn unrelated_denominators_keep_certified_alpha_after_overflow() {
+        let p = (1i128 << 100) - 3;
+        let q = (1i128 << 100) - 5;
+        let first = Q::new(p / 3, p).expect("近三分之一");
+        let second = Q::new(q / 7, q).expect("近七分之一");
+        assert_eq!(first.add(second), Err(Error::Limit));
+        let mut area = Area::ZERO;
+        area.add(first).expect("精確記錄第一塊");
+        area.add(second).expect("第二塊需保留上下界");
+        assert!(matches!(area, Area::Bounded(_)));
+        assert_eq!(area.alpha(), Ok(121));
+
+        let mut half = Area::ZERO;
+        half.add(Q::new(p / 3, p).expect("近三分之一"))
+            .expect("第一塊");
+        half.add(Q::new(q / 6, q).expect("近六分之一"))
+            .expect("第二塊");
+        assert_eq!(half.alpha(), Err(Error::Limit), "不可猜測半階邊界");
     }
 
     #[test]

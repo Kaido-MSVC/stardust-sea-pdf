@@ -19,7 +19,17 @@ pub struct ImageAsset {
     pub height: usize,
     pub(crate) mask_pixels: usize,
     rgba: ManagedVec<u8>,
-    pub(crate) mask_grid: Option<([usize; 2], Interpolation)>,
+    pub(crate) external: Option<ExternalMask>,
+}
+
+/// 外部遮罩與圖片各保留原生格位。舊 RGBA 投影由 `ImageAsset` 保存。
+#[derive(Debug)]
+pub(crate) struct ExternalMask {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) interpolation: Interpolation,
+    pub(crate) opacity: ManagedVec<u8>,
+    pub(crate) source_rgba: ManagedVec<u8>,
 }
 
 impl ImageAsset {
@@ -448,7 +458,7 @@ impl<'a> ImageSpec<'a> {
             width: self.width,
             height: self.height,
             mask_pixels: 0,
-            mask_grid: None,
+            external: None,
             rgba,
         })
     }
@@ -623,19 +633,36 @@ pub(crate) fn load<'a>(
     if let Some((mask, mask_kind, mask_spec, interpolation)) = mask {
         let mask = mask_spec.decode_object(resolver, &mask, mask_kind, [1.; 3], remaining)?;
         asset.mask_pixels = mask.width.checked_mul(mask.height).ok_or(Error::Limit)?;
-        asset.mask_grid = Some(([mask.width, mask.height], interpolation));
+        let channel = if matches!(mask_kind, Kind::Stencil) {
+            3
+        } else {
+            0
+        };
+        let pool = resolver.pool();
+        let mut opacity = ManagedVec::new(&pool);
+        opacity.reserve_total(asset.mask_pixels)?;
+        for row in mask.rgba.chunks_exact(mask.width * 4) {
+            resolver.check_cancel()?;
+            for pixel in row.chunks_exact(4) {
+                opacity.push(pixel[channel])?;
+            }
+        }
+        let [width, height] = [mask.width, mask.height];
+        drop(mask);
+        // 相容投影維持 P3-2 公開 RGBA8 的格位與取樣行為。
+        let mut compatibility = ManagedVec::new(&pool);
+        compatibility.reserve_total(asset.rgba.len())?;
+        for row in asset.rgba.chunks_exact(asset.width * 4) {
+            resolver.check_cancel()?;
+            compatibility.extend_from_slice(row)?;
+        }
+        let source_rgba = std::mem::replace(&mut asset.rgba, compatibility);
         for (y, row) in asset.rgba.chunks_exact_mut(asset.width * 4).enumerate() {
             resolver.check_cancel()?;
-            let sy = y * mask.height / asset.height;
+            let sy = y * height / asset.height;
             for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-                let sx = x * mask.width / asset.width;
-                let offset = (sy * mask.width + sx) * 4;
-                let alpha = mask.rgba[offset
-                    + if matches!(mask_kind, Kind::Stencil) {
-                        3
-                    } else {
-                        0
-                    }];
+                let sx = x * width / asset.width;
+                let alpha = opacity[sy * width + sx];
                 pixel[3] = u8::try_from((u16::from(pixel[3]) * u16::from(alpha) + 127) / 255)
                     .map_err(|_| Error::Limit)?;
                 if pixel[3] == 0 {
@@ -643,6 +670,13 @@ pub(crate) fn load<'a>(
                 }
             }
         }
+        asset.external = Some(ExternalMask {
+            width,
+            height,
+            interpolation,
+            opacity,
+            source_rgba,
+        });
     }
     resolver.check_cancel()?;
     Ok(asset)

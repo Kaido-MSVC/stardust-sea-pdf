@@ -1,5 +1,16 @@
 # P3-0 建置與執行矩陣
 
+## ADR-007　實檔阻塞修正檢查點
+
+| 環境／檢查 | 實際結果 |
+|---|---|
+| Windows x64 MSVC，Rust 1.85.0 (4d91de4e4) | `cargo +1.85.0 test --workspace --locked --offline` 通過 161 項，1 項唯讀實檔診斷另以 Release 執行。保留原有 154 項 |
+| Windows stable 格式與嚴格 Clippy | `cargo +stable fmt --all -- --check` 及 `cargo +stable clippy --workspace --all-targets --all-features --locked --offline --no-deps -- -D warnings` 通過。依既有工具鏈配置，1.85.0 只有 rustc、cargo、std。路徑相依 JPEG 保留既有 9 則編譯警告 |
+| Windows Rust 1.85.0 Release 十頁 | 四輪均 Scene 10/10、像素 0/10。原兩頁直邊錯誤與原兩頁缺輪廓已解除。逐頁時間、文件池與輸入雜湊見 [阻塞清冊](P3-REPLAY-INVENTORY.md) |
+| 獨立數值核對 | Python 有理數參考通過 361 組直邊交叉比對、精確 5/6 px² → alpha 213、短虛線、削角負控制及兩個曲邊交集案例。曲邊參考數值與耗時見 [參考案例](scripts/p3-review/oracle/README.md) |
+| P2 保存證據 | 依原清單核對 108/108 個檔案大小及 SHA-256 |
+| Windows stable／Ubuntu 完整產品回歸 | 待完整交付與必要功能驗收 |
+
 ## ADR-007　零第三方相依的固定圖形原型
 
 基準 5c4bee9。[重現與範圍](scripts/p3-review/raster-h/README.md)。沿用審查套件格式及產品 buffers.rs，Rust 2024。兩平台均實際執行 cargo run --release --locked --offline，rustc 1.85.0 (4d91de4e4)。[驗證腳本](scripts/p3-review/raster-h/verify.ps1) 核對 Cargo.lock、Cargo.toml、probe.rs、pool.rs 四份 SHA-256 與六列結果，全部一致。

@@ -180,7 +180,7 @@ pub struct Text {
 pub enum Event {
     Text(Text),
     Path(Path),
-    /// 在 ET 生效，以非零繞行規則合併指定文字事件的輪廓，再與目前裁切相交。
+    /// 在 ET 生效，字形輪廓併為單一路徑的子路徑，再以非零繞行規則裁切。
     TextClip(Rc<TextClip>),
     /// 來源頁面中的圖片放置。
     Image(crate::image::Placement),
@@ -1576,7 +1576,9 @@ impl Interpreter<'_, '_> {
                     if !glyph.segments().is_empty() {
                         text.clip_glyphs.push(self.events.len())?;
                     }
-                } else if raw != 32 || font.cid(raw).is_some() {
+                } else {
+                    // 0x20 可由編碼指定為可見字形。只有已取得的空輪廓
+                    // 能證明此字碼未增加文字裁切的子路徑。
                     return Err(Error::Unsupported);
                 }
             }
