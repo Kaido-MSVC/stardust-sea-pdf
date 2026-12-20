@@ -3,17 +3,31 @@ use crate::buffers::{BufferPool, ManagedVec};
 use crate::{Error, Result};
 use std::rc::Rc;
 
-use super::{I, Knot, Point, Rect, Shape, Work, alpha};
+use super::{FillRule, I, Knot, Point, Rect, Shape, Work, alpha};
 
 struct Segment {
+    ring: usize,
+    paired: bool,
     source: [Point; 4],
     hull: [Knot; 4],
 }
 
 impl Segment {
-    fn new(source: [Point; 4]) -> Result<Self> {
-        let [a, b, c, d] = source.map(Knot::new);
+    fn new(ring: usize, source: [Point; 4]) -> Result<Self> {
+        // 僅用於凸包分離，不參與活動邊交點乘法。軸限仍為 ±8192。
+        let [a, b, c, d] = source.map(|p| {
+            let [x, y] = [p[0].grid(42)?, p[1].grid(42)?];
+            if x.into_iter().chain(y).any(|v| v.unsigned_abs() > 1 << 55) {
+                return Err(Error::Limit);
+            }
+            Ok(Knot {
+                lo: [x[0], y[0]],
+                hi: [x[1], y[1]],
+            })
+        });
         Ok(Self {
+            ring,
+            paired: false,
             source,
             hull: [a?, b?, c?, d?],
         })
@@ -77,6 +91,22 @@ fn joined(a: &Segment, b: &Segment) -> bool {
         [0, -1],
         [-1, -1],
         [-1, 1],
+        [3, 1],
+        [3, -1],
+        [-3, 1],
+        [-3, -1],
+        [1, 3],
+        [1, -3],
+        [-1, 3],
+        [-1, -3],
+        [12, 1],
+        [12, -1],
+        [-12, 1],
+        [-12, -1],
+        [1, 12],
+        [1, -12],
+        [-1, 12],
+        [-1, -12],
     ] {
         let project = |point: Knot| {
             let [a, b] = [x, y];
@@ -103,54 +133,243 @@ fn joined(a: &Segment, b: &Segment) -> bool {
     false
 }
 
-fn certify(segments: &[Segment], work: &mut Work<'_>) -> Result<bool> {
-    if segments.len() < 3 || segments.iter().any(|segment| !segment.monotone()) {
-        return Ok(false);
+struct Ring {
+    first: usize,
+    last: usize,
+    sign: i32,
+    bounds: Rect,
+}
+
+fn certify(
+    segments: &mut [Segment],
+    rings: &mut [Ring],
+
+    pool: &Rc<BufferPool>,
+    work: &mut Work<'_>,
+) -> Result<bool> {
+    let mut order = ManagedVec::new(pool);
+    order.reserve_total(segments.len())?;
+    for (i, segment) in segments.iter().enumerate() {
+        work.pay(1)?;
+        if !segment.monotone() {
+            return Ok(false);
+        }
+        let r = Rect::hull(&segment.hull);
+        order.push((r.lo[0], i, r.hi[0]))?;
     }
-    for (i, a) in segments.iter().enumerate() {
-        for (j, b) in segments.iter().enumerate().skip(i + 1) {
+    let mut comparisons = 0;
+    order.sort_unstable_by(|a, b| {
+        comparisons += 1;
+        a.cmp(b)
+    });
+    work.pay(comparisons)?;
+    for (k, &(_, index, right)) in order.iter().enumerate() {
+        for &(left, other, _) in &order[k + 1..] {
             work.pay(1)?;
+            if left > right {
+                break;
+            }
+            let (i, j) = (index.min(other), index.max(other));
+            let (a, b) = (&segments[i], &segments[j]);
+            // 反向完全相同的曲段在繞數中相消，但仍保留每個閉合
+            // 輪廓供其他曲段查詢內外關係。
+            if a.ring != b.ring {
+                if !a.paired && !b.paired && a.source.iter().eq(b.source.iter().rev()) {
+                    segments[i].paired = true;
+                    segments[j].paired = true;
+                }
+                continue;
+            }
+            let ring = &rings[a.ring];
             let valid = if j == i + 1 {
                 joined(a, b)
-            } else if i == 0 && j == segments.len() - 1 {
+            } else if i == ring.first && j == ring.last {
                 joined(b, a)
             } else {
-                separate(a.hull, b.hull, 8, work)?
+                separate(a.hull, b.hull, 16, work)?
             };
             if !valid {
                 return Ok(false);
             }
         }
     }
+
+    for ring in rings {
+        let mut area = I::ZERO;
+        for seg in &segments[ring.first..=ring.last] {
+            work.pay(1)?;
+            let r = Rect::hull(&seg.hull);
+            for i in 0..2 {
+                ring.bounds.lo[i] = ring.bounds.lo[i].min(r.lo[i]);
+                ring.bounds.hi[i] = ring.bounds.hi[i].max(r.hi[i]);
+            }
+            area = area.add(integral(seg.source.map(|p| p.map(I::rational))));
+        }
+        ring.sign = if area.lo > 0. {
+            1
+        } else if area.hi < 0. {
+            -1
+        } else {
+            return Ok(false);
+        };
+    }
     Ok(true)
 }
 
-fn clip_contains(shapes: &[Shape<'_>], paint: &[Point]) -> bool {
-    if shapes.len() == 1 {
-        return true;
-    }
-    let [shape] = &shapes[1..] else { return false };
-    let [rectangle] = shape.layer.contours else {
-        return false;
-    };
-    let &[a, b, c, d] = *rectangle else {
-        return false;
-    };
-    if !shape.curves.is_empty() || a[1] != b[1] || b[0] != c[0] || c[1] != d[1] || d[0] != a[0] {
-        return false;
-    }
-    (0..2).all(|i| {
-        let (lo, hi) = if a[i].compare(c[i]).is_lt() {
-            (a[i], c[i])
-        } else {
-            (c[i], a[i])
+#[derive(Clone, Copy)]
+struct Piece {
+    points: [Control; 4],
+    weight: Option<i32>,
+}
+struct Boundary<'a> {
+    sign: i32,
+    rule: FillRule,
+    candidates: &'a mut ManagedVec<[Knot; 4]>,
+    pool: &'a Rc<BufferPool>,
+    limit: usize,
+}
+#[derive(Clone, Copy)]
+struct Branch {
+    points: [Control; 4],
+    start: usize,
+    winding: i32,
+}
+
+impl Boundary<'_> {
+    fn emit(
+        &mut self,
+        branch: Branch,
+        hull: [Knot; 4],
+        depth: u8,
+        pieces: &mut ManagedVec<Piece>,
+        work: &mut Work<'_>,
+    ) -> Result<()> {
+        work.pay(1)?;
+
+        let Branch {
+            points,
+            start,
+            winding,
+        } = branch;
+        let r = Rect::hull(&hull);
+        let base = self.candidates.len();
+        let mut outside = winding;
+        let mut variable = 0;
+        let mut certain = true;
+        // 每層只保留仍可能接觸或改變射線穿越數的片段。
+        // 格位弦的共用端點一致，右側往返穿越可直接相消。
+        for index in start..base {
+            work.pay(1)?;
+            let c = self.candidates[index];
+            let b = Rect::hull(&c);
+            if b.hi[0] < r.lo[0] || b.hi[1] < r.lo[1] || b.lo[1] > r.hi[1] {
+                continue;
+            }
+            if b.lo[0] > r.hi[0] {
+                let begin = c[0].lo[1];
+                let end = c[3].lo[1];
+                let delta = i32::from(end > hull[0].lo[1]) - i32::from(begin > hull[0].lo[1]);
+                if [begin, end].iter().all(|&y| y <= r.lo[1] || y > r.hi[1]) {
+                    outside += delta;
+                } else {
+                    variable += delta;
+                    if self.candidates.len() >= self.limit {
+                        return Err(Error::Limit);
+                    }
+                    super::push(self.candidates, c, self.pool)?;
+                }
+            } else {
+                certain = false;
+                let span = |r: Rect| (r.hi[0] - r.lo[0]).max(r.hi[1] - r.lo[1]);
+                if self.candidates.len() >= self.limit {
+                    return Err(Error::Limit);
+                }
+                if span(b) < span(r) / 2 {
+                    super::push(self.candidates, c, self.pool)?;
+                    continue;
+                }
+                if self.candidates.len() + 2 > self.limit {
+                    return Err(Error::Limit);
+                }
+                for half in split(c, Knot::mid) {
+                    super::push(self.candidates, half, self.pool)?;
+                }
+            }
+        }
+        // 格位 2⁻⁴²。高度不超過 2⁻²⁷ 時改以總變差包住，
+        // 不論是否繼續細分，都必須通過像素區間同階檢查。
+        if !certain && depth > 0 && r.hi[1] - r.lo[1] > 1 << 15 {
+            let halves = split(hull, Knot::mid);
+            let children = split(points, |a, b| {
+                std::array::from_fn(|i| a[i].add(b[i]).mul(I::at(0.5)))
+            });
+            for (points, hull) in children.into_iter().zip(halves) {
+                self.emit(
+                    Branch {
+                        points,
+                        start: base,
+                        winding: outside,
+                    },
+                    hull,
+                    depth - 1,
+                    pieces,
+                    work,
+                )?;
+            }
+            self.candidates.truncate(base);
+            return Ok(());
+        }
+        self.candidates.truncate(base);
+        outside += variable;
+        let filled = |n: i32| {
+            i32::from(match self.rule {
+                FillRule::NonZero => n != 0,
+                FillRule::EvenOdd => n % 2 != 0,
+            })
         };
-        !lo.compare(hi).is_eq()
-            && paint
-                .iter()
-                .chain(shapes[0].curves.iter().flat_map(|c| &c.inner))
-                .all(|point| !point[i].compare(lo).is_lt() && !point[i].compare(hi).is_gt())
-    })
+        let weight = certain.then(|| self.sign * (filled(outside + self.sign) - filled(outside)));
+        if weight != Some(0) {
+            if pieces.len() >= self.limit {
+                return Err(Error::Limit);
+            }
+            super::push(pieces, Piece { points, weight }, self.pool)?;
+        }
+        Ok(())
+    }
+}
+
+type Window = [[super::Q; 2]; 2];
+fn window(shapes: &[Shape<'_>], limits: super::Settings) -> Result<Option<Window>> {
+    let mut result = [
+        [super::Q::ZERO, super::Q::from_usize(limits.width)?],
+        [super::Q::ZERO, super::Q::from_usize(limits.height)?],
+    ];
+    for shape in &shapes[1..] {
+        let [rectangle] = shape.layer.contours else {
+            return Ok(None);
+        };
+        let &[a, b, c, d] = *rectangle else {
+            return Ok(None);
+        };
+        if !shape.curves.is_empty() || a[1] != b[1] || b[0] != c[0] || c[1] != d[1] || d[0] != a[0]
+        {
+            return Ok(None);
+        }
+        for i in 0..2 {
+            let (lo, hi) = if a[i].compare(c[i]).is_lt() {
+                (a[i], c[i])
+            } else {
+                (c[i], a[i])
+            };
+            if lo.compare(result[i][0]).is_gt() {
+                result[i][0] = lo;
+            }
+            if hi.compare(result[i][1]).is_lt() {
+                result[i][1] = hi;
+            }
+        }
+    }
+    Ok(Some(result))
 }
 
 type Control = [I; 2];
@@ -171,7 +390,21 @@ fn integral(points: [Control; 4]) -> I {
     value
 }
 
-fn integrate(points: [Control; 4], depth: u8, work: &mut Work<'_>) -> Result<I> {
+fn variation(points: [Control; 4]) -> I {
+    let upper = points
+        .windows(2)
+        .fold(I::ZERO, |bound, pair| {
+            let delta = pair[1][1].sub(pair[0][1]);
+            bound.add(I::at(delta.lo.abs().max(delta.hi.abs())))
+        })
+        .hi;
+    I {
+        lo: -upper,
+        hi: upper,
+    }
+}
+
+fn integrate(points: [Control; 4], extent: Control, depth: u8, work: &mut Work<'_>) -> Result<I> {
     work.pay(1)?;
     let [x, y] = [0, 1].map(|i| {
         points.iter().fold(
@@ -185,100 +418,224 @@ fn integrate(points: [Control; 4], depth: u8, work: &mut Work<'_>) -> Result<I> 
             },
         )
     });
-    if x.hi <= 0. || y.hi <= 0. || y.lo >= 1. {
+    if x.hi <= 0. || y.hi <= 0. || y.lo >= extent[1].hi {
         return Ok(I::ZERO);
     }
-    if y.lo >= 0. && y.hi <= 1. {
-        if x.lo >= 1. {
-            return Ok(points[3][1].sub(points[0][1]));
-        }
-        if x.lo >= 0. && x.hi <= 1. {
-            return Ok(integral(points));
-        }
+    // 靠近右界時先積分常數項，剩餘部分仍以總變差取界。
+    let gap = extent[0].sub(x).hi.max(0.);
+    if gap < 1e-12 {
+        let clamp = |v: I| I {
+            lo: v.lo.clamp(0., extent[1].lo),
+            hi: v.hi.clamp(0., extent[1].hi),
+        };
+        let delta = clamp(points[3][1]).sub(clamp(points[0][1]));
+        return Ok(delta.mul(extent[0]).add(variation(points).mul(I::at(gap))));
     }
-    if depth == 0 {
-        // 每個不確定子段的 |∫ clamp(x)dy| 不大於控制折線的 y 總變差。
-        let upper = points
-            .windows(2)
-            .fold(I::ZERO, |bound, pair| {
-                let delta = pair[1][1].sub(pair[0][1]);
-                bound.add(I::at(delta.lo.abs().max(delta.hi.abs())))
-            })
-            .mul(I::at(x.hi.clamp(0., 1.)))
-            .hi;
-        return Ok(I {
-            lo: -upper,
-            hi: upper,
-        });
+    if y.lo >= 0. && y.hi <= extent[1].lo && x.lo >= 0. && x.hi <= extent[0].lo {
+        return Ok(integral(points));
+    }
+    if depth == 0 || x.hi < 1e-12 || y.hi - y.lo < 1e-13 {
+        return Ok(variation(points).mul(I::at(x.hi.clamp(0., 1.))));
     }
     let [left, right] = split(points, |a, b| {
         std::array::from_fn(|i| a[i].add(b[i]).mul(I::at(0.5)))
     });
-    Ok(integrate(left, depth - 1, work)?.add(integrate(right, depth - 1, work)?))
+    Ok(integrate(left, extent, depth - 1, work)?.add(integrate(right, extent, depth - 1, work)?))
 }
 
 pub(super) fn render(
     shapes: &[Shape<'_>],
     bounds: Rect,
-    width: usize,
+    limits: super::Settings,
     output: &mut [u8],
     pool: &Rc<BufferPool>,
     work: &mut Work<'_>,
 ) -> Result<bool> {
-    let [paint] = shapes[0].layer.contours else {
+    let contours = shapes[0].layer.contours;
+    let Some(clip) = window(shapes, limits)? else {
         return Ok(false);
     };
-    // 限制這項證明的配對成本。其他輪廓一律走一般活動邊路徑。
-    if paint.len() < 3 || paint.len() > 64 || !clip_contains(shapes, paint) {
+    if contours.is_empty() {
         return Ok(false);
     }
+    let mut rings = ManagedVec::new(pool);
+    rings.reserve_total(contours.len())?;
     let mut segments = ManagedVec::new(pool);
-    segments.reserve_total(paint.len())?;
+    segments.reserve_total(contours.iter().map(|c| c.len()).sum())?;
     let mut curves = shapes[0].curves.iter().peekable();
-    for (i, (&a, &b)) in paint.iter().zip(paint.iter().cycle().skip(1)).enumerate() {
-        work.pay(1)?;
-        let inner = if curves.peek().is_some_and(|c| c.end == i + 1) {
-            curves.next().ok_or(Error::InvalidGeometry)?.inner
-        } else if a == b {
+    let mut offset = 0;
+    for paint in contours {
+        let id = rings.len();
+        let first = segments.len();
+        for (i, (&a, &b)) in paint.iter().zip(paint.iter().cycle().skip(1)).enumerate() {
+            work.pay(1)?;
+            let inner =
+                if i + 1 < paint.len() && curves.peek().is_some_and(|c| c.end == offset + i + 1) {
+                    curves.next().ok_or(Error::InvalidGeometry)?.inner
+                } else if a == b {
+                    continue;
+                } else {
+                    [a, b]
+                };
+            segments.push(Segment::new(id, [a, inner[0], inner[1], b])?)?;
+        }
+        if segments.len() == first {
+            offset += paint.len();
             continue;
-        } else {
-            [a, b]
-        };
-        segments.push(Segment::new([a, inner[0], inner[1], b])?)?;
+        }
+        if segments.len() - first < 3 {
+            return Ok(false);
+        }
+        rings.push(Ring {
+            first,
+            last: segments.len() - 1,
+            sign: 0,
+            bounds: Rect::hull(&[]),
+        })?;
+        offset += paint.len();
     }
-    if curves.next().is_some() || !certify(&segments, work)? {
+    if curves.next().is_some() || !certify(&mut segments, &mut rings, pool, work)? {
         return Ok(false);
     }
+
+    let width = limits.width;
+    let mut pieces = ManagedVec::new(pool);
+    let mut candidates = ManagedVec::new(pool);
+    candidates.reserve_total(segments.len())?;
+    for seg in segments.iter() {
+        if seg.paired {
+            continue;
+        }
+        candidates.truncate(0);
+        let r = Rect::hull(&seg.hull);
+        let relevant = |b: Rect| b.hi[0] >= r.lo[0] && b.lo[1] <= r.hi[1] && b.hi[1] >= r.lo[1];
+        for (id, ring) in rings.iter().enumerate() {
+            work.pay(1)?;
+            if id == seg.ring || !relevant(ring.bounds) || ring.bounds.lo[0] > r.hi[0] {
+                continue;
+            }
+            for other in &segments[ring.first..=ring.last] {
+                work.pay(1)?;
+                if relevant(Rect::hull(&other.hull)) {
+                    candidates.push(other.hull)?;
+                }
+            }
+        }
+        Boundary {
+            sign: rings[seg.ring].sign,
+            rule: shapes[0].layer.rule,
+            candidates: &mut candidates,
+            pool,
+            limit: limits.edges,
+        }
+        .emit(
+            Branch {
+                points: seg.source.map(|p| p.map(I::rational)),
+                start: 0,
+                winding: 0,
+            },
+            seg.hull,
+            super::DEPTH,
+            &mut pieces,
+            work,
+        )?;
+    }
+
+    paint(&pieces, bounds, width, clip, output, work)
+}
+
+fn paint(
+    pieces: &[Piece],
+    bounds: Rect,
+    width: usize,
+    clip: Window,
+    output: &mut [u8],
+    work: &mut Work<'_>,
+) -> Result<bool> {
     for y in bounds.pixels(1) {
         for x in bounds.pixels(0) {
-            let origin = [x, y].map(|n| I::integer(i128::try_from(n).unwrap_or(i128::MAX)));
-            let mut byte = None;
-            for depth in [9, 15, 21, 27, 32] {
-                let mut value = I::ZERO;
-                for segment in segments.iter() {
-                    if segment.source.iter().all(|p| p[1] == segment.source[0][1]) {
-                        continue;
-                    }
-                    let points = segment
-                        .source
-                        .map(|p| std::array::from_fn(|i| I::rational(p[i]).sub(origin[i])));
-                    value = value.add(integrate(points, depth, work)?);
-                }
-                // 單純閉合輪廓的繞數只會是 0 與方向相同的 ±1。
-                let area = I {
-                    lo: if value.lo <= 0. && value.hi >= 0. {
-                        0.
+            work.pay(1)?;
+            let mut origin = [I::ZERO; 2];
+            let mut extent = [I::ZERO; 2];
+            for (axis, n) in [x, y].into_iter().enumerate() {
+                let a = super::Q::from_usize(n)?;
+                let b = super::Q::from_usize(n + 1)?;
+                let [lo, hi] = clip[axis];
+                let left = if lo.compare(a).is_gt() { lo } else { a };
+                let right = if hi.compare(b).is_lt() { hi } else { b };
+                if left.compare(right).is_lt() {
+                    origin[axis] = I::rational(left);
+                    extent[axis] = if left == a && right == b {
+                        I::at(1.)
                     } else {
-                        value.lo.abs().min(value.hi.abs())
-                    },
-                    hi: value.lo.abs().max(value.hi.abs()),
-                };
-                byte = alpha(area, 0.)?;
+                        I::rational(right).sub(origin[axis]).unit()
+                    };
+                }
+            }
+            if extent.iter().any(|i| i.hi == 0.) {
+                output[y * width + x] = 0;
+                continue;
+            }
+            let mut byte = None;
+            // 反射或交換積分軸時修正方向。水平與垂直段均須保留。
+            for (depth, reverse, swap) in [
+                (17, false, false),
+                (32, false, false),
+                (32, true, false),
+                (32, false, true),
+                (32, true, true),
+            ] {
+                let mut extent = extent;
+                if swap {
+                    extent.swap(0, 1);
+                }
+                let mut value = I::ZERO;
+
+                for piece in pieces {
+                    let mut points = piece
+                        .points
+                        .map(|p| std::array::from_fn(|i| p[i].sub(origin[i])));
+                    if swap {
+                        for p in &mut points {
+                            p.swap(0, 1);
+                        }
+                    }
+                    if reverse {
+                        for p in &mut points {
+                            p[0] = extent[0].sub(p[0]);
+                        }
+                    }
+                    let contribution = if let Some(weight) = piece.weight {
+                        integrate(points, extent, depth, work)?.mul(I::at(f64::from(
+                            if reverse == swap { weight } else { -weight },
+                        )))
+                    } else {
+                        // 交會未分離時，局部填色權重的絕對值最多為一。
+                        work.pay(1)?;
+                        if points.iter().all(|p| p[1].hi <= 0.)
+                            || points.iter().all(|p| p[1].lo >= extent[1].hi)
+                            || points.iter().all(|p| p[0].hi <= 0.)
+                        {
+                            I::ZERO
+                        } else {
+                            let cap = points
+                                .iter()
+                                .map(|p| p[0].hi)
+                                .fold(0., f64::max)
+                                .min(extent[0].hi);
+                            variation(points).mul(I::at(cap))
+                        }
+                    };
+                    value = value.add(contribution);
+                }
+                byte = alpha(value.unit(), 0.)?;
                 if byte.is_some() {
                     break;
                 }
             }
-            let Some(byte) = byte else { return Ok(false) };
+            let Some(byte) = byte else {
+                return Ok(false);
+            };
             output[y * width + x] = byte;
         }
     }

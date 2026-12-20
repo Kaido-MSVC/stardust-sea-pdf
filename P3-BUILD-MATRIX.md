@@ -1,5 +1,22 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-20　P3-3 多輪廓積分檢查點
+
+Rust 1.85.0，`cargo test --workspace --all-features --release --locked --offline`。Cargo.lock SHA-256 `7968aa697823a20587928db85fabb39dffe1b61407a4314d6ae3b254c544e4fe`。
+
+| 環境與檢查 | 結果 |
+|---|---|
+| Windows x64 MSVC | 52 + 82 + 38 = 172 通過，0 失敗。另有 1 項需本機實檔的 ignored 清冊，已在 Windows 另行執行 |
+| Ubuntu 24.04.5 x64 | QEMU TCG snapshot 無網卡，Rust 1.85.0，鎖檔相符，Release 建置 11m 56s。52 + 82 + 38 = 172 通過，0 失敗，1 項實檔清冊未在客體執行。P3_PROBE_RESULT=ren:0、P3_PROBE_EXIT=0，正常關機 |
+| Windows 實檔 | 6 檔 10 頁，Scene 10/10，整頁 6/10。輸出共 393,216 B。[時間、記憶體及雜湊](P3-REPLAY-INVENTORY.md) |
+| P2 保存證據 | `acceptance-evidence/p2/manifest.csv` 108/108 路徑、長度與 SHA-256 相符 |
+| Windows stable 1.100.1 | fmt check、Clippy 工作區全部目標與功能 locked offline -D warnings 通過，既有 jpeg-decoder 路徑相依仍有 9 則警告。1.85.0 未安裝 rustfmt，未安裝新工具 |
+| 防禦性檢查 | `cargo audit --no-fetch --stale` 以本機 1,654 筆公告掃描鎖檔 22 個套件，未報漏洞。未更新公告庫。變更不含 unsafe，檢視格位範圍、遞迴停止、工作扣款、池預扣與取消。未執行 Cloudflare Full Audit、ASan 或新一輪模糊測試 |
+
+客體沿用既有離線工具鏈，測試來源封裝 input.tar 的 SHA-256 為 47266a1e1c6504783005e6de27a785979f1bd1f6487c0d49645436f8f573409f，其中 88 個非 registry 檔案與工作樹逐位元組相符。早期候選客體因程式碼更新中止。最終版初次執行在 Cargo 前因鎖檔路徑仍指向掛載點中止，改查 /opt/ren/Cargo.lock 後沿用同一份測試資料完成。無網卡客體的網路等待及序列登入服務啟動失敗，已核對實際測試輸出與關機紀錄。
+
+頁面工作 1,000,000,000，每繪製 196,608，邊 4,096，每列交叉 128，曲段展開深度 24，描邊容許值 1/65,536 px。保留原文件池及拒絕語意。實檔為單次診斷，未以 QEMU 估算效能，未取得正式 T09 工作集與時間中位數。
+
 ## ADR-007　曲邊覆蓋檢查點
 
 | 環境／檢查 | 結果 |

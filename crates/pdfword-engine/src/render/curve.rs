@@ -908,19 +908,13 @@ fn certify_pixels(
     if bounds.lo[0] >= bounds.hi[0] || bounds.lo[1] >= bounds.hi[1] {
         return Ok(output);
     }
-    let allotted = work.left / 4;
+    let allotted = work.left;
     let mut simple_work = Work {
         left: allotted,
         cancel: work.cancel,
     };
-    let simple = simple::render(
-        shapes,
-        bounds,
-        limits.width,
-        &mut output,
-        pool,
-        &mut simple_work,
-    );
+    let simple = simple::render(shapes, bounds, limits, &mut output, pool, &mut simple_work);
+
     work.pay(allotted - simple_work.left)?;
     match simple {
         Ok(true) => return Ok(output),
@@ -1062,6 +1056,86 @@ mod tests {
             drop(result);
             assert_eq!(pool.usage().live, 0);
         }
+    }
+
+    #[test]
+    fn crossing_rings_use_local_winding_and_preserve_empty_contour_offsets() {
+        let a = [p(0, 0, 4), p(3, 0, 4), p(3, 3, 4), p(0, 3, 4)];
+        let b = [p(1, 1, 4), p(4, 1, 4), p(4, 4, 4), p(1, 4, 4)];
+        let empty = [p(1, 1, 4)];
+        let opposite = [b[0], b[3], b[2], b[1]];
+        let pool = BufferPool::new(1 << 20);
+        let cancel = AtomicBool::new(false);
+        // 各 9/16，重疊 4/16。聯集 14/16，對稱差 10/16。
+        for (other, rule, expected) in [
+            (b, FillRule::NonZero, 223),
+            (b, FillRule::EvenOdd, 159),
+            (opposite, FillRule::NonZero, 159),
+        ] {
+            let contours = [&empty[..], &a[..], &other[..]];
+            let curves = [Cubic {
+                end: 3,
+                inner: [p(3, 1, 4), p(3, 2, 4)],
+            }];
+            let shapes = [Shape {
+                layer: Layer {
+                    contours: &contours,
+                    rule,
+                },
+                curves: &curves,
+            }];
+            let mut work = super::Work {
+                left: settings().work,
+                cancel: &cancel,
+            };
+            let bounds = super::paint_bounds(shapes[0], settings(), &mut work).expect("範圍");
+            let mut output = [0];
+            assert!(
+                super::simple::render(&shapes, bounds, settings(), &mut output, &pool, &mut work)
+                    .expect("局部積分")
+            );
+            assert_eq!(output, [expected]);
+            assert_eq!(pool.usage().live, 0);
+        }
+    }
+
+    #[test]
+    fn shared_boundary_and_partial_rectangle_clip_preserve_area() {
+        let a = [p(0, 0, 2), p(1, 0, 2), p(1, 2, 2), p(0, 2, 2)];
+        let b = [p(1, 0, 2), p(2, 0, 2), p(2, 2, 2), p(1, 2, 2)];
+        let c = [p(1, 1, 4), p(4, 1, 4), p(4, 3, 4), p(1, 3, 4)];
+        let contours = [&a[..], &b[..]];
+        let clip = [&c[..]];
+        let shapes = [
+            Shape {
+                layer: Layer {
+                    contours: &contours,
+                    rule: FillRule::NonZero,
+                },
+                curves: &[],
+            },
+            Shape {
+                layer: Layer {
+                    contours: &clip,
+                    rule: FillRule::EvenOdd,
+                },
+                curves: &[],
+            },
+        ];
+        let pool = BufferPool::new(1 << 20);
+        let cancel = AtomicBool::new(false);
+        let mut work = super::Work {
+            left: settings().work,
+            cancel: &cancel,
+        };
+        let bounds = super::paint_bounds(shapes[0], settings(), &mut work).expect("範圍");
+        let mut output = [0];
+        assert!(
+            super::simple::render(&shapes, bounds, settings(), &mut output, &pool, &mut work)
+                .expect("共邊積分")
+        );
+        assert_eq!(output, [96]); // 3/4 × 1/2
+        assert_eq!(pool.usage().live, 0);
     }
 
     #[test]

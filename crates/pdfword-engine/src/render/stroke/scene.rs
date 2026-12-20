@@ -231,6 +231,14 @@ fn render(
                 && piece != Piece::Close
                 && subpath.len() >= settings.work_per_subpath / 2
             {
+                #[cfg(test)]
+                if std::env::var_os("P3_CURVE_TRACE").is_some() {
+                    eprintln!(
+                        "solid stroke vertices={} work={}",
+                        subpath.len(),
+                        settings.work_per_subpath
+                    );
+                }
                 return Err(Error::Limit);
             }
             push(&mut subpath, piece, pool)?;
