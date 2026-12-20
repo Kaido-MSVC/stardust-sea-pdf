@@ -1055,6 +1055,34 @@ mod replay_tests {
     }
 
     #[test]
+    #[ignore = "P3_PDF_FIXTURES 與 P3_OFFSET_DIR 指定唯讀輸入及空白輸出目錄"]
+    fn real_offset_envelopes() {
+        let inputs = ordered_real_inputs();
+        let root = std::path::PathBuf::from(std::env::var_os("P3_OFFSET_DIR").expect("輸出目錄"));
+        for (file, event) in [(1, 268), (2, 249), (3, 1), (5, 0)] {
+            let data = std::fs::read(&inputs[file]).expect("讀取 PDF");
+            let cancel = AtomicBool::new(false);
+            let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).expect("實檔結構");
+            let pool = doc.resolver.pool();
+            let scene = doc.read_scene(0).expect("建立 Scene");
+            let live = pool.usage().live;
+            for size in [128, 512, 2048, 4096] {
+                let dir = root.join(format!("{file}-{size}"));
+                std::fs::create_dir(&dir).expect("獨立證據目錄");
+                print!("file={file} event={event} size={size} ");
+                let fill =
+                    replay::inspect_glyph_fill(&scene, event, settings(size, size), &pool, &cancel)
+                        .map(|_| ());
+                print!("fill={fill:?} ");
+                replay::probe_offset(&scene, event, size, &dir, &pool, &cancel);
+                assert_eq!(pool.usage().live, live);
+            }
+            drop(scene);
+            assert_eq!(pool.usage().live, 0);
+        }
+    }
+
+    #[test]
     #[ignore = "以 P3_PDF_FIXTURES 指定本機唯讀 PDF 目錄"]
     fn real_document_replay_inventory() {
         let inputs = ordered_real_inputs();

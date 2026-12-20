@@ -281,6 +281,22 @@ pub(crate) fn page(
 }
 
 #[cfg(test)]
+pub(crate) fn probe_offset(
+    scene: &Scene,
+    index: usize,
+    size: usize,
+    dir: &std::path::Path,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) {
+    let Some(Event::Text(text)) = scene.events.get(index) else {
+        panic!("缺少指定字形")
+    };
+    let map = device(scene.geometry, size, size).expect("裝置映射");
+    stroke::scene::offset_probe::measure(text, map, dir, pool, cancel);
+}
+
+#[cfg(test)]
 pub(crate) fn inspect_glyph_fill(
     scene: &Scene,
     index: usize,

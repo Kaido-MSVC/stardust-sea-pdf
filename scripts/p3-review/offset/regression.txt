@@ -1,0 +1,28 @@
+win
+    Finished `release` profile [optimized] target(s) in 22.57s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test render::stroke::scene::offset_probe::tests::clipped_union_then_mode_two_alpha ... ok
+test render::stroke::scene::offset_probe::tests::failure_and_cancel_return_pool ... ok
+test render::stroke::scene::offset_probe::tests::stationary_cusp_and_mirrored_pen ... ok
+test result: ok. 85 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ubuntu
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+P3_PROBE_START=ren
+7968aa697823a20587928db85fabb39dffe1b61407a4314d6ae3b254c544e4fe  /opt/ren/Cargo.lock
+    Finished `release` profile [optimized] target(s) in 10m 49s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test render::stroke::scene::offset_probe::tests::clipped_union_then_mode_two_alpha ... ok
+test render::stroke::scene::offset_probe::tests::failure_and_cancel_return_pool ... ok
+test render::stroke::scene::offset_probe::tests::stationary_cusp_and_mirrored_pen ... ok
+test result: ok. 85 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.31s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+P3_PROBE_RESULT=ren:0
+P3_PROBE_EXIT=0
+[ 1031.361190] reboot: Power down

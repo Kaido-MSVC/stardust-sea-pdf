@@ -320,6 +320,9 @@ pub(in crate::render) fn glyph(
 }
 
 #[cfg(test)]
+pub(crate) mod offset_probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::content::{BlendMode, DashPattern, GlyphOutline, TextStroke};

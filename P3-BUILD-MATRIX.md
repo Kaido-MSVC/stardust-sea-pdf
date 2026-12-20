@@ -1,5 +1,20 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-20　偏移原型離線回歸
+
+Rust 2024、MSRV 1.85.0，沿用下方鎖檔。所有 Rust 新入口限測試組態。雙平台指令為 `cargo test --workspace --release --all-features --locked --offline`。兩項需本機資料的 ignored 測試分別為舊整頁清冊與新偏移探針。
+
+| 檢查 | 結果 |
+|---|---|
+| Windows MSVC 1.85.0 | 52 + 85 + 38 = 175 通過，0 失敗，2 ignored。新偏移探針另行執行，觀察到 1 組邊數與 12 組填色工作量拒絕 |
+| Ubuntu 24.04.5 x64 | Rust 1.85.0，建置 10m 49s。52 + 85 + 38 = 175 通過，0 失敗，2 ignored。P3_PROBE_RESULT=ren:0、P3_PROBE_EXIT=0，正常關機。無網卡環境的網路等待與序列登入服務啟動失敗，未中斷客體測試 |
+| 相容性 | 未變更 Cargo.toml 或 Cargo.lock。QEMU TCG snapshot、無網卡，客體 input.tar SHA-256 為 015c87cd2914528a23f2eb49c30a5e477cf172ab78a372dcdfb35ee0cb249026，89 個非 registry 檔案逐一與工作樹比對相同 |
+| 獨立幾何驗證 | [驗證器](scripts/p3-review/oracle/offset.py) 退出 1，檔 3 的 4096² 偏移包絡不完整。幾何、聯集反例與產品驗收分列於 [ADR-008](ADR-008.md) |
+| 舊證據 | P2 清單 108/108 大小和 SHA-256 相符。六份輸入與六頁舊 RGBA 雜湊相符。沿用原 128² 整頁結果，未重跑未更動的正式重放 |
+| 防禦性審查 | [雙平台執行摘要](scripts/p3-review/offset/regression.txt)。zhtw-guard default、Windows stable fmt check、全工作區全部目標及功能嚴格 Clippy、Python Ruff E4/E7/E9/F/S 通過。既有 jpeg-decoder 9 則警告。cargo audit --no-fetch --stale 使用本機 1,654 筆公告，掃描鎖檔 22 個套件未報漏洞。未更新資料庫 |
+
+未新增 unsafe。檢視有限數值、深度限制、固定邊數、池預扣、取消傳遞與檔案建立。Rust 匯出只在明確指定的空白測試目錄進行，檔案採 create_new。Python 離線參考只處理本機測試輸出，並未受產品文件池管理。未執行 ASan、模糊測試、Cloudflare Full Audit 或正式 T09。
+
 ## 2026-12-20　P3-3 多輪廓積分檢查點
 
 Rust 1.85.0，`cargo test --workspace --all-features --release --locked --offline`。Cargo.lock SHA-256 `7968aa697823a20587928db85fabb39dffe1b61407a4314d6ae3b254c544e4fe`。

@@ -1,0 +1,17 @@
+file=1 event=268 size=128 fill=Ok(()) gid=41 result=Ok(()) stop=None zero=0 curves=20 lines=2 edges=44 work=854 peak=4484207
+file=1 event=268 size=512 fill=Err(Limit) gid=41 result=Ok(()) stop=None zero=0 curves=27 lines=2 edges=58 work=1260 peak=4484207
+file=1 event=268 size=2048 fill=Err(Limit) gid=41 result=Ok(()) stop=None zero=0 curves=42 lines=2 edges=88 work=2130 peak=4484207
+file=1 event=268 size=4096 fill=Err(Limit) gid=41 result=Ok(()) stop=None zero=0 curves=48 lines=2 edges=100 work=2478 peak=4484207
+file=2 event=249 size=128 fill=Ok(()) gid=41 result=Ok(()) stop=None zero=0 curves=20 lines=2 edges=44 work=854 peak=3836343
+file=2 event=249 size=512 fill=Err(Limit) gid=41 result=Ok(()) stop=None zero=0 curves=27 lines=2 edges=58 work=1260 peak=3836343
+file=2 event=249 size=2048 fill=Err(Limit) gid=41 result=Ok(()) stop=None zero=0 curves=42 lines=2 edges=88 work=2130 peak=3836343
+file=2 event=249 size=4096 fill=Err(Limit) gid=41 result=Ok(()) stop=None zero=0 curves=48 lines=2 edges=100 work=2478 peak=3836343
+file=3 event=1 size=128 fill=Ok(()) gid=1 result=Ok(()) stop=None zero=4 curves=978 lines=3 edges=1962 work=51019 peak=2008048
+file=3 event=1 size=512 fill=Err(Limit) gid=1 result=Ok(()) stop=None zero=4 curves=1388 lines=3 edges=2782 work=74799 peak=2008048
+file=3 event=1 size=2048 fill=Err(Limit) gid=1 result=Ok(()) stop=None zero=4 curves=1908 lines=3 edges=3822 work=104959 peak=2008048
+file=3 event=1 size=4096 fill=Err(Limit) gid=1 result=Err(Limit) stop=Some(248) zero=3 curves=2045 lines=3 edges=4096 work=113579 peak=2008048
+file=5 event=0 size=128 fill=Ok(()) gid=5290 result=Ok(()) stop=None zero=4 curves=764 lines=3 edges=1534 work=38607 peak=3637868
+file=5 event=0 size=512 fill=Err(Limit) gid=5290 result=Ok(()) stop=None zero=4 curves=1053 lines=3 edges=2112 work=55369 peak=3637868
+file=5 event=0 size=2048 fill=Err(Limit) gid=5290 result=Ok(()) stop=None zero=4 curves=1478 lines=3 edges=2962 work=80019 peak=3637868
+file=5 event=0 size=4096 fill=Err(Limit) gid=5290 result=Ok(()) stop=None zero=4 curves=1735 lines=3 edges=3476 work=94925 peak=3637868
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 86 filtered out; finished in 0.13s
