@@ -6,6 +6,8 @@ use crate::{Error, Result};
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
 
+mod union;
+
 const TOL: f64 = 1. / 65536.;
 const EDGES: usize = 4096;
 const BUDGET: usize = 196_608;
@@ -244,6 +246,7 @@ pub(crate) fn measure(
     text: &Text,
     map: Matrix,
     dir: &std::path::Path,
+    size: usize,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) {
@@ -301,6 +304,8 @@ pub(crate) fn measure(
         BUDGET - job.work.left,
         pool.usage().peak
     );
+    drop(job);
+    union::measure(glyph.segments(), user, device, radius, size, pool, cancel);
 }
 
 #[cfg(test)]

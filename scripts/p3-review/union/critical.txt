@@ -1,0 +1,18 @@
+fold_pixel union=255 signed_winding=0; crossing_clip=96 mode2=[104,0,48,152]
+crossing=255 outside=0 area_width=0 folded_mode2=[64,0,128,192]
+1-128 critical_arcs_min 0 mixed 0 offset_emitted 44 combined_min 44
+1-512 critical_arcs_min 0 mixed 0 offset_emitted 58 combined_min 58
+1-2048 critical_arcs_min 0 mixed 0 offset_emitted 88 combined_min 88
+1-4096 critical_arcs_min 0 mixed 0 offset_emitted 100 combined_min 100
+2-128 critical_arcs_min 0 mixed 0 offset_emitted 44 combined_min 44
+2-512 critical_arcs_min 0 mixed 0 offset_emitted 58 combined_min 58
+2-2048 critical_arcs_min 0 mixed 0 offset_emitted 88 combined_min 88
+2-4096 critical_arcs_min 0 mixed 0 offset_emitted 100 combined_min 100
+3-128 critical_arcs_min 93 mixed 93 offset_emitted 1962 combined_min 2055
+3-512 critical_arcs_min 93 mixed 93 offset_emitted 2782 combined_min 2875
+3-2048 critical_arcs_min 93 mixed 93 offset_emitted 3822 combined_min 3915
+3-4096 critical_arcs_min 93 mixed 93 offset_emitted 4096 combined_min 4189
+5-128 critical_arcs_min 33 mixed 43 offset_emitted 1534 combined_min 1567
+5-512 critical_arcs_min 33 mixed 43 offset_emitted 2112 combined_min 2145
+5-2048 critical_arcs_min 33 mixed 43 offset_emitted 2962 combined_min 2995
+5-4096 critical_arcs_min 33 mixed 43 offset_emitted 3476 combined_min 3509

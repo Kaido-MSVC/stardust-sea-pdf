@@ -447,7 +447,7 @@ pub(super) fn render(
     shapes: &[Shape<'_>],
     bounds: Rect,
     limits: super::Settings,
-    output: &mut [u8],
+    output: &mut super::Surface,
     pool: &Rc<BufferPool>,
     work: &mut Work<'_>,
 ) -> Result<bool> {
@@ -498,7 +498,6 @@ pub(super) fn render(
         return Ok(false);
     }
 
-    let width = limits.width;
     let mut pieces = ManagedVec::new(pool);
     let mut candidates = ManagedVec::new(pool);
     candidates.reserve_total(segments.len())?;
@@ -541,15 +540,14 @@ pub(super) fn render(
         )?;
     }
 
-    paint(&pieces, bounds, width, clip, output, work)
+    paint(&pieces, bounds, clip, output, work)
 }
 
 fn paint(
     pieces: &[Piece],
     bounds: Rect,
-    width: usize,
     clip: Window,
-    output: &mut [u8],
+    output: &mut super::Surface,
     work: &mut Work<'_>,
 ) -> Result<bool> {
     for y in bounds.pixels(1) {
@@ -573,7 +571,7 @@ fn paint(
                 }
             }
             if extent.iter().any(|i| i.hi == 0.) {
-                output[y * width + x] = 0;
+                output.put(x, y, 0)?;
                 continue;
             }
             let mut byte = None;
@@ -636,7 +634,7 @@ fn paint(
             let Some(byte) = byte else {
                 return Ok(false);
             };
-            output[y * width + x] = byte;
+            output.put(x, y, byte)?;
         }
     }
     Ok(true)

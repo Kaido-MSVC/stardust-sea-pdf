@@ -154,6 +154,16 @@ pub(super) fn path_mask(
     rule: FillRule,
     to_page: impl FnMut([f64; 2]) -> Result<[f64; 2]>,
 ) -> Result<ManagedVec<u8>> {
+    path_with(target, path, rule, to_page, raster)
+}
+
+pub(super) fn path_with<T>(
+    target: &Target<'_>,
+    path: &[PathSegment],
+    rule: FillRule,
+    to_page: impl FnMut([f64; 2]) -> Result<[f64; 2]>,
+    rasterize: impl FnOnce(&[Shape<'_>], Settings, &Rc<BufferPool>, &AtomicBool) -> Result<T>,
+) -> Result<T> {
     let Target {
         map,
         settings,
@@ -175,7 +185,8 @@ pub(super) fn path_mask(
         build.tick()?;
         contours.push(&path_data.points[start..end])?;
     }
-    mask_impl(
+    mask_with(
+        rasterize,
         &Target {
             settings: Settings {
                 work: build.remaining,
@@ -306,6 +317,14 @@ pub(super) fn mask(
 
 /// 所有裁切形狀與繪製區域共同求交，再量化有效幾何。
 fn mask_impl(target: &Target<'_>, paint: Shape<'_>) -> Result<ManagedVec<u8>> {
+    mask_with(raster, target, paint)
+}
+
+fn mask_with<T>(
+    rasterize: impl FnOnce(&[Shape<'_>], Settings, &Rc<BufferPool>, &AtomicBool) -> Result<T>,
+    target: &Target<'_>,
+    paint: Shape<'_>,
+) -> Result<T> {
     let Target {
         scene,
         clip,
@@ -388,7 +407,7 @@ fn mask_impl(target: &Target<'_>, paint: Shape<'_>) -> Result<ManagedVec<u8>> {
         })?;
     }
     settings.work = build.remaining;
-    raster(&shapes, settings, pool, cancel)
+    rasterize(&shapes, settings, pool, cancel)
 }
 
 fn raster(
@@ -501,6 +520,46 @@ mod tests {
             mask(&scene, clip, paint, map, settings, &pool, &cancel).expect("Scene 裁切鏈");
         assert_eq!(&result[..], &[64]);
         drop(result);
+        assert_eq!(pool.usage().live, 0);
+        let target = super::Target {
+            scene: &scene,
+            clip,
+            map: Matrix([-2., 0., 0., 1., 9., 3.]),
+            settings: Settings {
+                width: 12,
+                height: 7,
+                work: 196_608,
+                ..settings
+            },
+            pool: &pool,
+            cancel: &cancel,
+        };
+        let local = super::path_with(
+            &target,
+            &path.segments,
+            FillRule::NonZero,
+            Ok,
+            super::curve::local::raster,
+        )
+        .expect("鏡射巢狀裁切");
+        let mut pixels = [[0; 4]; 84];
+        local
+            .visit(&cancel, |x, y, v| {
+                use crate::render::blend::{self, Premul};
+                blend::over(
+                    &mut pixels[y * 12 + x],
+                    Premul::rgba8([255, 0, 0, 255])?,
+                    v,
+                    Q::HALF,
+                    crate::content::BlendMode::Normal,
+                )
+            })
+            .expect("合成");
+        let mut expected = [[0; 4]; 84];
+        // 兩個三角形的交集底為 2、高為 1/2，每格面積 1/4。
+        expected[43] = [32, 0, 0, 32];
+        expected[44] = [32, 0, 0, 32];
+        assert_eq!(pixels, expected);
         assert_eq!(pool.usage().live, 0);
         scene.clips[1].parent = Some(1);
         assert!(matches!(

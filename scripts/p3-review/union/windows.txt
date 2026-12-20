@@ -1,0 +1,48 @@
+file=1 event=268 size=128 fill=Ok(()) origin=[75, 29] extent=[2, 2] work=827 local=Ok(()) gid=41 result=Ok(()) stop=None zero=0 curves=20 lines=2 edges=44 work=854 peak=4484207
+method=Jacobian body=Err(Limit) segments=13 stationary=0 nodes=51818 pixels=0 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=34338
+method=Distance body=Err(Limit) segments=13 stationary=0 nodes=196268 pixels=0 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=40369
+file=1 event=268 size=512 fill=Err(Limit) origin=[300, 116] extent=[5, 8] work=2899 local=Ok(()) gid=41 result=Ok(()) stop=None zero=0 curves=27 lines=2 edges=58 work=1260 peak=4484207
+method=Jacobian body=Err(Limit) segments=13 stationary=0 nodes=58669 pixels=2 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=19647
+method=Distance body=Err(Limit) segments=13 stationary=0 nodes=149624 pixels=2 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=28150
+file=1 event=268 size=2048 fill=Err(Limit) origin=[1203, 465] extent=[14, 28] work=13962 local=Ok(()) gid=41 result=Ok(()) stop=None zero=0 curves=42 lines=2 edges=88 work=2130 peak=4484207
+method=Jacobian body=Err(Limit) segments=13 stationary=0 nodes=77319 pixels=11 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=20900
+method=Distance body=Err(Limit) segments=13 stationary=0 nodes=167281 pixels=11 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=29511
+file=1 event=268 size=4096 fill=Err(Limit) origin=[2407, 931] extent=[26, 54] work=38896 local=Ok(()) gid=41 result=Ok(()) stop=None zero=0 curves=48 lines=2 edges=100 work=2478 peak=4484207
+method=Jacobian body=Err(Limit) segments=13 stationary=0 nodes=88922 pixels=25 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=24717
+method=Distance body=Err(Limit) segments=13 stationary=0 nodes=177744 pixels=25 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=31703
+file=2 event=249 size=128 fill=Ok(()) origin=[75, 29] extent=[2, 2] work=827 local=Ok(()) gid=41 result=Ok(()) stop=None zero=0 curves=20 lines=2 edges=44 work=854 peak=3836343
+method=Jacobian body=Err(Limit) segments=13 stationary=0 nodes=51818 pixels=0 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=37421
+method=Distance body=Err(Limit) segments=13 stationary=0 nodes=196268 pixels=0 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=47045
+file=2 event=249 size=512 fill=Err(Limit) origin=[300, 116] extent=[5, 8] work=2899 local=Ok(()) gid=41 result=Ok(()) stop=None zero=0 curves=27 lines=2 edges=58 work=1260 peak=3836343
+method=Jacobian body=Err(Limit) segments=13 stationary=0 nodes=58669 pixels=2 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=17692
+method=Distance body=Err(Limit) segments=13 stationary=0 nodes=149624 pixels=2 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=25739
+file=2 event=249 size=2048 fill=Err(Limit) origin=[1203, 465] extent=[14, 28] work=13962 local=Ok(()) gid=41 result=Ok(()) stop=None zero=0 curves=42 lines=2 edges=88 work=2130 peak=3836343
+method=Jacobian body=Err(Limit) segments=13 stationary=0 nodes=77319 pixels=11 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=19867
+method=Distance body=Err(Limit) segments=13 stationary=0 nodes=167281 pixels=11 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=28424
+file=2 event=249 size=4096 fill=Err(Limit) origin=[2407, 931] extent=[26, 54] work=38896 local=Ok(()) gid=41 result=Ok(()) stop=None zero=0 curves=48 lines=2 edges=100 work=2478 peak=3836343
+method=Jacobian body=Err(Limit) segments=13 stationary=0 nodes=88922 pixels=25 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=22098
+method=Distance body=Err(Limit) segments=13 stationary=0 nodes=177744 pixels=25 nonzero=0 work=196608 managed_peak=3072 live_delta=2048 elapsed_us=29415
+file=3 event=1 size=128 fill=Ok(()) origin=[30, 6] extent=[5, 4] work=65286 local=Ok(()) gid=1 result=Ok(()) stop=None zero=4 curves=978 lines=3 edges=1962 work=51019 peak=2008048
+method=Jacobian body=Err(Limit) segments=207 stationary=4 nodes=62670 pixels=1 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=17470
+method=Distance body=Err(Limit) segments=207 stationary=4 nodes=195770 pixels=1 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=27761
+file=3 event=1 size=512 fill=Err(Limit) extent=[17, 11] remaining=0 local=Err(Limit) gid=1 result=Ok(()) stop=None zero=4 curves=1388 lines=3 edges=2782 work=74799 peak=2008048
+method=Jacobian body=Err(Limit) segments=207 stationary=4 nodes=67544 pixels=8 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=17966
+method=Distance body=Err(Limit) segments=207 stationary=4 nodes=146797 pixels=8 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=26276
+file=3 event=1 size=2048 fill=Err(Limit) extent=[65, 40] remaining=0 local=Err(Limit) gid=1 result=Ok(()) stop=None zero=4 curves=1908 lines=3 edges=3822 work=104959 peak=2008048
+method=Jacobian body=Err(Limit) segments=207 stationary=4 nodes=115438 pixels=33 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=27075
+method=Distance body=Err(Limit) segments=207 stationary=4 nodes=177319 pixels=33 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=33665
+file=3 event=1 size=4096 fill=Err(Limit) extent=[129, 79] remaining=0 local=Err(Limit) gid=1 result=Err(Limit) stop=Some(248) zero=3 curves=2045 lines=3 edges=4096 work=113579 peak=2008048
+method=Jacobian body=Err(Limit) segments=207 stationary=4 nodes=131798 pixels=65 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=30124
+method=Distance body=Err(Limit) segments=207 stationary=4 nodes=178774 pixels=65 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=34238
+file=5 event=0 size=128 fill=Ok(()) origin=[45, 6] extent=[6, 3] work=62752 local=Ok(()) gid=5290 result=Ok(()) stop=None zero=4 curves=764 lines=3 edges=1534 work=38607 peak=3637868
+method=Jacobian body=Err(Limit) segments=207 stationary=4 nodes=91923 pixels=0 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=15006
+method=Distance body=Err(Limit) segments=207 stationary=4 nodes=195819 pixels=0 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=26382
+file=5 event=0 size=512 fill=Err(Limit) extent=[19, 12] remaining=0 local=Err(Limit) gid=5290 result=Ok(()) stop=None zero=4 curves=1053 lines=3 edges=2112 work=55369 peak=3637868
+method=Jacobian body=Err(Limit) segments=207 stationary=4 nodes=70072 pixels=9 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=20781
+method=Distance body=Err(Limit) segments=207 stationary=4 nodes=175425 pixels=9 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=36241
+file=5 event=0 size=2048 fill=Err(Limit) extent=[72, 45] remaining=0 local=Err(Limit) gid=5290 result=Ok(()) stop=None zero=4 curves=1478 lines=3 edges=2962 work=80019 peak=3637868
+method=Jacobian body=Err(Limit) segments=207 stationary=4 nodes=89517 pixels=35 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=23875
+method=Distance body=Err(Limit) segments=207 stationary=4 nodes=160748 pixels=35 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=35330
+file=5 event=0 size=4096 fill=Err(Limit) extent=[143, 89] remaining=0 local=Err(Limit) gid=5290 result=Ok(()) stop=None zero=4 curves=1735 lines=3 edges=3476 work=94925 peak=3637868
+method=Jacobian body=Err(Limit) segments=207 stationary=4 nodes=123538 pixels=70 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=30591
+method=Distance body=Err(Limit) segments=207 stationary=4 nodes=177053 pixels=70 nonzero=0 work=196608 managed_peak=49152 live_delta=32768 elapsed_us=35516

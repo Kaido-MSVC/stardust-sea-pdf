@@ -1,5 +1,41 @@
 # P3-3 實檔重放阻塞清冊
 
+## 2026-12-20　局部 A8、隱式 Jacobian 分片與距離求根
+
+[Windows 原始計數](scripts/p3-review/union/windows.txt)逐組記錄舊填色、局部填色、ADR-008 偏移邊生成、B1、B2。下表為局部範圍及工作量，拒絕欄均在曲線求積時用盡 196,608。成功數包含預扣的合成成本，實檔探針另行匯出 A8，不重放失敗筆畫。
+
+| 檔／事件／GID | 128² | 512² | 2048² | 4096² |
+|---|---|---|---|---|
+| 1／268／41 | 2×2，827 | 5×8，2,899 | 14×28，13,962 | 26×54，38,896 |
+| 2／249／41 | 2×2，827 | 5×8，2,899 | 14×28，13,962 | 26×54，38,896 |
+| 3／1／1 | 5×4，65,286 | 17×11，拒絕 | 65×40，拒絕 | 129×79，拒絕 |
+| 5／0／5290 | 6×3，62,752 | 19×12，拒絕 | 72×45，拒絕 | 143×89，拒絕 |
+
+[遮罩獨立驗證](scripts/p3-review/union/oracle.txt)記錄全頁像素數、細分深度、最大面積界寬及 SHA-256。[大面積測試](scripts/p3-review/union/large.txt)與實檔分列。[正式整頁](scripts/p3-review/union/replay.txt)四個失敗位置與舊清冊一致。拒絕畫布不寫檔。
+
+| 方案 | GID 41 每檔 | GID 1 | GID 5290 |
+|---|---|---|---|
+| B1 拒絕前判定格數 | 0／2／11／25 | 1／8／33／65 | 0／9／35／70 |
+| B2 拒絕前判定格數 | 0／2／11／25 | 1／8／33／65 | 0／9／35／70 |
+
+順序為 128、512、2048、4096。[獨立檢查](scripts/p3-review/union/prefix.txt)從來源曲線及裝置映射重算列優先範圍，檢查兩個方案在停下前的格數、非零數和預算。所有已判定格均透明。[臨界分片下界](scripts/p3-review/union/critical.txt)另列顯式邊數估算，mixed 是深度 24 仍未證明符號的參數小區間數，未當作已解析的根。
+
+### 重現本次診斷
+
+以下指令以 Windows 專案根目錄為基準。輸入僅讀取，原始輪廓及像素留在本機。Rust 測試成功只表示診斷順利完成，判讀須另看每次回傳值。prefix.py 驗證本次拒絕現象，local.py 只在 16 張都完成且吻合時成功。
+
+~~~powershell
+$env:P3_PDF_FIXTURES = 'D:/projects/pdfword/pdf-test'
+$env:P3_OFFSET_DIR = (New-Item -ItemType Directory (Join-Path target ([guid]::NewGuid().ToString()))).FullName
+$env:P3_RGBA_OUTPUT = (New-Item -ItemType Directory (Join-Path target ([guid]::NewGuid().ToString()))).FullName
+$log = $env:P3_OFFSET_DIR + '.txt'
+cargo +1.85.0 test --locked --offline -p pdfword-engine --release --lib real_offset_envelopes -- --ignored --nocapture | Set-Content -Encoding utf8NoBOM $log
+cargo +1.85.0 test --locked --offline -p pdfword-engine --release --lib real_document_replay_inventory -- --ignored --nocapture
+python -B scripts/p3-review/oracle/critical.py $env:P3_OFFSET_DIR
+python -B scripts/p3-review/oracle/prefix.py $env:P3_OFFSET_DIR $log
+python -B scripts/p3-review/oracle/local.py $env:P3_OFFSET_DIR
+~~~
+
 ## 2026-12-20　四個實線文字事件的偏移探針
 
 基準 `39bd0d5`，沿用下方六份輸入清單及六頁成功成品，均已重新核對 SHA-256。檔 1／頁 0／事件 268 與檔 2／頁 0／事件 249 是 GID 41，檔 3／頁 0／事件 1 是 GID 1，檔 5／頁 0／事件 0 是 GID 5290。均為 mode 2。測試各自檢查既有填色遮罩與偏移包絡生成。後者在填色失敗時仍可獨立量測，沒有輸出不完整頁面。

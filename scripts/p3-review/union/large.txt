@@ -1,0 +1,10 @@
+test render::clip::tests::scene_clip_chain_is_applied_and_bad_parents_are_rejected ... ok
+side=64 canvas=128 success=true
+side=128 canvas=128 success=true
+side=256 canvas=512 success=false
+side=512 canvas=512 success=false
+side=1024 canvas=2048 success=false
+side=2048 canvas=2048 success=false
+side=2048 canvas=4096 success=false
+side=4096 canvas=4096 success=false
+test render::curve::local::corners_empty_and_large_paints ... ok

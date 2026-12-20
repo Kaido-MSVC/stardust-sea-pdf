@@ -1,5 +1,25 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-20　局部遮罩與聯集原型回歸
+
+基準 `d4c066ffcc922ab9d72d11486c0823bf0022c998`，Rust 2024、MSRV 1.85.0。沿用鎖檔與既有核心依賴，無新增 unsafe。雙平台指令為 `cargo test --workspace --all-features --release --locked --offline`。詳細結果見[回歸摘要](scripts/p3-review/union/regression.txt)。
+
+| 驗證 | 實際範圍 |
+|---|---|
+| Windows MSVC 1.85.0 | 52 + 87 + 38 = 177 項通過，0 失敗，2 ignored。兩項實檔清冊另行執行，正式渲染 6/10，局部遮罩 10/16，B1、B2 各 0/16。 |
+| Ubuntu 24.04.5 x64 | Rust 1.85.0，建置 12m 25s，52 + 87 + 38 = 177 項通過，0 失敗，2 ignored。P3_PROBE_RESULT=ren:0、P3_PROBE_EXIT=0，正常關機。無網卡環境的網路等待與序列登入服務啟動失敗，未影響離線測試。未在客體重播私人 PDF。 |
+| 客體來源 | QEMU TCG、無網卡、snapshot、唯讀 ISO，工作區測試來源與鎖定 registry 直接封裝進 input.tar。SHA-256 為 `1ed076d99185b4afc08b7b36dfd1699bca2490ee7af11fd54f4e67c072f0d2bc`，92 個非 registry 檔案與工作樹逐一相符。初版測例每列交叉層數設為 256，該次客體在編譯前中止。最終合成測例沿用 128。 |
+| 工具 | Windows stable 1.100.1 的 fmt、工作區全目標全功能 Release 嚴格 Clippy 通過。1.85.0 離線 Release doc 通過。既有 jpeg-decoder 9 則警告。zhtw-guard default 及三支新增 Python 標準函式庫驗證程式的 Ruff E4/E7/E9/F/S 通過。 |
+| 回歸範圍 | P1、P2、P3-1、P3-2 既有自動化測試未觀察到回歸。P2 保留清單 108/108 大小及 SHA-256 相符。Windows 六張 128² RGBA 與歷史雜湊相同。未重新執行舊 Office 人工驗收。 |
+
+### 防禦性檢視
+
+本次範圍是受管緩衝、裁切與局部索引、工作上限、取消、區間求積及測試輸出。確認有效寬高相乘先檢查溢位，偏移先檢查原點及範圍，緩衝列步幅等於已配置寬度。原型使用文件池，擴容先預扣新舊陣列同時存活的成本，工作不足拒絕，測試確認釋放後回到 Scene 基準。測試證據寫入新檔，原始 PDF、輪廓與像素未納入提交。Python 參考器只供本機可信測試輸出，無產品文件池限制。
+
+`cargo audit --no-fetch --stale` 使用本機 1,654 筆公告檢查 22 個鎖定套件，未報漏洞。未重新整理公告庫。未執行 ASan 或新一輪模糊測試。未確認本次變更新增安全缺陷，待驗證項目包括尚未整合的通用描邊、完整大面積合成與程序記憶體峰值。
+
+Cloudflare Security Audit Full Audit Mode 設定為 quick，狀態 **incomplete**。實際執行限一般防禦性檢視，未進行針對實際系統的主動漏洞挖掘或最終覆蓋度檢查（0 輪、0 次），未執行候選獨立驗證，沒有正式 Quick 通過結論。未升級 Standard 或 Deep。既有實檔缺頁與 T09 尚未完成，P3-3 維持 NO-GO。
+
 ## 2026-12-20　偏移原型離線回歸
 
 Rust 2024、MSRV 1.85.0，沿用下方鎖檔。所有 Rust 新入口限測試組態。雙平台指令為 `cargo test --workspace --release --all-features --locked --offline`。兩項需本機資料的 ignored 測試分別為舊整頁清冊與新偏移探針。

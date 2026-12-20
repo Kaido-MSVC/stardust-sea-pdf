@@ -293,7 +293,7 @@ pub(crate) fn probe_offset(
         panic!("缺少指定字形")
     };
     let map = device(scene.geometry, size, size).expect("裝置映射");
-    stroke::scene::offset_probe::measure(text, map, dir, pool, cancel);
+    stroke::scene::offset_probe::measure(text, map, dir, size, pool, cancel);
 }
 
 #[cfg(test)]
@@ -304,13 +304,53 @@ pub(crate) fn inspect_glyph_fill(
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) -> Result<(ManagedVec<u8>, Matrix)> {
+    let (target, text) = glyph_target(scene, index, settings, pool, cancel)?;
+    let map = target.map;
+    let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
+    let coverage = clip::path_mask(&target, outline.segments(), FillRule::NonZero, |p| {
+        text.glyph_transform.point(p)
+    })?;
+    Ok((coverage, map))
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_local(
+    dir: &std::path::Path,
+    scene: &Scene,
+    index: usize,
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<Matrix> {
+    let (target, text) = glyph_target(scene, index, settings, pool, cancel)?;
+    let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
+    let mask = clip::path_with(
+        &target,
+        outline.segments(),
+        FillRule::NonZero,
+        |p| text.glyph_transform.point(p),
+        super::curve::local::raster,
+    )?;
+    mask.report(settings.per_paint);
+    mask.export(dir);
+    Ok(target.map)
+}
+
+#[cfg(test)]
+fn glyph_target<'a>(
+    scene: &'a Scene,
+    index: usize,
+    settings: Settings,
+    pool: &'a Rc<BufferPool>,
+    cancel: &'a AtomicBool,
+) -> Result<(Target<'a>, &'a crate::content::Text)> {
     let Some(Event::Text(text)) = scene.events.get(index) else {
         return Err(Error::InvalidGeometry);
     };
     if !matches!(text.mode, 0 | 2 | 4 | 6) || text.clip_id.is_some() {
         return Err(Error::Unsupported);
     }
-    let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
+
     let map = device(scene.geometry, settings.width, settings.height)?;
     let target = Target {
         scene,
@@ -330,10 +370,7 @@ pub(crate) fn inspect_glyph_fill(
         pool,
         cancel,
     };
-    let coverage = clip::path_mask(&target, outline.segments(), FillRule::NonZero, |p| {
-        text.glyph_transform.point(p)
-    })?;
-    Ok((coverage, map))
+    Ok((target, text))
 }
 
 pub(crate) fn page_with_failure(

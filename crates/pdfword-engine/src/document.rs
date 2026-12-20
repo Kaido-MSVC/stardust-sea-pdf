@@ -1074,6 +1074,27 @@ mod replay_tests {
                     replay::inspect_glyph_fill(&scene, event, settings(size, size), &pool, &cancel)
                         .map(|_| ());
                 print!("fill={fill:?} ");
+                let local = replay::inspect_local(
+                    &dir,
+                    &scene,
+                    event,
+                    settings(size, size),
+                    &pool,
+                    &cancel,
+                )
+                .map(|map| {
+                    let crate::content::Event::Text(text) = &scene.events[event] else {
+                        panic!("文字事件")
+                    };
+                    write_geometry(
+                        std::fs::File::create_new(dir.join("glyph.path")).expect("新檔"),
+                        size,
+                        text,
+                        map,
+                    );
+                });
+                print!("local={local:?} ");
+                assert_eq!(pool.usage().live, live);
                 replay::probe_offset(&scene, event, size, &dir, &pool, &cancel);
                 assert_eq!(pool.usage().live, live);
             }
@@ -1199,7 +1220,7 @@ mod replay_tests {
         pool: &std::rc::Rc<crate::buffers::BufferPool>,
         cancel: &AtomicBool,
     ) {
-        use crate::content::{Event, PathSegment};
+        use crate::content::Event;
 
         let Some(Event::Text(text)) = scene.events.get(index) else {
             panic!("探針須指定文字事件");
@@ -1222,8 +1243,17 @@ mod replay_tests {
                 .expect("建立字形參考資料")
         };
         create("glyph.a8").write_all(&mask).expect("儲存遮罩");
-        let mut geometry = create("glyph.path");
-        writeln!(geometry, "128 128").expect("畫布尺寸");
+        write_geometry(create("glyph.path"), 128, text, map);
+    }
+
+    fn write_geometry(
+        mut geometry: std::fs::File,
+        size: usize,
+        text: &crate::content::Text,
+        map: crate::content::Matrix,
+    ) {
+        use crate::content::PathSegment;
+        writeln!(geometry, "{size} {size}").expect("畫布尺寸");
         let output_point = |out: &mut std::fs::File, [x, y]: [f64; 2]| {
             write!(out, " {x:.17e} {y:.17e}").expect("輸出裝置座標");
         };

@@ -757,7 +757,7 @@ fn quantize(bounds: I) -> Result<Option<u8>> {
 fn sweep(
     grid: &mut Grid<'_>,
     shapes: &[Shape<'_>],
-    output: &mut [u8],
+    output: &mut Surface,
     proofs: &mut [I],
     work: &mut Work<'_>,
 ) -> Result<bool> {
@@ -774,7 +774,7 @@ fn sweep(
     };
     let mut area = ManagedVec::new(grid.pool);
     area.resize(grid.cols.len(), I::ZERO)?;
-    let width = grid.limits.width;
+
     let mut stable = true;
     for y in grid.rows.clone() {
         work.pay(grid.cols.len().max(1))?;
@@ -819,7 +819,7 @@ fn sweep(
             known.hi = known.hi.min(proof.hi);
             match quantize(*known)? {
                 Some(byte) => {
-                    output[y * width + grid.cols.start + i] = byte;
+                    output.put(grid.cols.start + i, y, byte)?;
                     *pending = 0;
                 }
                 None => stable = false,
@@ -898,26 +898,76 @@ fn certify_pixels(
     pool: &Rc<BufferPool>,
     work: &mut Work<'_>,
 ) -> Result<ManagedVec<u8>> {
-    let mut output = ManagedVec::new(pool);
-    let pixels = limits
-        .width
-        .checked_mul(limits.height)
-        .ok_or(Error::Limit)?;
-    work.pay(pixels)?;
-    output.resize(pixels, 0)?;
+    let mut output = Surface::new([0, 0], [limits.width, limits.height], pool, work)?;
+    render_into(shapes, bounds, limits, pool, work, &mut output)?;
+    Ok(output.bytes)
+}
+
+struct Surface {
+    origin: [usize; 2],
+    extent: [usize; 2],
+    stride: usize,
+    bytes: ManagedVec<u8>,
+}
+
+impl Surface {
+    fn new(
+        origin: [usize; 2],
+        extent: [usize; 2],
+        pool: &Rc<BufferPool>,
+        work: &mut Work<'_>,
+    ) -> Result<Self> {
+        let pixels = extent[0].checked_mul(extent[1]).ok_or(Error::Limit)?;
+        work.pay(pixels)?;
+        let mut bytes = ManagedVec::new(pool);
+        bytes.resize(pixels, 0)?;
+        Ok(Self {
+            origin,
+            extent,
+            stride: extent[0],
+            bytes,
+        })
+    }
+
+    fn put(&mut self, x: usize, y: usize, value: u8) -> Result<()> {
+        let col = x
+            .checked_sub(self.origin[0])
+            .ok_or(Error::InvalidGeometry)?;
+        let row = y
+            .checked_sub(self.origin[1])
+            .ok_or(Error::InvalidGeometry)?;
+        if col >= self.extent[0] || row >= self.extent[1] {
+            return Err(Error::InvalidGeometry);
+        }
+        self.bytes[row * self.stride + col] = value;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod local;
+
+fn render_into(
+    shapes: &[Shape<'_>],
+    bounds: Rect,
+    limits: Settings,
+    pool: &Rc<BufferPool>,
+    work: &mut Work<'_>,
+    output: &mut Surface,
+) -> Result<()> {
     if bounds.lo[0] >= bounds.hi[0] || bounds.lo[1] >= bounds.hi[1] {
-        return Ok(output);
+        return Ok(());
     }
     let allotted = work.left;
     let mut simple_work = Work {
         left: allotted,
         cancel: work.cancel,
     };
-    let simple = simple::render(shapes, bounds, limits, &mut output, pool, &mut simple_work);
+    let simple = simple::render(shapes, bounds, limits, output, pool, &mut simple_work);
 
     work.pay(allotted - simple_work.left)?;
     match simple {
-        Ok(true) => return Ok(output),
+        Ok(true) => return Ok(()),
         Ok(false) | Err(Error::Limit) => {}
         Err(error) => return Err(error),
     }
@@ -959,7 +1009,7 @@ fn certify_pixels(
             built?;
         }
         grid.order_edges(work)?;
-        let converged = sweep(&mut grid, shapes, &mut output, &mut proofs, work);
+        let converged = sweep(&mut grid, shapes, output, &mut proofs, work);
         #[cfg(test)]
         if trace {
             eprintln!(
@@ -970,7 +1020,7 @@ fn certify_pixels(
         }
         if converged? {
             work.pay(0)?;
-            return Ok(output);
+            return Ok(());
         }
         pending = grid.pending;
     }
@@ -1089,12 +1139,13 @@ mod tests {
                 cancel: &cancel,
             };
             let bounds = super::paint_bounds(shapes[0], settings(), &mut work).expect("範圍");
-            let mut output = [0];
+            let mut output = super::Surface::new([0; 2], [1; 2], &pool, &mut work).expect("一格");
             assert!(
                 super::simple::render(&shapes, bounds, settings(), &mut output, &pool, &mut work)
                     .expect("局部積分")
             );
-            assert_eq!(output, [expected]);
+            assert_eq!(&output.bytes[..], &[expected]);
+            drop(output);
             assert_eq!(pool.usage().live, 0);
         }
     }
@@ -1129,12 +1180,13 @@ mod tests {
             cancel: &cancel,
         };
         let bounds = super::paint_bounds(shapes[0], settings(), &mut work).expect("範圍");
-        let mut output = [0];
+        let mut output = super::Surface::new([0; 2], [1; 2], &pool, &mut work).expect("一格");
         assert!(
             super::simple::render(&shapes, bounds, settings(), &mut output, &pool, &mut work)
                 .expect("共邊積分")
         );
-        assert_eq!(output, [96]); // 3/4 × 1/2
+        assert_eq!(&output.bytes[..], &[96]);
+        drop(output); // 3/4 × 1/2
         assert_eq!(pool.usage().live, 0);
     }
 
