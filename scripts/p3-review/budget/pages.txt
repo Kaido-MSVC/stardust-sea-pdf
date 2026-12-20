@@ -1,0 +1,27 @@
+product file=0 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=9476848
+product file=1 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=10944048
+product file=1 page=1 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=11132400
+product file=2 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=10821296
+product file=2 page=1 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=11132400
+product file=3 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=9387960
+product file=4 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=18730675
+product file=4 page=1 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=18730675
+product file=4 page=2 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=18730675
+product file=5 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=9350064
+file=0 page=0 scene=1382080 peak=2542472 complete
+file=1 page=0 scene=2849280 peak=4484207 event=Some(268) Limit
+file=1 page=1 scene=3073728 peak=4484207 complete
+file=2 page=0 scene=2726528 peak=3852968 event=Some(249) Limit
+file=2 page=1 scene=3073728 peak=4302968 complete
+file=3 page=0 scene=1364160 peak=2073584 event=Some(1) Limit
+file=4 page=0 scene=1137472 peak=18730675 complete
+file=4 page=1 scene=1670592 peak=18730675 complete
+file=4 page=2 scene=862400 peak=18730675 complete
+file=5 page=0 scene=1255296 peak=3637868 event=Some(0) Limit
+real_files=6 pages=10 scenes=10 complete=6
+fbcbe5dcae208fd9a78f7484e5ffef85fe9af992e7ff063a050135bad8b7cbff  file-0-page-0.rgba
+de5fe9c98cf4928ab048f13299da6c89931de60f4b629356ccec48a4109d9c7a  file-1-page-1.rgba
+cb26f86b34b3a92a170b6546b22dd757635c01d627b04278459aded22884a6b5  file-2-page-1.rgba
+bcfdd90687b222573db57dae22d6ddc8eededbef6f95c68289573452d78e45cf  file-4-page-0.rgba
+dc546aed9d5097de5e124c005a466bec8273366eae7e28887fd710502e43bc87  file-4-page-1.rgba
+b3873068309645b30adc7539051383325bb6bb2c81f91e5813df623639c04a88  file-4-page-2.rgba

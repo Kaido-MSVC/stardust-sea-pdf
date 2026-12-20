@@ -10,6 +10,8 @@ use super::{
 };
 use crate::render::coverage::Rational as Q;
 
+pub(crate) mod tree;
+
 #[derive(Clone, Copy, Debug)]
 enum Method {
     Jacobian,

@@ -1,5 +1,60 @@
 # P3-3 實檔重放阻塞清冊
 
+## 2026-12-20　C1 至 C3 工作預算實測
+
+基準 `bc6a16f63a79c39bf116b53b2b222d3115ba5675`。六份 PDF 與下方既有輸入 SHA-256 相符。16 組 C3 匯出的筆寬、矩陣及來源曲段與 ADR-009 本機資料一致。先前可用的 10 張局部 A8 均與 C1 位元組相同。
+
+### C1　局部填色
+
+[Rust 原始輸出](scripts/p3-review/budget/glyphs.txt)中 before_area 是完成輪廓認證及分片後的餘額，active 是曲段與掃描列的引用筆數。表內為含合成預扣的單次工作總數，四欄均完成。實檔未重新走訪一般描邊以補足未完成的像素。
+
+| 檔／事件／GID | 128² | 512² | 2048² | 4096² |
+|---|---:|---:|---:|---:|
+| 1／268／41 | 759 | 2,456 | 9,806 | 23,197 |
+| 2／249／41 | 759 | 2,456 | 9,806 | 23,197 |
+| 3／1／1 | 42,650 | 49,993 | 85,231 | 150,664 |
+| 5／0／5290 | 42,833 | 51,554 | 92,192 | 167,766 |
+
+[獨立驗證](scripts/p3-review/oracle/indexed.py)從裝置座標控制點重算掃描列，逐格以有理數弦段和交點積分非零繞數。只細分凸包可能進入該格的曲段，以凸包面積總和包住替代誤差，直至兩界同階且寬度≤1/4096。獨立重建全頁後比對每個位元組。來源與 Rust 共用已轉換的裝置座標，沒有獨立驗證 PDF 前端。[結果](scripts/p3-review/budget/indexed.txt)列出全頁格數、最大面積界寬及 SHA-256。最終探針的 16 份來源與 16 份 A8 均已逐檔比對首次驗證資料。
+
+### C2　常色區間
+
+[輸出](scripts/p3-review/budget/runs.txt)為整頁半透明紅色，再疊邊長半頁、原點偏移四分之一像素的半透明藍色正方形。測試逐像素檢查整頁，並確認拒絕與取消後歸還配置。受管峰值僅含此實驗的分界與單列，不含一般文件的 Scene。整頁工作包含列初始化與向接收端交付，每格按一次走訪計。接收端驗證計算不屬產品。
+
+| 尺寸 | 常值分區 | 兩事件合計繪製 | 整頁工作 | 實際交付 B | 受管峰值 B |
+|---|---:|---:|---:|---:|---:|
+| 128² | 16 | 346 | 17,024 | 65,536 | 672 |
+| 512² | 16 | 346 | 264,704 | 1,048,576 | 2,208 |
+| 2048² | 16 | 346 | 4,204,544 | 16,777,216 | 8,352 |
+| 4096² | 16 | 346 | 16,797,696 | 67,108,864 | 16,544 |
+
+### C3　墨色見證與限制
+
+[獨立有理數驗證](scripts/p3-review/budget/ink.txt)中 5 個整格確定值分別為兩份 GID 41 在 4096² 的 (2425,936)、GID 1 在 2048² 的 (526,112) 和 4096² 的 (1053,225)、GID 5290 在 4096² 的 (1596,223)。另 11 組僅證明 A8 落在 [1,255]，沒有精確值。搜尋以找到墨色見證為目標，未逐格生成完整遮罩。各組 work 是該次見證搜尋的用量，不能與 ADR-009 的全筆畫拒絕時間計算加速比。
+
+### 正式整頁
+
+[逐頁清冊與六頁雜湊](scripts/p3-review/budget/pages.txt)。128² 完整 6/10，四個失敗位置仍為檔 1、2、3、5 的頁 0 事件 268、249、1、0。六張輸出的非零 alpha 格數依檔頁順序為 2,300、3,652、3,651、16,384、16,384、16,384，僅為非空白檢查，不代表可見內容完整。依 §4.3 取旋轉後顯示尺寸、乘 UserUnit、等比放大兩倍並限制長邊 4096，像素尺寸採最接近整數。十頁均為 1191×1684，十頁均於事件 0 拒絕。不得從失敗位置推定每一頁都是同一個內部子程序最先回傳 Limit。
+
+### 重現方式
+
+在專案根目錄使用 PowerShell 7。三個 ignored 測試分別檢查原型、正式規格尺寸及 128² 輸出。先前 real_offset_envelopes 的歷史結果保留，無需重跑。所有真實輪廓與像素檔留在本機。
+
+~~~powershell
+$env:P3_PDF_FIXTURES = 'D:/projects/pdfword/pdf-test'
+$env:P3_OFFSET_DIR = (New-Item -ItemType Directory (Join-Path target ([guid]::NewGuid().ToString()))).FullName
+$env:P3_RGBA_OUTPUT = (New-Item -ItemType Directory (Join-Path target ([guid]::NewGuid().ToString()))).FullName
+cargo +1.85.0 test --locked --offline -p pdfword-engine --release --lib real_indexed_paints -- --ignored --nocapture
+cargo +1.85.0 test --locked --offline -p pdfword-engine --release --lib real_product_dimensions -- --ignored --nocapture
+cargo +1.85.0 test --locked --offline -p pdfword-engine --release --lib real_document_replay_inventory -- --ignored --nocapture
+cargo +1.85.0 test --locked --offline -p pdfword-engine --release --lib runs_probe -- --nocapture
+python -B scripts/p3-review/oracle/indexed.py $env:P3_OFFSET_DIR
+python -B scripts/p3-review/oracle/ink.py $env:P3_OFFSET_DIR
+python -B scripts/p3-review/oracle/budget.py
+~~~
+
+budget.py 核對已保留的 runs.txt，重新量測時另與 runs_probe 的 C2 輸出逐欄比較。Rust 的清冊成功僅表示完成診斷與資源檢查，須另核對每一列結果。
+
 ## 2026-12-20　局部 A8、隱式 Jacobian 分片與距離求根
 
 [Windows 原始計數](scripts/p3-review/union/windows.txt)逐組記錄舊填色、局部填色、ADR-008 偏移邊生成、B1、B2。下表為局部範圍及工作量，拒絕欄均在曲線求積時用盡 196,608。成功數包含預扣的合成成本，實檔探針另行匯出 A8，不重放失敗筆畫。

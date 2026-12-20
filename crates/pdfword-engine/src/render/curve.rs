@@ -904,6 +904,8 @@ fn certify_pixels(
 }
 
 struct Surface {
+    #[cfg(test)]
+    indexed: bool,
     origin: [usize; 2],
     extent: [usize; 2],
     stride: usize,
@@ -924,6 +926,8 @@ impl Surface {
         Ok(Self {
             origin,
             extent,
+            #[cfg(test)]
+            indexed: false,
             stride: extent[0],
             bytes,
         })
@@ -1145,6 +1149,27 @@ mod tests {
                     .expect("局部積分")
             );
             assert_eq!(&output.bytes[..], &[expected]);
+            // 以相同幾何另測 C1；每次完整繪製都從固定預算開始。
+            let mut indexed_work = super::Work {
+                left: settings().work,
+                cancel: &cancel,
+            };
+            let mut indexed =
+                super::Surface::new([0; 2], [1; 2], &pool, &mut indexed_work).expect("新畫布");
+            indexed.indexed = true;
+            assert!(
+                super::simple::render(
+                    &shapes,
+                    bounds,
+                    settings(),
+                    &mut indexed,
+                    &pool,
+                    &mut indexed_work
+                )
+                .expect("索引積分")
+            );
+            assert_eq!(&indexed.bytes[..], &output.bytes[..]);
+            drop(indexed);
             drop(output);
             assert_eq!(pool.usage().live, 0);
         }
@@ -1186,6 +1211,27 @@ mod tests {
                 .expect("共邊積分")
         );
         assert_eq!(&output.bytes[..], &[96]);
+        // 以相同幾何另測 C1；每次完整繪製都從固定預算開始。
+        let mut indexed_work = super::Work {
+            left: settings().work,
+            cancel: &cancel,
+        };
+        let mut indexed =
+            super::Surface::new([0; 2], [1; 2], &pool, &mut indexed_work).expect("新畫布");
+        indexed.indexed = true;
+        assert!(
+            super::simple::render(
+                &shapes,
+                bounds,
+                settings(),
+                &mut indexed,
+                &pool,
+                &mut indexed_work
+            )
+            .expect("索引積分")
+        );
+        assert_eq!(&indexed.bytes[..], &output.bytes[..]);
+        drop(indexed);
         drop(output); // 3/4 × 1/2
         assert_eq!(pool.usage().live, 0);
     }

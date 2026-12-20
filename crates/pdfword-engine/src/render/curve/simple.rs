@@ -540,6 +540,11 @@ pub(super) fn render(
         )?;
     }
 
+    #[cfg(test)]
+    if output.indexed {
+        print!("pieces={} before_area={} ", pieces.len(), work.left);
+        return indexed::paint(&pieces, bounds, clip, output, pool, work);
+    }
     paint(&pieces, bounds, clip, output, work)
 }
 
@@ -639,3 +644,6 @@ fn paint(
     }
     Ok(true)
 }
+
+#[cfg(test)]
+mod indexed;

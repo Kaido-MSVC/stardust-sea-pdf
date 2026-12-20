@@ -1,0 +1,32 @@
+Windows MSVC 1.85.0
+    Finished `release` profile [optimized] target(s) in 23.18s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test render::curve::tests::crossing_rings_use_local_winding_and_preserve_empty_contour_offsets ... ok
+test render::curve::tests::shared_boundary_and_partial_rectangle_clip_preserve_area ... ok
+test render::runs_probe::rejection_returns_storage ... ok
+test render::stroke::scene::offset_probe::union::tree::folded_pixel_is_inside ... ok
+test render::runs_probe::delayed_rows_match_quantized_layers ... ok
+test result: ok. 90 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.25s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Ubuntu 24.04.5 x64
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+P3_PROBE_START=ren
+    Finished `release` profile [optimized] target(s) in 12m 13s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test render::curve::tests::crossing_rings_use_local_winding_and_preserve_empty_contour_offsets ... ok
+test render::curve::tests::shared_boundary_and_partial_rectangle_clip_preserve_area ... ok
+test render::runs_probe::rejection_returns_storage ... ok
+test render::stroke::scene::offset_probe::union::tree::folded_pixel_is_inside ... ok
+test render::runs_probe::delayed_rows_match_quantized_layers ... ok
+test result: ok. 90 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 1.18s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+P3_PROBE_RESULT=ren:0
+P3_PROBE_EXIT=0
+[ 1142.206174] reboot: Power down

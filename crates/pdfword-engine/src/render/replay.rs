@@ -297,6 +297,22 @@ pub(crate) fn probe_offset(
 }
 
 #[cfg(test)]
+pub(crate) fn probe_tree(
+    scene: &Scene,
+    index: usize,
+    size: usize,
+    dir: &std::path::Path,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) {
+    let Some(Event::Text(text)) = scene.events.get(index) else {
+        panic!("缺少指定字形")
+    };
+    let map = device(scene.geometry, size, size).expect("裝置映射");
+    stroke::scene::offset_probe::probe(text, map, dir, size, pool, cancel);
+}
+
+#[cfg(test)]
 pub(crate) fn inspect_glyph_fill(
     scene: &Scene,
     index: usize,
@@ -330,6 +346,29 @@ pub(crate) fn inspect_local(
         FillRule::NonZero,
         |p| text.glyph_transform.point(p),
         super::curve::local::raster,
+    )?;
+    mask.report(settings.per_paint);
+    mask.export(dir);
+    Ok(target.map)
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_indexed(
+    dir: &std::path::Path,
+    scene: &Scene,
+    index: usize,
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<Matrix> {
+    let (target, text) = glyph_target(scene, index, settings, pool, cancel)?;
+    let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
+    let mask = clip::path_with(
+        &target,
+        outline.segments(),
+        FillRule::NonZero,
+        |p| text.glyph_transform.point(p),
+        super::curve::local::indexed,
     )?;
     mask.report(settings.per_paint);
     mask.export(dir);

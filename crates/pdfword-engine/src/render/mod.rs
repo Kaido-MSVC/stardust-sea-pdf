@@ -10,3 +10,6 @@ mod sample;
 mod scan;
 mod storage;
 mod stroke;
+
+#[cfg(test)]
+mod runs_probe;

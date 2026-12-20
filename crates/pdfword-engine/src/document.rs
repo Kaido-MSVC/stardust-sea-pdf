@@ -1104,6 +1104,103 @@ mod replay_tests {
     }
 
     #[test]
+    #[ignore = "P3_PDF_FIXTURES 與 P3_OFFSET_DIR 指定唯讀輸入及空白輸出目錄"]
+    fn real_indexed_paints() {
+        let inputs = ordered_real_inputs();
+        let root = std::path::PathBuf::from(std::env::var_os("P3_OFFSET_DIR").expect("輸出目錄"));
+        for (file, event) in [(1, 268), (2, 249), (3, 1), (5, 0)] {
+            let data = std::fs::read(&inputs[file]).expect("讀取 PDF");
+            let cancel = AtomicBool::new(false);
+            let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).expect("實檔結構");
+            let pool = doc.resolver.pool();
+            let scene = doc.read_scene(0).expect("建立 Scene");
+            let live = pool.usage().live;
+            for size in [128, 512, 2048, 4096] {
+                let dir = root.join(format!("{file}-{size}"));
+                std::fs::create_dir(&dir).expect("獨立證據目錄");
+                print!("file={file} event={event} size={size} ");
+                let local = replay::inspect_indexed(
+                    &dir,
+                    &scene,
+                    event,
+                    settings(size, size),
+                    &pool,
+                    &cancel,
+                )
+                .map(|map| {
+                    let crate::content::Event::Text(text) = &scene.events[event] else {
+                        panic!("文字事件")
+                    };
+                    write_geometry(
+                        std::fs::File::create_new(dir.join("glyph.path")).expect("新檔"),
+                        size,
+                        text,
+                        map,
+                    );
+                });
+                println!("indexed={local:?}");
+                assert_eq!(pool.usage().live, live);
+                replay::probe_tree(&scene, event, size, &dir, &pool, &cancel);
+                assert_eq!(pool.usage().live, live);
+            }
+            drop(scene);
+            assert_eq!(pool.usage().live, 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "以 P3_PDF_FIXTURES 指定唯讀輸入，檢查規格 4.3 的頁寬兩倍輸出"]
+    fn real_product_dimensions() {
+        let cancel = AtomicBool::new(false);
+        let mut total = 0;
+        for (file, input) in ordered_real_inputs().iter().enumerate() {
+            let data = std::fs::read(input).expect("PDF");
+            let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).expect("開啟");
+            let pool = doc.resolver.pool();
+            for page in 0..doc.pages().len() {
+                let scene = doc.read_scene(page).expect("Scene");
+                let base = pool.usage().live;
+                let g = scene.geometry;
+                let [left, bottom, right, top] = g.visible;
+                let mut dims = [(right - left) * g.unit, (top - bottom) * g.unit];
+                if matches!(g.rotation, crate::Rotation::R90 | crate::Rotation::R270) {
+                    dims.swap(0, 1);
+                }
+                let scale = (4096. / dims[0].max(dims[1])).min(2.);
+                #[expect(
+                    clippy::as_conversions,
+                    clippy::cast_sign_loss,
+                    clippy::cast_possible_truncation,
+                    reason = "頁面尺寸驗證後限制於 1 至 4096"
+                )]
+                let [w, h] = dims.map(|x| (x * scale).round().clamp(1., 4096.) as usize);
+                let result = replay::page_with_failure(&scene, settings(w, h), &pool, &cancel).map(
+                    |canvas| {
+                        let mut bytes = 0;
+                        canvas
+                            .rows(&pool, &cancel, |row| {
+                                bytes += row.len();
+                                Ok(())
+                            })
+                            .expect("完整輸出");
+                        assert_eq!(bytes, w * h * 4);
+                        bytes
+                    },
+                );
+                println!(
+                    "product file={file} page={page} size={w}x{h} result={result:?} peak={}",
+                    pool.usage().peak
+                );
+                assert_eq!(pool.usage().live, base);
+                drop(scene);
+                assert_eq!(pool.usage().live, 0);
+                total += 1;
+            }
+        }
+        assert_eq!(total, 10);
+    }
+
+    #[test]
     #[ignore = "以 P3_PDF_FIXTURES 指定本機唯讀 PDF 目錄"]
     fn real_document_replay_inventory() {
         let inputs = ordered_real_inputs();

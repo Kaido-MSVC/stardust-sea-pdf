@@ -7,6 +7,7 @@ use std::io::Write;
 use std::sync::atomic::AtomicBool;
 
 mod union;
+pub(crate) use union::tree::probe;
 
 const TOL: f64 = 1. / 65536.;
 const EDGES: usize = 4096;

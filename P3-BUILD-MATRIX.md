@@ -1,5 +1,23 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-20　C1、C2、C3 與資源模型
+
+Rust 2024、MSRV 1.85.0，未修改任何 Cargo.toml、Cargo.lock、第三方原始碼或正式預算。新原型入口限測試。兩平台均使用 `cargo test --workspace --all-features --release --locked --offline`。[保留摘要](scripts/p3-review/budget/regression.txt)與[實檔驗收](P3-REPLAY-INVENTORY.md)分開判讀。
+
+| 項目 | 實測結果 |
+|---|---|
+| Windows MSVC x64 1.85.0 | 52 + 90 + 38 = 180 通過，0 失敗，4 ignored。另執行 real_indexed_paints、real_product_dimensions、real_document_replay_inventory。未重跑 ADR-009 舊偏移基準。 |
+| Ubuntu 24.04.5 x64 | Rust 1.85.0，建置 12m 13s，52 + 90 + 38 = 180 通過，0 失敗，4 ignored。P3_PROBE_RESULT=ren:0、P3_PROBE_EXIT=0，正常關機。無網卡客體的網路等待和序列登入服務啟動失敗，未影響測試。未在客體重播私人 PDF。 |
+| 客體來源 | 沿用既有無網卡 QEMU TCG snapshot、唯讀 ISO 及離線 Rust。input.tar SHA-256 為 `59d02327798afe0c9556a53a930c55e36d2ca9e2adf7e7e416f5610aad67870b`，95 個非 registry 檔案與封裝時工作樹逐檔核對，之後只統一 render/mod.rs 最後一行的換行格式，registry 封存檔與鎖檔核對。未傳送私人 PDF 或推送原始碼。 |
+| 品質 | stable 1.100.1 fmt、工作區全目標全功能 Release 嚴格 Clippy、1.85.0 離線 Release doc 通過。既有 jpeg-decoder 9 則警告。zhtw-guard default 通過，新增 Python 標準函式庫程式通過 Ruff E4/E7/E9/F/S。 |
+| 既有功能 | P1、P2、P3-1、P3-2 自動化回歸未發現退步。六份輸入雜湊、六頁既有輸出及 10 張舊局部遮罩相符。未重跑舊 Office 人工驗收。 |
+
+### 本輪一般防禦性安全審查
+
+以文件來源、索引與算術界限、工作超額、取消、文件池歸還及診斷輸出為範圍。C1 以畫布交集及 4,096 個引用限制掃描索引，使用同一份餘額進行積分和重試。C2 在限制尺寸後才配置列，分界排序預扣，計量每次展開及交付，取消或超額後歸還文件池。C3 的二元樹依輸入長度對半遞迴，節點數小於兩倍來源段數，最多 4,096 筆子格見證，單格深度受 128 格邊長限制。未證明的部分不產生正式輸出。實檔診斷使用新目錄與 create_new，未把原始輪廓和私人內容加入版本控制。獨立參考只接收本機可信診斷結果，不是產品解析介面。
+
+`cargo audit --no-fetch --stale` 使用本機 1,654 筆公告檢查鎖檔 22 個套件，未報漏洞，沒有更新公告庫。新增程式未使用 unsafe。未確認新增安全缺陷。未執行 ASan、新一輪模糊測試或 Cloudflare Full Audit，先前未完成的 Quick 狀態不變。尚待驗證通用事件整合後的配置、取消延遲及程序峰值。
+
 ## 2026-12-20　局部遮罩與聯集原型回歸
 
 基準 `d4c066ffcc922ab9d72d11486c0823bf0022c998`，Rust 2024、MSRV 1.85.0。沿用鎖檔與既有核心依賴，無新增 unsafe。雙平台指令為 `cargo test --workspace --all-features --release --locked --offline`。詳細結果見[回歸摘要](scripts/p3-review/union/regression.txt)。

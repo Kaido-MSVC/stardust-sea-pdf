@@ -39,6 +39,31 @@ pub(in crate::render) fn raster(
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) -> Result<Mask> {
+    render(shapes, limits, pool, cancel, Strategy::Baseline)
+}
+
+#[derive(Clone, Copy)]
+enum Strategy {
+    Baseline,
+    Indexed,
+}
+
+pub(in crate::render) fn indexed(
+    shapes: &[Shape<'_>],
+    limits: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<Mask> {
+    render(shapes, limits, pool, cancel, Strategy::Indexed)
+}
+
+fn render(
+    shapes: &[Shape<'_>],
+    limits: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+    strategy: Strategy,
+) -> Result<Mask> {
     let mut work = Work {
         left: limits.work,
         cancel,
@@ -69,6 +94,7 @@ pub(in crate::render) fn raster(
         });
     }
     let mut surface = Surface::new(origin, extent, pool, &mut work)?;
+    surface.indexed = matches!(strategy, Strategy::Indexed);
     if let Err(error) = render_into(shapes, bounds, limits, pool, &mut work, &mut surface) {
         print!("extent={extent:?} remaining={} ", work.left);
         return Err(error);
@@ -213,6 +239,7 @@ fn linear(
     [limits.width, limits.height] = extent;
     let bytes = crate::render::scan::masked_work(&layers, limits, pool, work)?;
     Ok(Surface {
+        indexed: false,
         bytes,
         origin,
         extent,

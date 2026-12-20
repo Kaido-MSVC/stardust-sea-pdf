@@ -1,0 +1,9 @@
+128x128 P=16384 quarter_ceil=4096 dense_init_apply=32768 RGBA_bytes=65536 dense_init_fits=True page_fill_ceiling=4694 with_output=4694
+C2 single_paint_including_output True two_rectangles_plus_output 17370
+512x512 P=262144 quarter_ceil=65536 dense_init_apply=524288 RGBA_bytes=1048576 dense_init_fits=False page_fill_ceiling=2179 with_output=2178
+C2 single_paint_including_output False two_rectangles_plus_output 265050
+1191x1684 P=2005644 quarter_ceil=501411 dense_init_apply=4011288 RGBA_bytes=8022576 dense_init_fits=False page_fill_ceiling=453 with_output=452
+2048x2048 P=4194304 quarter_ceil=1048576 dense_init_apply=8388608 RGBA_bytes=16777216 dense_init_fits=False page_fill_ceiling=226 with_output=225
+C2 single_paint_including_output False two_rectangles_plus_output 4204890
+4096x4096 P=16777216 quarter_ceil=4194304 dense_init_apply=33554432 RGBA_bytes=67108864 dense_init_fits=False page_fill_ceiling=57 with_output=56
+C2 single_paint_including_output False two_rectangles_plus_output 16798042

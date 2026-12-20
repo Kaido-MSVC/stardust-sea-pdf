@@ -1,0 +1,4 @@
+C2 side=128 runs=16 paint=346 page=17024 bytes=65536 peak=672
+C2 side=512 runs=16 paint=346 page=264704 bytes=1048576 peak=2208
+C2 side=2048 runs=16 paint=346 page=4204544 bytes=16777216 peak=8352
+C2 side=4096 runs=16 paint=346 page=16797696 bytes=67108864 peak=16544
