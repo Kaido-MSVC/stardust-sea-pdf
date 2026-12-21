@@ -11,21 +11,21 @@ const GRID: u32 = 128;
 type Cell = [u32; 3];
 
 #[derive(Clone, Copy)]
-struct Curve {
+pub(super) struct Curve {
     source: usize,
-    poly: Polynomial,
-    bounds: Vector,
+    pub(super) poly: Polynomial,
+    pub(super) bounds: Vector,
     seed: [u32; 2],
 }
 
 #[derive(Clone, Copy)]
-struct Node {
-    bounds: Vector,
-    child: Option<[usize; 2]>,
-    id: usize,
+pub(super) struct Node {
+    pub(super) bounds: Vector,
+    pub(super) child: Option<[usize; 2]>,
+    pub(super) id: usize,
 }
 
-fn build(
+pub(super) fn build(
     nodes: &mut ManagedVec<Node>,
     curves: &[Curve],
     start: usize,
@@ -55,7 +55,7 @@ fn build(
     Ok(id)
 }
 
-fn meets(a: Vector, b: Vector) -> bool {
+pub(super) fn meets(a: Vector, b: Vector) -> bool {
     (0..2).all(|i| a[i].hi >= b[i].lo && a[i].lo <= b[i].hi)
 }
 
@@ -491,7 +491,7 @@ impl Tree<'_> {
     clippy::cast_possible_truncation,
     reason = "種子位置裁在已驗證的畫布內，只用來決定搜尋順序"
 )]
-fn curve(
+pub(super) fn curve(
     points: Cubic,
     kind: &str,
     source: usize,

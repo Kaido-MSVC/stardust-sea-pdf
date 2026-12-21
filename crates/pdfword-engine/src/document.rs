@@ -1236,7 +1236,13 @@ mod replay_tests {
     #[ignore = "P3_PDF_FIXTURES 指定唯讀輸入，C3 邊界積分成本"]
     fn real_green_events() {
         let inputs = ordered_real_inputs();
-        for (file, event) in [(1, 268), (3, 1), (5, 0)] {
+        let selection = std::env::var("P3_EXPOSED").unwrap_or_default();
+        let cases = if selection == "priority" {
+            [(5, 0), (3, 1), (1, 268)]
+        } else {
+            [(1, 268), (3, 1), (5, 0)]
+        };
+        for (file, event) in cases {
             for (w, h) in [
                 (128, 128),
                 (512, 512),
@@ -1244,6 +1250,10 @@ mod replay_tests {
                 (2048, 2048),
                 (4096, 4096),
             ] {
+                let priority = file != 1 && w == 4096;
+                if (selection == "priority" && !priority) || (selection == "rest" && priority) {
+                    continue;
+                }
                 let data = std::fs::read(&inputs[file]).expect("PDF");
                 let cancel = AtomicBool::new(false);
                 let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).expect("開啟");

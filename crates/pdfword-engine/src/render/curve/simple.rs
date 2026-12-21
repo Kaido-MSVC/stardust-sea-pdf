@@ -646,4 +646,4 @@ fn paint(
     Ok(true)
 }
 
-mod indexed;
+pub(in crate::render) mod indexed;

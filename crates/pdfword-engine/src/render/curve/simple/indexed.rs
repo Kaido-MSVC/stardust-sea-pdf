@@ -56,9 +56,35 @@ fn coordinate(n: usize) -> Result<I> {
 }
 
 #[derive(Clone, Copy)]
-struct Entry {
+pub(in crate::render) struct Entry {
+    pub(in crate::render) id: usize,
+    pub(in crate::render) next: Option<usize>,
+}
+
+pub(in crate::render) fn activate(
     id: usize,
-    next: Option<usize>,
+    active: std::ops::Range<usize>,
+    heads: &mut [Option<usize>],
+    entries: &mut ManagedVec<Entry>,
+    pool: &Rc<BufferPool>,
+    work: &mut Work<'_>,
+) -> Result<()> {
+    for row in active {
+        work.pay(1)?;
+        if entries.len() >= 4096 {
+            return Err(Error::Limit);
+        }
+        let next = heads[row];
+        heads[row] = Some(entries.len());
+        super::super::push_charged(entries, Entry { id, next }, pool, &mut work.left)?;
+    }
+    Ok(())
+}
+
+pub(in crate::render) fn prefix(delta: &mut [I], start: usize, tail: I) {
+    if start > 0 {
+        delta[start - 1] = delta[start - 1].add(tail);
+    }
 }
 
 fn row_piece(
@@ -84,9 +110,7 @@ fn row_piece(
     } else {
         variation(points)
     };
-    if columns.start > 0 {
-        delta[columns.start - 1] = delta[columns.start - 1].add(tail);
-    }
+    prefix(delta, columns.start, tail);
     for x in columns {
         let left = coordinate(x0 + x)?;
         let shifted = points.map(|p| [p[0].sub(left), p[1]]);
@@ -130,15 +154,14 @@ pub(super) fn paint(
     heads.resize(rows.len(), None)?;
     for (id, piece) in pieces.iter().enumerate() {
         work.pay(1)?;
-        for row in span(hull(piece.points, 1), rows.start, rows.len()) {
-            work.pay(1)?;
-            if entries.len() >= 4096 {
-                return Err(Error::Limit);
-            }
-            let next = heads[row];
-            heads[row] = Some(entries.len());
-            super::super::push_charged(&mut entries, Entry { id, next }, pool, &mut work.left)?;
-        }
+        activate(
+            id,
+            span(hull(piece.points, 1), rows.start, rows.len()),
+            &mut heads,
+            &mut entries,
+            pool,
+            work,
+        )?;
     }
     #[cfg(test)]
     if std::env::var_os("P3_OFFSET_DIR").is_some() {

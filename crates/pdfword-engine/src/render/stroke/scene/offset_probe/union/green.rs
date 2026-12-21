@@ -1,4 +1,5 @@
 //! 限測試的平端法向帶。只在已證明單射的參數片內使用 Green 公式。
+mod exposed;
 use super::super::{Text, abs, composition, inverse};
 use super::{
     AtomicBool, BufferPool, EDGES, Error, I, ManagedVec, Matrix, Polynomial, Rc, Result, Vector,
@@ -357,6 +358,9 @@ pub(crate) fn measure(
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) {
+    if std::env::var_os("P3_EXPOSED").is_some() {
+        return exposed::measure(text, map, dims, budget, pool, cancel);
+    }
     let mut job = Job::new(pool, cancel, budget);
     let glyph = text.outline.as_ref().expect("字形");
     let style = &text.stroke_style;

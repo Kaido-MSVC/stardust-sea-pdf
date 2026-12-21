@@ -1,0 +1,21 @@
+file=0 page=0 scene=1382080 peak=2526100 complete
+file=1 page=0 scene=2849280 peak=4484207 event=Some(268) Limit
+file=1 page=1 scene=3073728 peak=4484207 complete
+file=2 page=0 scene=2726528 peak=3836596 event=Some(249) Limit
+file=2 page=1 scene=3073728 peak=4286592 complete
+file=3 page=0 scene=1364160 peak=2057220 event=Some(1) Limit
+file=4 page=0 scene=1137472 peak=18730675 complete
+file=4 page=1 scene=1670592 peak=18730675 complete
+file=4 page=2 scene=862400 peak=18730675 complete
+file=5 page=0 scene=1255296 peak=3637868 event=Some(0) Limit
+real_files=6 pages=10 scenes=10 complete=6
+product file=0 page=0 size=1191x1684 result=Ok(8022576) peak=10483744 us=1413783
+product file=1 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(268) }) peak=11917022 us=578598
+product file=1 page=1 size=1191x1684 result=Ok(8022576) peak=12244392 us=3368102
+product file=2 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(249) }) peak=11794270 us=524810
+product file=2 page=1 size=1191x1684 result=Ok(8022576) peak=12244392 us=3537646
+product file=3 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(1) }) peak=10015494 us=23040
+product file=4 page=0 size=1191x1684 result=Ok(8022576) peak=18730675 us=2129366
+product file=4 page=1 size=1191x1684 result=Ok(8022576) peak=18730675 us=4122199
+product file=4 page=2 size=1191x1684 result=Ok(8022576) peak=18730675 us=1729085
+product file=5 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=9906967 us=18735

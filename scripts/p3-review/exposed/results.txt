@@ -1,0 +1,12 @@
+ledger=30/30 budgets_match=30/30
+standalone=True limit=4 unresolved=11 max_pool=4484207
+standalone=False limit=8 unresolved=7 max_pool=71007929
+gid=5290 left=21033 classify=102182 excess=81149 green_nodes_min=57055 excess=36022 fill_plus_trace_min=372184
+gid=1 left=38135 classify=122332 excess=84197 green_nodes_min=44382 excess=6247 fill_plus_trace_min=355082
+128x128 G_after_base=999967104 full_shared=5086 full_split=2543
+512x512 G_after_base=999475200 full_shared=5083 full_split=2541
+1191x1684 G_after_base=995987521 full_shared=5065 full_split=2532
+2048x2048 G_after_base=991609344 full_shared=5043 full_split=2521
+4096x4096 G_after_base=966441472 full_shared=4915 full_split=2457
+curve=18/18 independent_parametric_bounds=4/4
+affine_nonzero_bounds=14/14 remaining_transparent=10 checked_by_rust_mask

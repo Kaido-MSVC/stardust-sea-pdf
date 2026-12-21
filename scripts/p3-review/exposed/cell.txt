@@ -1,0 +1,20 @@
+fold_pixel union=255 signed_winding=0; crossing_clip=96 mode2=[104,0,48,152]
+clip_source_sha256 23ca1994ba03e4a14db5cbab7f0b283040ef98b242d3d6d9851c216b96ff354b
+intersection_min=1/256 sources=2,13
+tile=0,0 t=93/128
+tile=0,1 t=183/256
+tile=0,2 t=181/256
+tile=0,3 t=89/128
+tile=1,0 t=189/256
+tile=1,1 t=93/128
+tile=1,2 t=23/32
+tile=1,3 t=181/256
+tile=2,0 t=3/4
+tile=2,1 t=189/256
+tile=2,2 t=187/256
+tile=2,3 t=23/32
+tile=3,0 t=195/256
+tile=3,1 t=3/4
+tile=3,2 t=95/128
+tile=3,3 t=187/256
+gid=41 pixel=2427,933 source=13 verified=16/16 area=[1,1] A8=255

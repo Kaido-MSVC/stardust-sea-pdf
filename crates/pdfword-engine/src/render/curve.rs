@@ -1,5 +1,5 @@
 //! 曲邊掃描。弦用於活動邊積分，原曲線與弦之間的凸包誤差另行取界。
-mod simple;
+pub(in crate::render) mod simple;
 
 use std::cmp::Ordering;
 use std::rc::Rc;

@@ -1,0 +1,33 @@
+Windows MSVC x64 1.85.0
+    Finished `release` profile [optimized] target(s) in 18.94s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test render::stroke::scene::offset_probe::union::green::exposed::tests::hidden_overlap_and_fold_block_output ... ok
+test render::stroke::scene::offset_probe::union::green::exposed::tests::disjoint_prefix_and_reflection ... ok
+test render::stroke::scene::offset_probe::union::green::exposed::tests::stop_in_output ... ok
+test render::stroke::scene::offset_probe::union::green::exposed::tests::whole_mask ... ok
+test result: ok. 104 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.40s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Windows ignored priority, rest, pages
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 104 filtered out; finished in 0.18s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 108 filtered out; finished in 3.89s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 107 filtered out; finished in 24.22s
+Ubuntu 24.04.5 x64 offline
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+7968aa697823a20587928db85fabb39dffe1b61407a4314d6ae3b254c544e4fe  /opt/ren/Cargo.lock
+    Finished `release` profile [optimized] target(s) in 12m 31s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test render::stroke::scene::offset_probe::union::green::exposed::tests::disjoint_prefix_and_reflection ... ok
+test render::stroke::scene::offset_probe::union::green::exposed::tests::hidden_overlap_and_fold_block_output ... ok
+test render::stroke::scene::offset_probe::union::green::exposed::tests::stop_in_output ... ok
+test render::stroke::scene::offset_probe::union::green::exposed::tests::whole_mask ... ok
+test result: ok. 104 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 2.68s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+P3_PROBE_RESULT=ren:0
+P3_PROBE_EXIT=0
+[ 1147.631910] reboot: Power down
