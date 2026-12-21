@@ -70,6 +70,10 @@ def pixel(edges):
 def oracle(path):
     w, h, curves = read_geometry(path)
     require(w == h)
+    return raster(w, h, curves)
+
+
+def raster(w, h, curves):
     result = bytearray(w * h)
     rows = {}
     widest = F(0)

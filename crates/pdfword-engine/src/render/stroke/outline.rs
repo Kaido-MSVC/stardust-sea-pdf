@@ -252,14 +252,27 @@ impl<F: FnMut(Triangle) -> Result<()>> Outline<'_, F> {
 }
 
 /// 先計數再配置，兩趟走訪共用工作額度。輪廓始終在單一文件池。
+#[cfg(test)]
 pub(super) fn expand(
+    runs: &[Run<'_>],
+    style: Style,
+    to_device: Matrix,
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<ManagedVec<Triangle>> {
+    counted(runs, style, to_device, settings, pool, cancel).map(|(triangles, _)| triangles)
+}
+
+pub(super) fn counted(
     runs: &[Run<'_>],
     style: Style,
     to_device: Matrix,
     mut settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
-) -> Result<ManagedVec<Triangle>> {
+) -> Result<(ManagedVec<Triangle>, usize)> {
+    let initial = settings.work;
     let identity = Matrix([1., 0., 0., 1., 0., 0.]);
     let [a, b, c, d, ..] = to_device.0;
     let matrix_bound = a.hypot(b).hypot(c.hypot(d));
@@ -318,7 +331,7 @@ pub(super) fn expand(
     let mut result = ManagedVec::new(pool);
     cancelled(cancel)?;
     result.reserve_total(size)?;
-    generate(settings, &mut |triangle| {
+    let left = generate(settings, &mut |triangle| {
         if result.len() >= size {
             return Err(Error::Limit);
         }
@@ -327,7 +340,7 @@ pub(super) fn expand(
     if result.len() != size {
         return Err(Error::InvalidGeometry);
     }
-    Ok(result)
+    Ok((result, initial - left))
 }
 
 #[cfg(test)]

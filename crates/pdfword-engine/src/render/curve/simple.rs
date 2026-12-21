@@ -157,12 +157,7 @@ fn certify(
         let r = Rect::hull(&segment.hull);
         order.push((r.lo[0], i, r.hi[0]))?;
     }
-    let mut comparisons = 0;
-    order.sort_unstable_by(|a, b| {
-        comparisons += 1;
-        a.cmp(b)
-    });
-    work.pay(comparisons)?;
+    super::sort_charged(&mut order, |item| item, work)?;
     for (k, &(_, index, right)) in order.iter().enumerate() {
         for &(left, other, _) in &order[k + 1..] {
             work.pay(1)?;
@@ -276,7 +271,7 @@ impl Boundary<'_> {
                     if self.candidates.len() >= self.limit {
                         return Err(Error::Limit);
                     }
-                    super::push(self.candidates, c, self.pool)?;
+                    super::push_charged(self.candidates, c, self.pool, &mut work.left)?;
                 }
             } else {
                 certain = false;
@@ -285,14 +280,14 @@ impl Boundary<'_> {
                     return Err(Error::Limit);
                 }
                 if span(b) < span(r) / 2 {
-                    super::push(self.candidates, c, self.pool)?;
+                    super::push_charged(self.candidates, c, self.pool, &mut work.left)?;
                     continue;
                 }
                 if self.candidates.len() + 2 > self.limit {
                     return Err(Error::Limit);
                 }
                 for half in split(c, Knot::mid) {
-                    super::push(self.candidates, half, self.pool)?;
+                    super::push_charged(self.candidates, half, self.pool, &mut work.left)?;
                 }
             }
         }
@@ -332,7 +327,7 @@ impl Boundary<'_> {
             if pieces.len() >= self.limit {
                 return Err(Error::Limit);
             }
-            super::push(pieces, Piece { points, weight }, self.pool)?;
+            super::push_charged(pieces, Piece { points, weight }, self.pool, &mut work.left)?;
         }
         Ok(())
     }
@@ -540,9 +535,11 @@ pub(super) fn render(
         )?;
     }
 
-    #[cfg(test)]
     if output.indexed {
-        print!("pieces={} before_area={} ", pieces.len(), work.left);
+        #[cfg(test)]
+        if std::env::var_os("P3_OFFSET_DIR").is_some() {
+            print!("pieces={} before_area={} ", pieces.len(), work.left);
+        }
         return indexed::paint(&pieces, bounds, clip, output, pool, work);
     }
     paint(&pieces, bounds, clip, output, work)
@@ -631,7 +628,11 @@ fn paint(
                     };
                     value = value.add(contribution);
                 }
-                byte = alpha(value.unit(), 0.)?;
+                let value = value.unit();
+                if output.indexed && value.hi - value.lo > 1. / 4096. {
+                    continue;
+                }
+                byte = alpha(value, 0.)?;
                 if byte.is_some() {
                     break;
                 }
@@ -645,5 +646,4 @@ fn paint(
     Ok(true)
 }
 
-#[cfg(test)]
 mod indexed;

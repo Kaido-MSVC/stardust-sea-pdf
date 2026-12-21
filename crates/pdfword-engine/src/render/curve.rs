@@ -12,7 +12,7 @@ use crate::{Error, Result};
 use super::coverage::Rational as Q;
 use super::interval::{Interval as I, up};
 use super::scan::{Layer, Point, Sampling, Settings, Work};
-use super::storage::push;
+use super::storage::{push, push_charged};
 
 const BITS: u32 = 27;
 const UNIT: i64 = 1 << BITS;
@@ -340,7 +340,7 @@ impl Grid<'_> {
             if self.edges.len() == self.limits.edges {
                 return Err(Error::Limit);
             }
-            push(&mut self.edges, edge, self.pool)?;
+            push_charged(&mut self.edges, edge, self.pool, &mut work.left)?;
         }
         Ok(())
     }
@@ -442,13 +442,7 @@ impl Grid<'_> {
                 edge.layer,
             )
         };
-        // 非配置排序。頂點資料有獨立上限，排序比較仍須扣除工作額度。
-        let mut comparisons = 0usize;
-        self.edges.sort_unstable_by(|&a, &b| {
-            comparisons += 1;
-            key(a).cmp(&key(b))
-        });
-        work.pay(comparisons)?;
+        sort_charged(&mut self.edges, key, work)?;
         let (mut read, mut write) = (0, 0);
         while let Some(&first) = self.edges.get(read) {
             work.pay(1)?;
@@ -475,6 +469,40 @@ impl Grid<'_> {
     }
 }
 
+// 原地堆積排序。每次比較前扣款，額度不足或取消時直接捨棄暫存。
+fn sort_charged<T: Copy, K: Ord>(
+    items: &mut [T],
+    key: impl Fn(T) -> K,
+    work: &mut Work<'_>,
+) -> Result<()> {
+    let mut sift = |items: &mut [T], mut root: usize| -> Result<()> {
+        while root < items.len() / 2 {
+            let mut child = 2 * root + 1;
+            if child + 1 < items.len() {
+                work.pay(1)?;
+                if key(items[child]) < key(items[child + 1]) {
+                    child += 1;
+                }
+            }
+            work.pay(1)?;
+            if key(items[root]) >= key(items[child]) {
+                break;
+            }
+            items.swap(root, child);
+            root = child;
+        }
+        Ok(())
+    };
+    for root in (0..items.len() / 2).rev() {
+        sift(items, root)?;
+    }
+    for end in (1..items.len()).rev() {
+        items.swap(0, end);
+        sift(&mut items[..end], 0)?;
+    }
+    Ok(())
+}
+
 fn unit(pixel: usize) -> Result<i64> {
     i64::try_from(pixel)
         .ok()
@@ -490,7 +518,12 @@ fn pending_bounds(
     let mut bounds = Rect::hull(&[]);
     for (y, row) in rows.zip(pending.chunks_exact(cols.len())) {
         let start = row.iter().position(|&cell| cell != 0);
-        let end = row.iter().rposition(|&cell| cell != 0);
+        let end = start.map(|first| {
+            row[first + 1..]
+                .iter()
+                .rposition(|&cell| cell != 0)
+                .map_or(first, |i| first + 1 + i)
+        });
         if let (Some(start), Some(end)) = (start, end) {
             bounds.lo[0] = bounds.lo[0].min(unit(cols.start + start)?);
             bounds.hi[0] = bounds.hi[0].max(unit(cols.start + end + 1)?);
@@ -763,6 +796,7 @@ fn sweep(
 ) -> Result<bool> {
     let (mut active, mut counts) = (ManagedVec::new(grid.pool), ManagedVec::new(grid.pool));
     active.reserve_total(grid.edges.len())?;
+    work.pay(shapes.len())?;
     counts.resize(shapes.len(), 0)?;
     let mut sweep = Sweep {
         edges: &grid.edges,
@@ -773,6 +807,7 @@ fn sweep(
         inside: 0,
     };
     let mut area = ManagedVec::new(grid.pool);
+    work.pay(grid.cols.len())?;
     area.resize(grid.cols.len(), I::ZERO)?;
 
     let mut stable = true;
@@ -783,6 +818,7 @@ fn sweep(
         if row_pending.iter().all(|&pending| pending == 0) {
             continue;
         }
+        work.pay(grid.cols.len())?;
         area.fill(I::ZERO);
         let mut from = q(unit(y)?)?;
         let end = q(unit(y + 1)?)?;
@@ -803,6 +839,7 @@ fn sweep(
                 EdgeOrder::AlreadySorted
             };
         }
+        work.pay(grid.cols.len())?;
         for (i, (&value, pending)) in area.iter().zip(row_pending.iter_mut()).enumerate() {
             if *pending == 0 {
                 continue;
@@ -891,6 +928,63 @@ fn validate_source(shapes: &[Shape<'_>], limits: Settings, work: &mut Work<'_>) 
     Ok(())
 }
 
+/// 曲線精化可重寫未決格，僅保留交集內的暫存，完成後輸出常值區間。
+pub(super) fn runs(
+    shapes: &[Shape<'_>],
+    limits: Settings,
+    pool: &Rc<BufferPool>,
+    work: &mut Work<'_>,
+) -> Result<ManagedVec<super::scan::Run>> {
+    validate_source(shapes, limits, work)?;
+    let (first, rest) = shapes.split_first().ok_or(Error::InvalidGeometry)?;
+    let mut bounds = paint_bounds(*first, limits, work)?;
+    for shape in rest {
+        bounds = bounds.intersect(paint_bounds(*shape, limits, work)?);
+    }
+    let mut runs = ManagedVec::new(pool);
+    if (0..2).any(|i| bounds.lo[i] >= bounds.hi[i]) {
+        return Ok(runs);
+    }
+    let origin = std::array::from_fn(|i| bounds.pixels(i).start);
+    let extent = std::array::from_fn(|i| bounds.pixels(i).len());
+    let mut surface = Surface::new(origin, extent, pool, work)?;
+    surface.indexed = true;
+    let result = render_into(shapes, bounds, limits, pool, work, &mut surface);
+    #[cfg(test)]
+    if result.is_err() {
+        eprintln!("failed curve extent={extent:?} remaining={}", work.left);
+    }
+    result?;
+    for (y, row) in surface.bytes.chunks_exact(surface.stride).enumerate() {
+        work.pay(row.len())?;
+        let mut start = 0;
+        while start < row.len() {
+            let alpha = row[start];
+            let mut end = start + 1;
+            while end < row.len() && row[end] == alpha {
+                end += 1;
+            }
+            if alpha != 0 {
+                if runs.len() == runs.capacity() {
+                    work.pay(runs.len())?;
+                }
+                push(
+                    &mut runs,
+                    super::scan::Run {
+                        y: origin[1] + y,
+                        start: origin[0] + start,
+                        end: origin[0] + end,
+                        alpha,
+                    },
+                    pool,
+                )?;
+            }
+            start = end;
+        }
+    }
+    Ok(runs)
+}
+
 fn certify_pixels(
     shapes: &[Shape<'_>],
     bounds: Rect,
@@ -904,7 +998,6 @@ fn certify_pixels(
 }
 
 struct Surface {
-    #[cfg(test)]
     indexed: bool,
     origin: [usize; 2],
     extent: [usize; 2],
@@ -926,7 +1019,6 @@ impl Surface {
         Ok(Self {
             origin,
             extent,
-            #[cfg(test)]
             indexed: false,
             stride: extent[0],
             bytes,
@@ -970,6 +1062,10 @@ fn render_into(
     let simple = simple::render(shapes, bounds, limits, output, pool, &mut simple_work);
 
     work.pay(allotted - simple_work.left)?;
+    #[cfg(test)]
+    if !matches!(simple, Ok(true)) && std::env::var_os("P3_CURVE_TRACE").is_some() {
+        eprintln!("simple={simple:?} left={}", work.left);
+    }
     match simple {
         Ok(true) => return Ok(()),
         Ok(false) | Err(Error::Limit) => {}
@@ -977,6 +1073,7 @@ fn render_into(
     }
     let (cols, rows) = (bounds.pixels(0), bounds.pixels(1));
     let size = cols.len().checked_mul(rows.len()).ok_or(Error::Limit)?;
+    work.pay(size.checked_mul(2).ok_or(Error::Limit)?)?;
     let mut pending = ManagedVec::new(pool);
     pending.resize(size, 1u8)?;
     let mut proofs = ManagedVec::new(pool);
@@ -988,6 +1085,7 @@ fn render_into(
         work.pay(size)?;
         let mut error = ManagedVec::new(pool);
         error.resize(size, 0.)?;
+        work.pay(size)?; // 另計未決範圍掃描，與誤差初始化分開。
         let bounds = pending_bounds(rows.clone(), cols.clone(), &pending)?;
         let mut grid = Grid {
             bounds,
@@ -1038,6 +1136,37 @@ mod tests {
         masked,
     };
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn charged_sort_stops_before_comparison() {
+        let cancel = AtomicBool::new(false);
+        let mut work = super::Work {
+            left: 0,
+            cancel: &cancel,
+        };
+        let mut items = [2, 1, 1, 3];
+        let calls = std::cell::Cell::new(0);
+        assert_eq!(
+            super::sort_charged(
+                &mut items,
+                |n| {
+                    calls.set(calls.get() + 1);
+                    n
+                },
+                &mut work
+            ),
+            Err(Error::Limit)
+        );
+        assert_eq!(calls.get(), 0);
+        work.left = 50;
+        super::sort_charged(&mut items, |n| n, &mut work).expect("排序");
+        assert_eq!(items, [1, 1, 2, 3]);
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            super::sort_charged(&mut items, |n| n, &mut work),
+            Err(Error::Cancelled)
+        );
+    }
 
     fn p(x: i128, y: i128, denom: i128) -> Point {
         [

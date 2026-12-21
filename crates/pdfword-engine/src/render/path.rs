@@ -118,6 +118,7 @@ pub(super) fn flatten(
         |_| Ok(true),
         sink,
     )
+    .map(|_| ())
 }
 
 pub(super) fn flatten_with(
@@ -128,7 +129,7 @@ pub(super) fn flatten_with(
     mut map: impl FnMut(Point) -> Result<Point>,
     accept: impl FnMut([Point; 4]) -> Result<bool>,
     sink: impl FnMut(Piece) -> Result<()>,
-) -> Result<()> {
+) -> Result<usize> {
     if limits.depth > 32
         || ![limits.tolerance, limits.length_tolerance]
             .into_iter()
@@ -137,6 +138,7 @@ pub(super) fn flatten_with(
         return Err(Error::Limit);
     }
     let magnitude = limits.tolerance / (128. * f64::EPSILON);
+    let initial = limits.work;
     let mut flatten = Flatten {
         cancel,
         sink,
@@ -188,7 +190,8 @@ pub(super) fn flatten_with(
             }
         }
     }
-    cancelled(cancel)
+    cancelled(cancel)?;
+    Ok(initial - flatten.limits.work)
 }
 
 #[cfg(test)]

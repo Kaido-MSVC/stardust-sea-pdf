@@ -315,7 +315,8 @@ impl Table {
 
     fn accumulate(
         &mut self,
-        row: &mut [Area],
+        width: usize,
+        mut span: impl FnMut(usize, usize, Q, &mut Work<'_>) -> Result<()>,
         winding: &mut Winding<'_>,
         lo: Q,
         hi: Q,
@@ -342,21 +343,28 @@ impl Table {
                         let [left_a, left_b] = [left[0].pixel_bounds()?, left[1].pixel_bounds()?];
                         let [right_a, right_b] =
                             [right[0].pixel_bounds()?, right[1].pixel_bounds()?];
-                        let width = i128::try_from(row.len()).map_err(|_| Error::Limit)?;
+                        let width = i128::try_from(width).map_err(|_| Error::Limit)?;
                         let clamp =
                             |x: i128| usize::try_from(x.clamp(0, width)).map_err(|_| Error::Limit);
                         let first = clamp(left_a[0].min(left_b[0]))?;
                         let last = clamp(right_a[1].max(right_b[1]))?;
                         let full_from = clamp(left_a[1].max(left_b[1]))?;
                         let full_until = clamp(right_a[0].min(right_b[0]))?;
-                        for (x, value) in row.iter_mut().enumerate().take(last).skip(first) {
+                        let mut x = first;
+                        while x < last {
                             work.pay(1)?;
-                            let area = if (full_from..full_until).contains(&x) {
-                                height
+                            if (full_from..full_until).contains(&x) {
+                                span(x, full_until, height, work)?;
+                                x = full_until;
                             } else {
-                                coverage::pixel(left, right, Q::from_usize(x)?, height)?
-                            };
-                            value.add(area)?;
+                                span(
+                                    x,
+                                    x + 1,
+                                    coverage::pixel(left, right, Q::from_usize(x)?, height)?,
+                                    work,
+                                )?;
+                                x += 1;
+                            }
                         }
                     }
                     _ => {}
@@ -397,6 +405,179 @@ impl Table {
         }
         winding.finish(work)
     }
+}
+
+fn prepare<'a>(
+    layers: &'a [Layer<'a>],
+    edges: usize,
+    pool: &Rc<BufferPool>,
+    work: &mut Work<'_>,
+) -> Result<(Table, Winding<'a>)> {
+    let mut table = Table {
+        edges: ManagedVec::new(pool),
+        active: ManagedVec::new(pool),
+        ordered: ManagedVec::new(pool),
+        levels: ManagedVec::new(pool),
+        next: 0,
+    };
+    let mut point_count = 0usize;
+    for layer in layers {
+        work.pay(1)?;
+        for contour in layer.contours {
+            work.pay(1)?;
+            point_count = point_count.checked_add(contour.len()).ok_or(Error::Limit)?;
+            if point_count > edges {
+                return Err(Error::Limit);
+            }
+        }
+    }
+    table.edges.reserve_total(point_count)?;
+    for (index, layer) in layers.iter().enumerate() {
+        for contour in layer.contours {
+            for (&a, &b) in contour.iter().zip(contour.iter().cycle().skip(1)) {
+                work.pay(1)?;
+                if let Some(edge) = Edge::line([a, b], index)? {
+                    insert(&mut table.edges, edge, Edge::compare, EqualKey::Keep, work)?;
+                }
+            }
+        }
+    }
+    table.combine_coincident_edges(work)?;
+    let mut winding = Winding {
+        layers,
+        counts: ManagedVec::new(pool),
+        inside: 0,
+    };
+    work.pay(layers.len())?;
+    winding.counts.resize(layers.len(), 0)?;
+    table.active.reserve_total(table.edges.len())?;
+    table.ordered.reserve_total(table.edges.len())?;
+    Ok((table, winding))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Run {
+    pub(super) y: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) alpha: u8,
+}
+
+fn add_span(
+    cuts: &mut ManagedVec<(usize, Q)>,
+    x: usize,
+    end: usize,
+    value: Q,
+    budget: &mut Work<'_>,
+) -> Result<()> {
+    for change in [(x, value), (end, Q::ZERO.sub(value)?)] {
+        let mut low = 0;
+        let mut high = cuts.len();
+        while low < high {
+            budget.pay(1)?;
+            let mid = low + (high - low) / 2;
+            if cuts[mid].0 < change.0 {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        budget.pay(1)?;
+        if low < cuts.len() && cuts[low].0 == change.0 {
+            cuts[low].1 = cuts[low].1.add(change.1)?;
+        } else {
+            budget.pay(cuts.len() - low)?;
+            cuts.push(change)?;
+            cuts[low..].rotate_right(1);
+        }
+    }
+    Ok(())
+}
+
+/// 同一列的所有子列先加總有理數差分，再做一次 A8 量化。透明間隙不配置。
+pub(super) fn runs(
+    layers: &[Layer<'_>],
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    work: &mut Work<'_>,
+) -> Result<ManagedVec<Run>> {
+    let (mut table, mut winding) = prepare(layers, settings.edges, pool, work)?;
+    let mut output = ManagedVec::new(pool);
+    let mut cuts = ManagedVec::<(usize, Q)>::new(pool);
+    table.levels.reserve_total(settings.levels)?;
+    cuts.reserve_total(settings.width + 1)?;
+    let Some(edge) = table.edges.first() else {
+        return Ok(output);
+    };
+    let start = usize::try_from(edge.ymin.pixel_bounds()?[0].max(0)).map_err(|_| Error::Limit)?;
+    let mut reuse_until = start;
+    for y in start..settings.height {
+        work.pay(1)?;
+        if y >= reuse_until {
+            let lo = Q::from_usize(y)?;
+            let hi = lo.add(Q::ONE)?;
+            table.update(lo, hi, work)?;
+            if table.active.is_empty() {
+                if table.next == table.edges.len() {
+                    break;
+                }
+                continue;
+            }
+            // 所有活動邊皆垂直且完整穿越這一列時，直到下一個端點才可能改變。
+            let mut until = table
+                .edges
+                .get(table.next)
+                .map_or(Ok(settings.height), |edge| {
+                    usize::try_from(edge.ymin.pixel_bounds()?[0]).map_err(|_| Error::Limit)
+                })?;
+            for edge in table.active.iter() {
+                work.pay(1)?;
+                if edge.slope != Q::ZERO || above(edge.ymin, lo) {
+                    until = y;
+                    break;
+                }
+                until = until
+                    .min(usize::try_from(edge.ymax.pixel_bounds()?[0]).map_err(|_| Error::Limit)?);
+            }
+            reuse_until = until;
+            cuts.truncate(0);
+            table.accumulate(
+                settings.width,
+                |x, end, value, budget| add_span(&mut cuts, x, end, value, budget),
+                &mut winding,
+                lo,
+                hi,
+                work,
+            )?;
+        }
+        let mut sum = Q::ZERO;
+        let mut start = 0;
+        for &(end, delta) in cuts.iter() {
+            work.pay(1)?;
+            let alpha = sum.alpha()?;
+            if alpha != 0 {
+                if output.len() == output.capacity() {
+                    work.pay(output.len())?;
+                }
+                super::storage::push(
+                    &mut output,
+                    Run {
+                        y,
+                        start,
+                        end,
+                        alpha,
+                    },
+                    pool,
+                )?;
+            }
+            sum = sum.add(delta)?;
+            start = end;
+        }
+        if sum != Q::ZERO {
+            return Err(Error::InvalidGeometry);
+        }
+    }
+    Ok(output)
 }
 
 /// 閉合輪廓輸入。使用半開 y 區間，水平邊不納入繞數。
@@ -447,44 +628,7 @@ pub(super) fn masked_work<'a>(
     }
     let capacity = width.checked_mul(height).ok_or(Error::Limit)?;
     work.pay(capacity)?;
-    let mut table = Table {
-        edges: ManagedVec::new(pool),
-        active: ManagedVec::new(pool),
-        ordered: ManagedVec::new(pool),
-        levels: ManagedVec::new(pool),
-        next: 0,
-    };
-    let mut point_count = 0usize;
-    for layer in layers {
-        work.pay(1)?;
-        for contour in layer.contours {
-            work.pay(1)?;
-            point_count = point_count.checked_add(contour.len()).ok_or(Error::Limit)?;
-            if point_count > edges {
-                return Err(Error::Limit);
-            }
-        }
-    }
-    table.edges.reserve_total(point_count)?;
-    for (index, layer) in layers.iter().enumerate() {
-        for contour in layer.contours {
-            for (&a, &b) in contour.iter().zip(contour.iter().cycle().skip(1)) {
-                work.pay(1)?;
-                if let Some(edge) = Edge::line([a, b], index)? {
-                    insert(&mut table.edges, edge, Edge::compare, EqualKey::Keep, work)?;
-                }
-            }
-        }
-    }
-    table.combine_coincident_edges(work)?;
-    let mut winding = Winding {
-        layers,
-        counts: ManagedVec::new(pool),
-        inside: 0,
-    };
-    winding.counts.resize(layers.len(), 0)?;
-    table.active.reserve_total(table.edges.len())?;
-    table.ordered.reserve_total(table.edges.len())?;
+    let (mut table, mut winding) = prepare(layers, edges, pool, work)?;
     let mut area = ManagedVec::new(pool);
     if matches!(sampling, Sampling::Area) {
         table.levels.reserve_total(levels)?;
@@ -506,7 +650,20 @@ pub(super) fn masked_work<'a>(
             Sampling::Area => {
                 work.pay(width)?;
                 area.fill(Area::ZERO);
-                table.accumulate(&mut area, &mut winding, lo, hi, work)?;
+                table.accumulate(
+                    width,
+                    |x, end, value, budget| {
+                        budget.pay(end - x - 1)?;
+                        for cell in &mut area[x..end] {
+                            cell.add(value)?;
+                        }
+                        Ok(())
+                    },
+                    &mut winding,
+                    lo,
+                    hi,
+                    work,
+                )?;
                 for (byte, &coverage) in row.iter_mut().zip(area.iter()) {
                     work.pay(1)?;
                     *byte = coverage.alpha()?;
@@ -564,7 +721,8 @@ mod tests {
     use std::sync::atomic::Ordering as AtomicOrdering;
 
     use super::{
-        AtomicBool, BufferPool, Error, FillRule, Point, Q, Sampling, Settings, raster, triangles,
+        AtomicBool, BufferPool, Error, FillRule, Layer, Point, Q, Run, Sampling, Settings, Work,
+        masked, raster, runs, triangles,
     };
     use crate::buffers::ManagedVec;
 
@@ -581,6 +739,75 @@ mod tests {
             levels: 64,
             work: 24_000,
         }
+    }
+
+    #[test]
+    fn sparse_area_matches_dense_crossings_and_large_rectangles() {
+        let pool = BufferPool::new(1 << 23);
+        let cancel = AtomicBool::new(false);
+        let bow = [p(-1, 0), p(9, 7), p(0, 7), p(8, 0)];
+        let box_path = [p(1, 2), p(7, 2), p(7, 6), p(1, 6)];
+        for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+            let layers = [Layer {
+                contours: &[&bow, &box_path],
+                rule,
+            }];
+            let limits = settings(9, 8, Sampling::Area);
+            let dense = masked(&layers, limits, &pool, &cancel).expect("逐格面積");
+            let mut actual = [0u8; 72];
+            for run in runs(
+                &layers,
+                limits,
+                &pool,
+                &mut Work {
+                    left: 196_608,
+                    cancel: &cancel,
+                },
+            )
+            .expect("差分面積")
+            .iter()
+            {
+                actual[9 * run.y + run.start..9 * run.y + run.end].fill(run.alpha);
+            }
+            assert_eq!(&actual, &dense[..]);
+        }
+        for size in [512, 2048, 4096] {
+            let side = i128::try_from(size).expect("頁寬");
+            let rect = [p(0, 0), p(side, 0), p(side, side), p(0, side)];
+            let layers = [Layer {
+                contours: &[&rect],
+                rule: FillRule::NonZero,
+            }];
+            let mut work = Work {
+                left: 196_608,
+                cancel: &cancel,
+            };
+            let output = runs(
+                &layers,
+                settings(size, size, Sampling::Area),
+                &pool,
+                &mut work,
+            )
+            .expect("整頁常值");
+            assert_eq!(output.len(), size);
+            for (y, run) in output.iter().enumerate() {
+                assert_eq!(
+                    *run,
+                    Run {
+                        y,
+                        start: 0,
+                        end: size,
+                        alpha: 255
+                    }
+                );
+            }
+            println!(
+                "runs size={size} geometry={} peak={}",
+                196_608 - work.left,
+                pool.usage().peak
+            );
+        }
+        assert_eq!(pool.usage().live, 0);
     }
 
     #[test]

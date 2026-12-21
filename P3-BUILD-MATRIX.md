@@ -1,5 +1,23 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-21　ADR-010 與 Rust 版本評估
+
+工作區為 Edition 2024，MSRV 1.85.0。命令為 cargo test --workspace --all-features --release --locked --offline。測試計數不包含 ignored。前期暫存快照未用於最終判定，交會處仍沿用 24 層。兩平台均不取用線上套件。詳見 [Rust 評估](RUST-EVALUATION.md)、[重放證據](scripts/p3-review/adr010/README.md) 與 [驗收](P3-ACCEPTANCE.md)。
+
+| 環境 | 判定 |
+|---|---|
+| Windows MSVC x64 1.85.0 | 52 + 96 + 38 = 186 通過，0 失敗，4 ignored。另跑三項實檔盤點，保留所有失敗頁。未重跑舊偏移探針。 |
+| Windows MSVC x64 stable 1.100.1 | 同一工作區 186 通過，0 失敗，4 ignored。未把 stable 設為最低版本。 |
+| Ubuntu 24.04.5 x64 1.85.0 | 建置 10 分 51 秒，52 + 96 + 38 = 186 通過，0 失敗，4 ignored。P3_PROBE_RESULT=ren:0、P3_PROBE_EXIT=0，正常關機。無網卡客體的網路等待與序列登入服務未啟動成功，不影響測試。[摘要](scripts/p3-review/adr010/regression.txt) |
+| 品質 | stable 格式、全工作區 Release 全目標全功能 Clippy -D warnings、1.85.0 離線 Release doc 通過。內附 jpeg-decoder 既有九則警告。Ruff E4/E7/E9/F/S 及 zhtw-guard default 通過。 |
+| 既有階段 | P1、P2、P3-1、P3-2 的工作區自動回歸未發現退步。未重做 Office 人工驗收。 |
+
+客體使用既有 QEMU TCG snapshot、無網卡、唯讀 ISO 與受限非特權建置服務。最終 input.tar SHA-256 為 3fb70caa9573ad9c496c8da55d3c06eb39164670724a69be1ccff8a9daf9d4ba。95 個非 registry 檔案逐檔核對，套件封存檔依 Cargo.lock 驗證。鎖檔 SHA-256 為 7968aa697823a20587928db85fabb39dffe1b61407a4314d6ae3b254c544e4fe。未在客體放入私人 PDF。
+
+### 一般防禦性安全審查
+
+複核外來幾何的限額、排序與擴容預扣、交會未決、掃描重試、受管容量歸還、取消及晚到錯誤。已修正先排序後計費與部分暫存搬移漏計。C3 的未決格以工作量和受管池限制，未證明的像素不進正式重放。匯出檔限本機測試並採獨占新建。未改鎖檔、依賴或引入 unsafe。cargo audit --no-fetch 以本機 1,654 筆公告掃描 22 個套件，未報漏洞，未更新公告庫。未確認本輪新增安全漏洞。未驗證完整描邊、所有錯誤路徑及程序峰值。未執行 ASan、新一輪模糊測試或 Cloudflare Full Audit，不標示 Quick 通過。
+
 ## 2026-12-20　C1、C2、C3 與資源模型
 
 Rust 2024、MSRV 1.85.0，未修改任何 Cargo.toml、Cargo.lock、第三方原始碼或正式預算。新原型入口限測試。兩平台均使用 `cargo test --workspace --all-features --release --locked --offline`。[保留摘要](scripts/p3-review/budget/regression.txt)與[實檔驗收](P3-REPLAY-INVENTORY.md)分開判讀。

@@ -11,7 +11,7 @@ use crate::{Error, Result};
 use super::coverage::Rational as Q;
 use super::curve::{self, Cubic, Shape};
 use super::scan::{self, Layer, Point, Settings};
-use super::storage::push;
+use super::storage::push_charged;
 
 #[derive(Clone, Copy)]
 pub(super) struct Clip {
@@ -36,9 +36,14 @@ impl Contours {
         }
     }
 
-    fn range(&mut self, range: Range<usize>, pool: &Rc<BufferPool>) -> Result<()> {
+    fn range(&mut self, range: Range<usize>, build: &mut Build<'_>) -> Result<()> {
         if !range.is_empty() {
-            push(&mut self.ranges, (range.start, range.end), pool)?;
+            push_charged(
+                &mut self.ranges,
+                (range.start, range.end),
+                build.pool,
+                &mut build.remaining,
+            )?;
         }
         Ok(())
     }
@@ -74,7 +79,7 @@ impl Build<'_> {
             for point in [[l, b], [r, b], [r, t], [l, t]] {
                 data.points.push(self.point(point)?)?;
             }
-            data.range(0..4, self.pool)?;
+            data.range(0..4, self)?;
         }
         Ok(data)
     }
@@ -97,22 +102,27 @@ impl Build<'_> {
             self.tick()?;
             match piece {
                 PathSegment::Move(point) => {
-                    result.range(start_at..result.points.len(), self.pool)?;
+                    result.range(start_at..result.points.len(), self)?;
                     start_at = result.points.len();
                     let point = self.point(to_page(point)?)?;
-                    push(&mut result.points, point, self.pool)?;
+                    push_charged(&mut result.points, point, self.pool, &mut self.remaining)?;
                     origin = Some(point);
                 }
                 PathSegment::Line(point) => {
                     let start = origin.ok_or(Error::InvalidGeometry)?;
                     if start_at == result.points.len() {
-                        push(&mut result.points, start, self.pool)?;
+                        push_charged(&mut result.points, start, self.pool, &mut self.remaining)?;
                     }
-                    push(&mut result.points, self.point(to_page(point)?)?, self.pool)?;
+                    push_charged(
+                        &mut result.points,
+                        self.point(to_page(point)?)?,
+                        self.pool,
+                        &mut self.remaining,
+                    )?;
                 }
                 PathSegment::Close => {
                     origin.ok_or(Error::InvalidGeometry)?;
-                    result.range(start_at..result.points.len(), self.pool)?;
+                    result.range(start_at..result.points.len(), self)?;
                     start_at = result.points.len();
                 }
                 PathSegment::Cubic(points) => {
@@ -125,36 +135,78 @@ impl Build<'_> {
                     let [a, b, end] = points.map(&mut to_page);
                     let [a, b, end] = [self.point(a?)?, self.point(b?)?, self.point(end?)?];
                     if start_at == result.points.len() {
-                        push(&mut result.points, origin, self.pool)?;
+                        push_charged(&mut result.points, origin, self.pool, &mut self.remaining)?;
                     }
                     // I128 交叉乘積超界時保留曲線，由有誤差界的掃描處理。
                     if !matches!(straight([current, a, b, end]), Ok(true)) {
-                        push(
+                        push_charged(
                             &mut result.curves,
                             Cubic {
                                 end: result.points.len(),
                                 inner: [a, b],
                             },
                             self.pool,
+                            &mut self.remaining,
                         )?;
                     }
-                    push(&mut result.points, end, self.pool)?;
+                    push_charged(&mut result.points, end, self.pool, &mut self.remaining)?;
                 }
             }
         }
-        result.range(start_at..result.points.len(), self.pool)?;
+        result.range(start_at..result.points.len(), self)?;
         Ok(())
     }
 }
 
 /// 填色與裁切共用同一個座標轉接。
+pub(super) struct Mask {
+    pub(super) runs: ManagedVec<scan::Run>,
+    pub(super) left: usize,
+}
+
+fn sparse(
+    shapes: &[Shape<'_>],
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<Mask> {
+    let mut work = scan::Work {
+        left: settings.work,
+        cancel,
+    };
+    work.pay(shapes.len())?;
+    if shapes.iter().all(|s| s.curves.is_empty()) {
+        let mut layers = ManagedVec::new(pool);
+        layers.reserve_total(shapes.len())?;
+        for shape in shapes {
+            work.pay(1)?;
+            layers.push(shape.layer)?;
+        }
+        match scan::runs(&layers, settings, pool, &mut work) {
+            Ok(runs) => {
+                return Ok(Mask {
+                    runs,
+                    left: work.left,
+                });
+            }
+            Err(Error::Limit) if work.left != 0 => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let runs = curve::runs(shapes, settings, pool, &mut work)?;
+    Ok(Mask {
+        runs,
+        left: work.left,
+    })
+}
+
 pub(super) fn path_mask(
     target: &Target<'_>,
     path: &[PathSegment],
     rule: FillRule,
     to_page: impl FnMut([f64; 2]) -> Result<[f64; 2]>,
-) -> Result<ManagedVec<u8>> {
-    path_with(target, path, rule, to_page, raster)
+) -> Result<Mask> {
+    path_with(target, path, rule, to_page, sparse)
 }
 
 pub(super) fn path_with<T>(
@@ -214,10 +266,7 @@ pub(super) struct Target<'a> {
     pub(super) cancel: &'a AtomicBool,
 }
 
-pub(super) fn triangle_mask(
-    target: &Target<'_>,
-    triangles: &[[[f64; 2]; 3]],
-) -> Result<ManagedVec<u8>> {
+pub(super) fn triangle_mask(target: &Target<'_>, triangles: &[[[f64; 2]; 3]]) -> Result<Mask> {
     let Target {
         settings,
         pool,
@@ -245,7 +294,8 @@ pub(super) fn triangle_mask(
         build.tick()?;
         contours.push(&triangle[..])?;
     }
-    mask_impl(
+    mask_with(
+        sparse,
         &Target {
             settings: Settings {
                 work: build.remaining,
@@ -316,6 +366,7 @@ pub(super) fn mask(
 }
 
 /// 所有裁切形狀與繪製區域共同求交，再量化有效幾何。
+#[cfg(test)]
 fn mask_impl(target: &Target<'_>, paint: Shape<'_>) -> Result<ManagedVec<u8>> {
     mask_with(raster, target, paint)
 }
@@ -410,7 +461,8 @@ fn mask_with<T>(
     rasterize(&shapes, settings, pool, cancel)
 }
 
-fn raster(
+#[cfg(test)]
+pub(super) fn raster(
     shapes: &[Shape<'_>],
     mut settings: Settings,
     pool: &Rc<BufferPool>,
@@ -474,6 +526,31 @@ mod tests {
         )
         .expect("trailer");
         pdf
+    }
+
+    fn verify_overlap(sparse: &[super::scan::Run]) {
+        let mut expanded = [[0; 4]; 84];
+        for _ in 0..2 {
+            for run in sparse {
+                for x in run.start..run.end {
+                    use crate::render::blend::{self, Premul};
+                    blend::over(
+                        &mut expanded[run.y * 12 + x],
+                        Premul::rgba8([255, 0, 0, 255]).expect("紅色"),
+                        run.alpha,
+                        Q::HALF,
+                        crate::content::BlendMode::Normal,
+                    )
+                    .expect("逐事件合成");
+                }
+            }
+        }
+
+        let mut reference = [[0; 4]; 84];
+        // 32 + round(32 × 223/255) = 60。
+        reference[43] = [60, 0, 0, 60];
+        reference[44] = [60, 0, 0, 60];
+        assert_eq!(expanded, reference);
     }
 
     #[test]
@@ -542,6 +619,10 @@ mod tests {
             super::curve::local::raster,
         )
         .expect("鏡射巢狀裁切");
+        let sparse = super::path_mask(&target, &path.segments, FillRule::NonZero, Ok)
+            .expect("直接產生裁切區間");
+        verify_overlap(&sparse.runs);
+        drop(sparse);
         let mut pixels = [[0; 4]; 84];
         local
             .visit(&cancel, |x, y, v| {

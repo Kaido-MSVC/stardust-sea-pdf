@@ -1,0 +1,47 @@
+Windows MSVC x64 1.85.0
+    Finished `release` profile [optimized] target(s) in 23.67s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test render::curve::tests::charged_sort_stops_before_comparison ... ok
+test render::curve::simple::indexed::closed_boundary_handles_uncertain_vertical_piece ... ok
+test render::storage::tests::growth_charges_before_allocating ... ok
+test render::stroke::scene::offset_probe::union::tree::folded_pixel_is_inside ... ok
+test document::replay_tests::page_debits_are_shared_and_delivery_is_reserved ... ok
+test result: ok. 96 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.29s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Windows MSVC x64 1.100.1
+    Finished `release` profile [optimized] target(s) in 20.58s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test render::curve::simple::indexed::closed_boundary_handles_uncertain_vertical_piece ... ok
+test render::curve::tests::charged_sort_stops_before_comparison ... ok
+test render::storage::tests::growth_charges_before_allocating ... ok
+test render::stroke::scene::offset_probe::union::tree::folded_pixel_is_inside ... ok
+test document::replay_tests::page_debits_are_shared_and_delivery_is_reserved ... ok
+test result: ok. 96 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.28s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Ubuntu QEMU x64 1.85.0
+Ubuntu 24.04.5 LTS
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+P3_PROBE_START=ren
+7968aa697823a20587928db85fabb39dffe1b61407a4314d6ae3b254c544e4fe  /opt/ren/Cargo.lock
+    Finished `release` profile [optimized] target(s) in 10m 51s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test render::curve::simple::indexed::closed_boundary_handles_uncertain_vertical_piece ... ok
+test render::curve::tests::charged_sort_stops_before_comparison ... ok
+test render::storage::tests::growth_charges_before_allocating ... ok
+test render::stroke::scene::offset_probe::union::tree::folded_pixel_is_inside ... ok
+test document::replay_tests::page_debits_are_shared_and_delivery_is_reserved ... ok
+test result: ok. 96 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 3.38s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+P3_PROBE_RESULT=ren:0
+P3_PROBE_EXIT=0

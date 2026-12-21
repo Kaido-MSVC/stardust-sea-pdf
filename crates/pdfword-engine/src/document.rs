@@ -642,7 +642,7 @@ mod replay_tests {
             "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
             "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_owned(),
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 4 4] /CropBox [1 1 3 3] /Rotate {rotation} /UserUnit 2 /Contents 4 0 R /Resources << /ExtGState << /M << /BM /Multiply /ca .5 >> >> {resources} >> >>"
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 4 4] /CropBox [1 1 3 3] /Rotate {rotation} /UserUnit 2 /Contents 4 0 R /Resources << /ExtGState << /M << /BM /Multiply /ca .5 >> /A << /ca .5 /CA .5 >> >> {resources} >> >>"
             ),
             format!(
                 "<< /Length {} >>\nstream\n{content}\nendstream",
@@ -666,6 +666,98 @@ mod replay_tests {
         )
         .expect("trailer");
         pdf
+    }
+
+    #[test]
+    fn page_debits_are_shared_and_delivery_is_reserved() {
+        let bytes = pdf("1 0 0 rg 1 1 2 2 re f /M gs 0 1 1 rg 1 1 1 2 re f", 0);
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("合成 PDF");
+        let scene = doc.read_scene(0).expect("重疊事件");
+        let pool = doc.resolver.pool();
+        let base = pool.usage().live;
+        for n in [128, 512, 2048, 4096] {
+            let mut limits = settings(n, n);
+            let page = replay::page(&scene, limits, &pool, &cancel).expect("重疊區間");
+            let total = page.cost.total();
+            assert_eq!(page.cost.init, n * n + n);
+            assert_eq!(page.cost.delivery, n * n);
+            assert_eq!(page.cost.blended, n * n + n * n / 2);
+            assert_eq!(page.cost.events, 2);
+            assert_eq!(page.cost.runs, n * 2);
+            let mut expected = vec![0; n * 4];
+            for (i, pixel) in expected.chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(if i < n / 2 {
+                    &[128, 0, 0, 255]
+                } else {
+                    &[255, 0, 0, 255]
+                });
+            }
+            let mut rows = 0;
+            println!("overlaps n={n} {:?} total={total}", page.cost);
+            page.rows(&pool, &cancel, |row| {
+                assert_eq!(row, &expected);
+                rows += 1;
+                Ok(())
+            })
+            .expect("直通輸出");
+            assert_eq!(rows, n);
+            println!("peak n={n} bytes={}", pool.usage().peak);
+            assert_eq!(pool.usage().live, base);
+            if n == 128 {
+                limits.work = total - 1;
+                assert!(matches!(
+                    replay::page(&scene, limits, &pool, &cancel),
+                    Err(Error::Limit)
+                ));
+                assert_eq!(pool.usage().live, base);
+                limits.work = total;
+                let page = replay::page(&scene, limits, &pool, &cancel).expect("剛好足額");
+                let mut signal = Instant::now();
+                let mut calls = 0;
+                let result = page.rows(&pool, &cancel, |_| {
+                    calls += 1;
+                    signal = Instant::now();
+                    cancel.store(true, Ordering::Relaxed);
+                    Ok(())
+                });
+                println!("row cancellation ns={}", signal.elapsed().as_nanos());
+                assert_eq!(result, Err(Error::Cancelled));
+                assert_eq!(calls, 1);
+                assert_eq!(pool.usage().live, base);
+                cancel.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn mode_two_preserves_alpha_and_paint_order() {
+        let objects=[
+            "<< /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /DescendantFonts [6 0 R] >>".to_owned(),
+            "<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /FontFile2 7 0 R >> >>".to_owned(),
+            font_stream(include_bytes!("../tests/fixtures/p3-font/test.ttf"),""),
+        ];
+        let bytes = pdf_with_resources(
+            "1 0 0 rg 0 0 1 RG 2 w /A gs BT /F 10 Tf 2 Tr 1 0 0 1 1 1 Tm <0001> Tj ET",
+            0,
+            "/Font << /F 5 0 R >>",
+            &objects,
+        );
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("合成 PDF");
+        let scene = doc.read_scene(0).expect("填色再描邊");
+        let pool = doc.resolver.pool();
+        let base = pool.usage().live;
+        let page = replay::page(&scene, settings(2, 2), &pool, &cancel).expect("模式二");
+        let mut pixels = Vec::new();
+        page.rows(&pool, &cancel, |row| {
+            pixels.extend_from_slice(row);
+            Ok(())
+        })
+        .expect("輸出");
+        // 三角形面積 1/2，填色預乘紅 64，底邊描邊覆蓋整格，半透明藍疊上後為 32、0、128、160。
+        assert_eq!(&pixels[8..12], &[51, 0, 204, 160]);
+        assert_eq!(pool.usage().live, base);
     }
 
     #[test]
@@ -695,7 +787,6 @@ mod replay_tests {
             let mut reference = [[255u8; 4]; 4];
             reference[red_index] = [128, 0, 0, 255];
             assert_eq!(rgba, reference.concat());
-            drop(image);
             assert_eq!(pool.usage().live, base);
             let error = replay::page(&scene, settings(4097, 2), &pool, &cancel);
             assert!(matches!(error, Err(Error::Limit)));
@@ -731,7 +822,6 @@ mod replay_tests {
                 82, 48, 48, 255, 48, 71, 48, 255, 48, 48, 66, 255, 87, 87, 87, 255
             ]
         );
-        drop(image);
         assert_eq!(pool.usage().live, before);
     }
 
@@ -785,7 +875,6 @@ mod replay_tests {
                 })
                 .expect("交付遮罩列");
             assert_eq!(rows, 1);
-            drop(canvas);
             assert_eq!(pool.usage().live, baseline);
             drop(scene);
             drop(doc);
@@ -835,7 +924,6 @@ mod replay_tests {
                 })
                 .expect("交付兩列");
             assert_eq!(rgba, [[0; 4], [0; 4], ink, [0; 4]].as_flattened());
-            drop(canvas);
             assert_eq!(pool.usage().live, baseline);
         }
     }
@@ -878,7 +966,6 @@ mod replay_tests {
             pixels,
             [[255, 0, 0, 85], [0; 4], [255, 0, 0, 85], [0; 4]].as_flattened()
         );
-        drop(image);
         assert_eq!(pool.usage().live, baseline);
     }
 
@@ -923,7 +1010,6 @@ mod replay_tests {
             rgba,
             [[0; 4], [0; 4], [0, 0, 255, 153], [0; 4]].as_flattened()
         );
-        drop(image);
         assert_eq!(pool.usage().live, baseline);
     }
 
@@ -971,7 +1057,6 @@ mod replay_tests {
             rgba,
             [0, 0, 0, 0, 0, 0, 0, 0, 51, 204, 0, 255, 0, 0, 255, 255]
         );
-        drop(canvas);
         assert_eq!(pool.usage().live, baseline);
     }
 
@@ -1035,7 +1120,6 @@ mod replay_tests {
             rgba,
             [[0; 4], [0; 4], [0, 0, 255, 153], [0; 4]].as_flattened()
         );
-        drop(canvas);
         assert_eq!(pool.usage().live, baseline);
     }
 
@@ -1174,11 +1258,23 @@ mod replay_tests {
                     reason = "頁面尺寸驗證後限制於 1 至 4096"
                 )]
                 let [w, h] = dims.map(|x| (x * scale).round().clamp(1., 4096.) as usize);
+                let started = Instant::now();
                 let result = replay::page_with_failure(&scene, settings(w, h), &pool, &cancel).map(
                     |canvas| {
+                        println!("charges file={file} page={page} {:?}", canvas.cost);
                         let mut bytes = 0;
+                        let mut artifact = std::env::var_os("P3_PRODUCT_OUTPUT").map(|dir| {
+                            std::fs::File::create_new(
+                                std::path::PathBuf::from(dir)
+                                    .join(format!("file-{file}-page-{page}.rgba")),
+                            )
+                            .expect("建立正式尺寸證據")
+                        });
                         canvas
                             .rows(&pool, &cancel, |row| {
+                                if let Some(file) = &mut artifact {
+                                    file.write_all(row).expect("輸出正式尺寸列");
+                                }
                                 bytes += row.len();
                                 Ok(())
                             })
@@ -1188,9 +1284,15 @@ mod replay_tests {
                     },
                 );
                 println!(
-                    "product file={file} page={page} size={w}x{h} result={result:?} peak={}",
-                    pool.usage().peak
+                    "product file={file} page={page} size={w}x{h} result={result:?} peak={} us={}",
+                    pool.usage().peak,
+                    started.elapsed().as_micros()
                 );
+                if let Err(e) = result {
+                    if let Some(event) = e.event.and_then(|index| scene.events.get(index)) {
+                        replay_event_details(event);
+                    }
+                }
                 assert_eq!(pool.usage().live, base);
                 drop(scene);
                 assert_eq!(pool.usage().live, 0);

@@ -1,0 +1,90 @@
+file=0 page=0 scene=1382080 peak=2526100 complete
+file=0 page=0 scene_us=3183 render_us=Some(846270) live_after_scene=0
+file=1 page=0 scene=2849280 peak=4484207 event=Some(268) Limit
+file=1 page=0 scene_us=7112 render_us=Some(368418) live_after_scene=0
+file=1 page=1 scene=3073728 peak=4484207 complete
+file=1 page=1 scene_us=15083 render_us=Some(2079047) live_after_scene=0
+file=2 page=0 scene=2726528 peak=3836596 event=Some(249) Limit
+file=2 page=0 scene_us=11507 render_us=Some(310985) live_after_scene=0
+file=2 page=1 scene=3073728 peak=4286592 complete
+file=2 page=1 scene_us=7899 render_us=Some(1965031) live_after_scene=0
+file=3 page=0 scene=1364160 peak=2057220 event=Some(1) Limit
+file=3 page=0 scene_us=66463 render_us=Some(13222) live_after_scene=0
+file=4 page=0 scene=1137472 peak=18730675 complete
+file=4 page=0 scene_us=98571 render_us=Some(909448) live_after_scene=0
+file=4 page=1 scene=1670592 peak=18730675 complete
+file=4 page=1 scene_us=5096 render_us=Some(1609534) live_after_scene=0
+file=4 page=2 scene=862400 peak=18730675 complete
+file=4 page=2 scene_us=105971 render_us=Some(499778) live_after_scene=0
+file=5 page=0 scene=1255296 peak=3637868 event=Some(0) Limit
+file=5 page=0 scene_us=9120 render_us=Some(15576) live_after_scene=0
+real_files=6 pages=10 scenes=10 complete=6
+file=1 event=268 size=128 pieces=13 before_area=196216 active=15 integrated=804 runs=2 pieces=13 before_area=196218 active=15 origin=[75, 29] extent=[2, 2] work=802 indexed=Ok(())
+bands size=128 gid=41 result=Err(Limit) last=[75, 29, 22, 831, 4096] nodes=25 rows=30 queries=1 work=196608 live=4792 roots=120086 cells=4468
+file=1 event=268 size=512 pieces=13 before_area=196180 active=27 integrated=2545 runs=18 pieces=13 before_area=196182 active=27 origin=[300, 116] extent=[5, 8] work=2515 indexed=Ok(())
+bands size=512 gid=41 result=Err(Limit) last=[302, 116, 2730, 4152, 65536] nodes=25 rows=117 queries=2 work=196608 live=4792 roots=132007 cells=6260
+file=1 event=268 size=2048 pieces=13 before_area=195828 active=67 integrated=10087 runs=102 pieces=13 before_area=195830 active=67 origin=[1203, 465] extent=[14, 28] work=9961 indexed=Ok(())
+bands size=2048 gid=41 result=Err(Limit) last=[1214, 465, 6981, 8924, 65536] nodes=25 rows=466 queries=3 work=196608 live=4792 roots=129045 cells=6867
+file=1 event=268 size=4096 pieces=13 before_area=194816 active=119 integrated=23606 runs=233 pieces=13 before_area=194818 active=119 origin=[2407, 931] extent=[26, 54] work=23352 indexed=Ok(())
+bands size=4096 gid=41 result=Err(Limit) last=[2431, 930, 5488, 6683, 262144] nodes=25 rows=931 queries=3 work=196608 live=4792 roots=133355 cells=7553
+file=2 event=249 size=128 pieces=13 before_area=196216 active=15 integrated=804 runs=2 pieces=13 before_area=196218 active=15 origin=[75, 29] extent=[2, 2] work=802 indexed=Ok(())
+bands size=128 gid=41 result=Err(Limit) last=[75, 29, 22, 831, 4096] nodes=25 rows=30 queries=1 work=196608 live=4792 roots=120086 cells=4468
+file=2 event=249 size=512 pieces=13 before_area=196180 active=27 integrated=2545 runs=18 pieces=13 before_area=196182 active=27 origin=[300, 116] extent=[5, 8] work=2515 indexed=Ok(())
+bands size=512 gid=41 result=Err(Limit) last=[302, 116, 2730, 4152, 65536] nodes=25 rows=117 queries=2 work=196608 live=4792 roots=132007 cells=6260
+file=2 event=249 size=2048 pieces=13 before_area=195828 active=67 integrated=10087 runs=102 pieces=13 before_area=195830 active=67 origin=[1203, 465] extent=[14, 28] work=9961 indexed=Ok(())
+bands size=2048 gid=41 result=Err(Limit) last=[1214, 465, 6981, 8924, 65536] nodes=25 rows=466 queries=3 work=196608 live=4792 roots=129045 cells=6867
+file=2 event=249 size=4096 pieces=13 before_area=194816 active=119 integrated=23606 runs=233 pieces=13 before_area=194818 active=119 origin=[2407, 931] extent=[26, 54] work=23352 indexed=Ok(())
+bands size=4096 gid=41 result=Err(Limit) last=[2431, 930, 5488, 6683, 262144] nodes=25 rows=931 queries=3 work=196608 live=4792 roots=133355 cells=7553
+file=3 event=1 size=128 pieces=1381 before_area=157709 active=1391 integrated=48427 runs=12 pieces=1381 before_area=157711 active=1391 origin=[30, 6] extent=[5, 4] work=48413 indexed=Ok(())
+bands size=128 gid=1 result=Err(Limit) last=[32, 6, 9004, 10546, 4194304] nodes=421 rows=7 queries=1 work=196608 live=77128 roots=121545 cells=6723
+file=3 event=1 size=512 pieces=1419 before_area=156944 active=1467 integrated=55882 runs=78 pieces=1419 before_area=156946 active=1467 origin=[121, 26] extent=[17, 11] work=55756 indexed=Ok(())
+bands size=512 gid=1 result=Err(Limit) last=[133, 26, 11225, 12314, 65536] nodes=421 rows=27 queries=1 work=196608 live=77128 roots=136630 cells=6347
+file=3 event=1 size=2048 pieces=1434 before_area=154361 active=1620 integrated=92016 runs=583 pieces=1434 before_area=154363 active=1620 origin=[485, 107] extent=[65, 40] work=90994 indexed=Ok(())
+bands size=2048 gid=1 result=Err(Limit) last=[534, 106, 6900, 9491, 65536] nodes=421 rows=107 queries=2 work=196608 live=77128 roots=119250 cells=8037
+file=3 event=1 size=4096 pieces=1435 before_area=146734 active=1817 integrated=158473 runs=1199 pieces=1435 before_area=146736 active=1817 origin=[971, 215] extent=[129, 79] work=156427 indexed=Ok(())
+bands size=4096 gid=1 result=Err(Limit) last=[1067, 213, 0, 2589, 4194304] nodes=421 rows=214 queries=2 work=196608 live=77128 roots=110436 cells=7896
+file=5 event=0 size=128 pieces=1384 before_area=157665 active=1400 integrated=48610 runs=12 pieces=1384 before_area=157667 active=1400 origin=[45, 6] extent=[6, 3] work=48596 indexed=Ok(())
+bands size=128 gid=5290 result=Err(Limit) last=[47, 6, 814, 2851, 65536] nodes=421 rows=7 queries=1 work=196608 live=77128 roots=128231 cells=4876
+file=5 event=0 size=512 pieces=1421 before_area=156885 active=1483 integrated=57443 runs=98 pieces=1421 before_area=156887 active=1483 origin=[183, 24] extent=[19, 12] work=57317 indexed=Ok(())
+bands size=512 gid=5290 result=Err(Limit) last=[197, 24, 15975, 18365, 262144] nodes=421 rows=25 queries=1 work=196608 live=77128 roots=137011 cells=7032
+file=5 event=0 size=2048 pieces=1434 before_area=153709 active=1646 integrated=98977 runs=654 pieces=1434 before_area=153711 active=1646 origin=[735, 99] extent=[72, 45] work=97955 indexed=Ok(())
+bands size=2048 gid=5290 result=Err(Limit) last=[789, 99, 9610, 12255, 65536] nodes=421 rows=100 queries=1 work=196608 live=77128 roots=133411 cells=7181
+file=5 event=0 size=4096 pieces=1435 before_area=144192 active=1861 integrated=175575 runs=1319 pieces=1435 before_area=144194 active=1861 origin=[1471, 199] extent=[143, 89] work=173529 indexed=Ok(())
+bands size=4096 gid=5290 result=Err(Limit) last=[1578, 199, 3157, 5704, 65536] nodes=421 rows=200 queries=1 work=196608 live=77128 roots=120548 cells=7264
+charges file=0 page=0 Charges { init: 2006835, delivery: 2005644, events: 474, geometry: 9298496, runs: 46372, blended: 75169 }
+product file=0 page=0 size=1191x1684 result=Ok(8022576) peak=10483744 us=1884181
+product file=1 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(268) }) peak=11917022 us=691359
+charges file=1 page=1 Charges { init: 2006835, delivery: 2005644, events: 746, geometry: 23149385, runs: 100131, blended: 101128 }
+product file=1 page=1 size=1191x1684 result=Ok(8022576) peak=12244392 us=3834686
+product file=2 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(249) }) peak=11794270 us=581136
+charges file=2 page=1 Charges { init: 2006835, delivery: 2005644, events: 746, geometry: 23148958, runs: 100129, blended: 101129 }
+product file=2 page=1 size=1191x1684 result=Ok(8022576) peak=12244392 us=3533799
+product file=3 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(1) }) peak=10015494 us=16492
+charges file=4 page=0 Charges { init: 2006835, delivery: 2005644, events: 1000, geometry: 9513446, runs: 74161, blended: 2103459 }
+product file=4 page=0 size=1191x1684 result=Ok(8022576) peak=18730675 us=1627987
+charges file=4 page=1 Charges { init: 2006835, delivery: 2005644, events: 1746, geometry: 17040017, runs: 134294, blended: 2144207 }
+product file=4 page=1 size=1191x1684 result=Ok(8022576) peak=18730675 us=3189320
+charges file=4 page=2 Charges { init: 2006835, delivery: 2005644, events: 720, geometry: 5510713, runs: 55031, blended: 2064495 }
+product file=4 page=2 size=1191x1684 result=Ok(8022576) peak=18730675 us=1178313
+product file=5 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=9906967 us=18294
+overlaps n=128 Charges { init: 16512, delivery: 16384, events: 2, geometry: 1203, runs: 256, blended: 24576 } total=58933
+peak n=128 bytes=85376
+row cancellation ns=32000
+overlaps n=512 Charges { init: 262656, delivery: 262144, events: 2, geometry: 4275, runs: 1024, blended: 393216 } total=923317
+peak n=512 bytes=1105280
+overlaps n=2048 Charges { init: 4196352, delivery: 4194304, events: 2, geometry: 16563, runs: 4096, blended: 6291456 } total=14702773
+peak n=2048 bytes=16981376
+overlaps n=4096 Charges { init: 16781312, delivery: 16777216, events: 2, geometry: 32947, runs: 8192, blended: 25165824 } total=58765493
+peak n=4096 bytes=67509632
+small file-0-page-0.rgba colors=250 visible=2300 sha256=fbcbe5dcae208fd9a78f7484e5ffef85fe9af992e7ff063a050135bad8b7cbff
+small file-1-page-1.rgba colors=118 visible=3652 sha256=de5fe9c98cf4928ab048f13299da6c89931de60f4b629356ccec48a4109d9c7a
+small file-2-page-1.rgba colors=118 visible=3651 sha256=cb26f86b34b3a92a170b6546b22dd757635c01d627b04278459aded22884a6b5
+small file-4-page-0.rgba colors=105 visible=16384 sha256=bcfdd90687b222573db57dae22d6ddc8eededbef6f95c68289573452d78e45cf
+small file-4-page-1.rgba colors=108 visible=16384 sha256=dc546aed9d5097de5e124c005a466bec8273366eae7e28887fd710502e43bc87
+small file-4-page-2.rgba colors=97 visible=16384 sha256=b3873068309645b30adc7539051383325bb6bb2c81f91e5813df623639c04a88
+prod file-0-page-0.rgba colors=631 visible=74122 sha256=1282f702d03f3f321a2094ffd28f054de2b61eab913fca68b7a3b6cf496c9563
+prod file-1-page-1.rgba colors=256 visible=101126 sha256=d9ab0d1dbc0dcb3502728ba33138584ac6dd42bf98da92724d22283c1d2979ce
+prod file-2-page-1.rgba colors=256 visible=101127 sha256=7ef25e741881ed2530c43651621505436019e32ac2d2de3b8c427baf32af6a76
+prod file-4-page-0.rgba colors=256 visible=2005644 sha256=d8077c93bae4c2803e17445529a3997a20d5262e36dd54054bdd25fbd84b500d
+prod file-4-page-1.rgba colors=256 visible=2005644 sha256=556283094e19d3a83ae40add9c40c8376f3e935661a5240ab74bd1382eae5af0
+prod file-4-page-2.rgba colors=256 visible=2005644 sha256=40c40616779e2517c2b0cb4ee2a350a4b03a04adbdb829f12fc19f2dee2596b9

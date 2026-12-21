@@ -90,6 +90,9 @@ pub(super) fn to_straight([r, g, b, a]: [u8; 4]) -> Result<[u8; 4]> {
     if r.max(g).max(b) > a {
         return Err(Error::InvalidGeometry);
     }
+    if a == 255 {
+        return Ok([r, g, b, a]);
+    }
     if a == 0 {
         return Ok([0; 4]);
     }

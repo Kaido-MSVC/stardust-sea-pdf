@@ -12,7 +12,9 @@ use crate::{Error, Result};
 use super::outline::{self, Cap, Ends, Join, Run, Style, Triangle};
 use super::runs::dashed;
 use super::{Dash, normal};
+#[cfg(test)]
 use crate::render::storage::push;
+use crate::render::storage::push_charged;
 
 pub(in crate::render) struct Settings {
     pub(in crate::render) path: path::Limits,
@@ -33,6 +35,14 @@ struct StyleInput<'a> {
 }
 
 impl StyleInput<'_> {
+    fn length_use(self) -> path::LengthUse {
+        if self.pattern.is_empty() {
+            path::LengthUse::SolidOutline
+        } else {
+            path::LengthUse::DashPhase
+        }
+    }
+
     fn outline(self) -> Result<Style> {
         let cap = match self.cap {
             0 => Cap::Butt,
@@ -94,7 +104,11 @@ struct Build<'a> {
 }
 
 impl Build<'_> {
-    fn subpath(&self, subpath: &[Piece]) -> Result<ManagedVec<Triangle>> {
+    fn subpath(
+        &self,
+        subpath: &[Piece],
+        scratch: &mut usize,
+    ) -> Result<(ManagedVec<Triangle>, usize)> {
         let style = self.style.outline()?;
         if !self.style.pattern.is_empty() {
             let dash = Dash::new(
@@ -103,7 +117,14 @@ impl Build<'_> {
                 self.limits.work,
                 self.cancel,
             )?;
-            return dashed(subpath, dash, self.map, (style, self.limits), self.pool);
+            return dashed(
+                subpath,
+                dash,
+                self.map,
+                (style, self.limits),
+                self.pool,
+                scratch,
+            );
         }
         let mut vertices = ManagedVec::new(self.pool);
         vertices.reserve_total(subpath.len())?;
@@ -122,7 +143,7 @@ impl Build<'_> {
                 Piece::Close => ends = Ends::Closed,
             }
         }
-        outline::expand(
+        outline::counted(
             &[Run {
                 vertices: &vertices,
                 ends,
@@ -142,6 +163,26 @@ struct Coordinates {
     user_to_device: Matrix,
 }
 
+fn normal_limits(
+    matrix: Matrix,
+    tolerance: f64,
+    width: f64,
+    limits: &mut path::Limits,
+) -> Result<(Q, Q)> {
+    let mut scale = Q::ZERO;
+    for coefficient in &matrix.0[..4] {
+        scale = scale.add(Q::from_f64(coefficient.abs())?)?;
+    }
+    let conservative = matrix.0[..4].iter().fold(0_f64, |a, b| a.max(b.abs())) * 4.;
+    if !conservative.is_finite() || conservative <= 0. {
+        return Err(Error::InvalidGeometry);
+    }
+    limits.tolerance = limits.tolerance.min(tolerance / conservative / 2.);
+    let allowance = Q::from_f64(tolerance)?.mul(Q::HALF)?;
+    let radius = Q::from_f64(width)?.mul(Q::HALF)?.mul(scale)?;
+    Ok((allowance, radius))
+}
+
 fn render(
     segments: &[PathSegment],
     coordinates: Coordinates,
@@ -149,12 +190,16 @@ fn render(
     settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
-) -> Result<ManagedVec<Triangle>> {
+) -> Result<(ManagedVec<Triangle>, usize)> {
     let mut subpath = ManagedVec::new(pool);
     let mut triangles = ManagedVec::new(pool);
+    // 第五份額先支付子路徑、頂點與三角形搬移，餘額再交掃描。
+    let scratch_limit = settings.path.work;
+    let mut scratch = scratch_limit;
+    let mut used = 0usize;
     let mut remaining = settings.max_subpaths;
     let mut origin = None;
-    let mut flush = |subpath: &mut ManagedVec<Piece>| {
+    let mut flush = |subpath: &mut ManagedVec<Piece>, scratch: &mut usize| {
         if !subpath.is_empty() {
             remaining = remaining.checked_sub(1).ok_or(Error::Limit)?;
             let limits = outline::Settings {
@@ -172,10 +217,15 @@ fn render(
                 pool,
                 cancel,
             };
-            let layer = job.subpath(subpath)?;
+            if style.pattern.is_empty() {
+                *scratch = scratch.checked_sub(subpath.len()).ok_or(Error::Limit)?;
+            }
+            let (layer, cost) = job.subpath(subpath, scratch)?;
+            *scratch = scratch.checked_sub(layer.len()).ok_or(Error::Limit)?;
+            used = used.checked_add(cost).ok_or(Error::Limit)?;
             for &triangle in layer.iter() {
                 cancelled(cancel)?;
-                push(&mut triangles, triangle, pool)?;
+                push_charged(&mut triangles, triangle, pool, scratch)?;
             }
             subpath.truncate(0);
         }
@@ -184,23 +234,9 @@ fn render(
 
     let mut limits = settings.path;
     let matrix = coordinates.user_to_device;
-    let mut scale = Q::ZERO;
-    for coefficient in &matrix.0[..4] {
-        scale = scale.add(Q::from_f64(coefficient.abs())?)?;
-    }
-    let conservative = matrix.0[..4].iter().fold(0_f64, |a, b| a.max(b.abs())) * 4.;
-    if !conservative.is_finite() || conservative <= 0. {
-        return Err(Error::InvalidGeometry);
-    }
-    limits.tolerance = limits.tolerance.min(settings.tolerance / conservative / 2.);
-    let allowance = Q::from_f64(settings.tolerance)?.mul(Q::HALF)?;
-    let radius = Q::from_f64(style.width)?.mul(Q::HALF)?.mul(scale)?;
-    let length_use = if style.pattern.is_empty() {
-        path::LengthUse::SolidOutline
-    } else {
-        path::LengthUse::DashPhase
-    };
-    path::flatten_with(
+    let (allowance, radius) = normal_limits(matrix, settings.tolerance, style.width, &mut limits)?;
+    let length_use = style.length_use();
+    let path_cost = path::flatten_with(
         segments,
         limits,
         length_use,
@@ -216,13 +252,14 @@ fn render(
         },
         |piece| {
             if let Piece::Move(p) = piece {
-                flush(&mut subpath)?;
+                flush(&mut subpath, &mut scratch)?;
                 origin = Some(p);
             } else if subpath.is_empty() {
-                push(
+                push_charged(
                     &mut subpath,
                     Piece::Move(origin.ok_or(Error::InvalidGeometry)?),
                     pool,
+                    &mut scratch,
                 )?;
             }
             // 實線輪廓至少逐點計數及逐點生成各一次。即使每一段都
@@ -241,16 +278,22 @@ fn render(
                 }
                 return Err(Error::Limit);
             }
-            push(&mut subpath, piece, pool)?;
+            push_charged(&mut subpath, piece, pool, &mut scratch)?;
             if piece == Piece::Close {
-                flush(&mut subpath)?;
+                flush(&mut subpath, &mut scratch)?;
             }
             Ok(())
         },
     )?;
-    flush(&mut subpath)?;
+    flush(&mut subpath, &mut scratch)?;
     cancelled(cancel)?;
-    Ok(triangles)
+    let moved = scratch_limit.checked_sub(scratch).ok_or(Error::Limit)?;
+    Ok((
+        triangles,
+        used.checked_add(path_cost)
+            .and_then(|n| n.checked_add(moved))
+            .ok_or(Error::Limit)?,
+    ))
 }
 
 pub(in crate::render) fn vector(
@@ -259,10 +302,10 @@ pub(in crate::render) fn vector(
     settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
-) -> Result<ManagedVec<Triangle>> {
+) -> Result<(ManagedVec<Triangle>, usize)> {
     cancelled(cancel)?;
     if path.stroke.is_none() {
-        return Ok(ManagedVec::new(pool));
+        return Ok((ManagedVec::new(pool), 0));
     }
     let coordinates = Coordinates {
         source_to_user: inverse(path.stroke_ctm)?,
@@ -291,10 +334,10 @@ pub(in crate::render) fn glyph(
     settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
-) -> Result<ManagedVec<Triangle>> {
+) -> Result<(ManagedVec<Triangle>, usize)> {
     cancelled(cancel)?;
     if !matches!(text.mode, 1 | 2 | 5 | 6) {
-        return Ok(ManagedVec::new(pool));
+        return Ok((ManagedVec::new(pool), 0));
     }
     let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
     let style = &text.stroke_style;
@@ -417,8 +460,8 @@ mod tests {
             stroke_alpha: 1.,
         };
         let base = pool.usage().live;
-        let a = vector(&path, MAP, settings(), &pool, &cancel).expect("頁面描邊");
-        let b = glyph(&text, MAP, settings(), &pool, &cancel).expect("字形描邊");
+        let (a, _) = vector(&path, MAP, settings(), &pool, &cancel).expect("頁面描邊");
+        let (b, _) = glyph(&text, MAP, settings(), &pool, &cancel).expect("字形描邊");
         assert_eq!(a.len(), 2);
         for (actual, expected) in a
             .iter()

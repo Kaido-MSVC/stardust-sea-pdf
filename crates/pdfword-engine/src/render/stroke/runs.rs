@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::content::Matrix;
 use crate::render::path::Piece;
-use crate::render::storage::push;
+use crate::render::storage::push_charged;
 use crate::{Error, Result};
 
 use super::Dash;
@@ -28,6 +28,7 @@ struct Contacts {
 }
 
 struct Runs<'a> {
+    scratch: &'a mut usize,
     points: ManagedVec<Point>,
     spans: ManagedVec<SpanRun>,
     pool: &'a Rc<BufferPool>,
@@ -48,18 +49,18 @@ impl Runs<'_> {
                 .last()
                 .is_some_and(|run| run.item == item && matches!(run.ends, Ends::Open))
         {
-            push(&mut self.points, last, self.pool)?;
+            push_charged(&mut self.points, last, self.pool, self.scratch)?;
             let run = self.spans.last_mut().ok_or(Error::InvalidGeometry)?;
             run.end = self.points.len();
             run.contacts.end = contacts.end;
             return Ok(());
         }
         let start = self.points.len();
-        push(&mut self.points, first, self.pool)?;
+        push_charged(&mut self.points, first, self.pool, self.scratch)?;
         if dot.is_none() {
-            push(&mut self.points, last, self.pool)?;
+            push_charged(&mut self.points, last, self.pool, self.scratch)?;
         }
-        push(
+        push_charged(
             &mut self.spans,
             SpanRun {
                 start,
@@ -69,10 +70,15 @@ impl Runs<'_> {
                 contacts,
             },
             self.pool,
+            self.scratch,
         )
     }
 
     fn seam(&mut self, origin: Point) -> Result<()> {
+        *self.scratch = self
+            .scratch
+            .checked_sub(self.spans.len().checked_mul(2).ok_or(Error::Limit)?)
+            .ok_or(Error::Limit)?;
         let Some(first) = self.spans.iter().position(|r| matches!(r.ends, Ends::Open)) else {
             return Ok(());
         };
@@ -96,9 +102,9 @@ impl Runs<'_> {
         let b = self.points[entry.start + 1];
         let start = self.points.len();
         for p in [a, origin, b] {
-            push(&mut self.points, p, self.pool)?;
+            push_charged(&mut self.points, p, self.pool, self.scratch)?;
         }
-        push(
+        push_charged(
             &mut self.spans,
             SpanRun {
                 start,
@@ -108,6 +114,7 @@ impl Runs<'_> {
                 contacts: Contacts::default(),
             },
             self.pool,
+            self.scratch,
         )
     }
 }
@@ -281,7 +288,8 @@ pub(super) fn dashed(
     to_device: Matrix,
     (style, settings): (outline::Style, outline::Settings),
     pool: &Rc<BufferPool>,
-) -> Result<ManagedVec<Triangle>> {
+    scratch: &mut usize,
+) -> Result<(ManagedVec<Triangle>, usize)> {
     let Some((Piece::Move(origin), tail)) = pieces.split_first() else {
         return Err(Error::InvalidGeometry);
     };
@@ -290,6 +298,7 @@ pub(super) fn dashed(
         cancel: dash.cancel,
     };
     let runs = Runs {
+        scratch,
         points: ManagedVec::new(pool),
         spans: ManagedVec::new(pool),
         pool,
@@ -358,7 +367,20 @@ pub(super) fn dashed(
             ends: run.ends,
         })?;
     }
-    outline::expand(&runs, style, to_device, settings, pool, state.arc.cancel)
+    let (triangles, outline) =
+        outline::counted(&runs, style, to_device, settings, pool, state.arc.cancel)?;
+    let arc = settings.work - state.arc.remaining;
+    let dash = settings
+        .work
+        .checked_sub(state.dash.work)
+        .ok_or(Error::Limit)?;
+    Ok((
+        triangles,
+        outline
+            .checked_add(arc)
+            .and_then(|n| n.checked_add(dash))
+            .ok_or(Error::Limit)?,
+    ))
 }
 
 #[cfg(test)]
@@ -420,7 +442,9 @@ mod tests {
         )
         .expect("非均速曲線");
         let dash = Dash::new(&[0.5, 0.5], 0., 65_536, &cancel).expect("短虛線");
-        let out = dashed(&pieces, dash, MAP, (STYLE, LIMITS), &pool).expect("曲線和直線共用相位");
+        let mut scratch = LIMITS.work;
+        let (out, _) = dashed(&pieces, dash, MAP, (STYLE, LIMITS), &pool, &mut scratch)
+            .expect("曲線和直線共用相位");
         assert!((area(&out) - 8.).abs() < 0.02);
         for gap in 0..8 {
             let center = 2. + f64::from(gap) + 0.75;
@@ -445,7 +469,9 @@ mod tests {
             Piece::Close,
         ];
         let dash = Dash::new(&[8., 4.], 1., 128, &cancel).expect("跨縫虛線");
-        let out = dashed(&path, dash, MAP, (STYLE, LIMITS), &pool).expect("閉合虛線");
+        let mut scratch = LIMITS.work;
+        let (out, _) =
+            dashed(&path, dash, MAP, (STYLE, LIMITS), &pool, &mut scratch).expect("閉合虛線");
         assert!(
             out.iter()
                 .flatten()
