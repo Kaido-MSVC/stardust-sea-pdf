@@ -1,0 +1,27 @@
+Windows MSVC x64 1.85.0
+    Finished `release` profile [optimized] target(s) in 31.41s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 100 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.60s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Windows ignored real_green_events
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 104 filtered out; finished in 6.99s
+Ubuntu 24.04.5 x64 offline
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+7968aa697823a20587928db85fabb39dffe1b61407a4314d6ae3b254c544e4fe  /opt/ren/Cargo.lock
+    Finished `release` profile [optimized] target(s) in 10m 31s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test render::stroke::scene::offset_probe::union::green::tests::cancellation_and_budget ... ok
+test render::stroke::scene::offset_probe::union::green::tests::complete_parabola ... ok
+test render::stroke::scene::offset_probe::union::green::tests::mirrored_shear_and_viewport ... ok
+test render::stroke::scene::offset_probe::union::green::tests::unresolved_union_and_fold ... ok
+test result: ok. 100 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 2.53s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+P3_PROBE_RESULT=ren:0
+P3_PROBE_EXIT=0
+[ 1018.235669] reboot: Power down

@@ -770,7 +770,7 @@ fn alpha(area: I, error: f64) -> Result<Option<u8>> {
     )
 }
 
-fn quantize(bounds: I) -> Result<Option<u8>> {
+pub(super) fn quantize(bounds: I) -> Result<Option<u8>> {
     if bounds.lo > bounds.hi {
         return Err(Error::InvalidGeometry);
     }

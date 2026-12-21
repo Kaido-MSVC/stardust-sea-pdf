@@ -10,6 +10,7 @@ use super::{
 };
 use crate::render::coverage::Rational as Q;
 
+pub(crate) mod green;
 pub(crate) mod tree;
 
 #[derive(Clone, Copy, Debug)]

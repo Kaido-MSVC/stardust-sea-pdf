@@ -1,5 +1,17 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-21　ADR-011 有限邊界積分
+
+兩平台均使用 Rust 1.85.0、Edition 2024，執行 cargo test --workspace --all-features --release --locked --offline。Windows 另以 --nocapture 保留合成案例。共用 Cargo.lock SHA-256 為 7968aa697823a20587928db85fabb39dffe1b61407a4314d6ae3b254c544e4fe。見 [回歸摘要](scripts/p3-review/green/regression.txt) 與 [獨立檢核](scripts/p3-review/green/results.txt)。
+
+| 環境 | 結果 |
+|---|---|
+| Windows MSVC x64 | 52 + 100 + 38 = 190 通過、0 失敗、5 ignored。另執行 real_green_events，30 筆診斷皆拒絕完整描邊。 |
+| Ubuntu 24.04.5 x64 | 沿用離線 QEMU 客體、快照磁碟與唯讀驗證媒體，未載入實檔。建置 10 分 31 秒。190 通過、0 失敗、5 ignored。P3_PROBE_RESULT=ren:0，P3_PROBE_EXIT=0，正常關機。客體啟動時有 fd0 讀取、等待網路及序列登入服務警告，測試已完成。 |
+| 品質 | stable 1.100.1 cargo fmt、全工作區 Release 全目標全功能 Clippy -D warnings 通過。內附 jpeg-decoder 既有九則警告。cargo audit --no-fetch 以本機 1,654 筆公告掃描 22 項，退出碼 0，未更新公告庫。Ruff E4/E7/E9/F/S、zhtw-guard default 檢查本輪變更。 |
+
+既有 P1、P2、P3-1、P3-2 測試未見回歸，不推論未測功能。非正式放行，未執行 T09。
+
 ## 2026-12-21　ADR-010 與 Rust 版本評估
 
 工作區為 Edition 2024，MSRV 1.85.0。命令為 cargo test --workspace --all-features --release --locked --offline。測試計數不包含 ignored。前期暫存快照未用於最終判定，交會處仍沿用 24 層。兩平台均不取用線上套件。詳見 [Rust 評估](RUST-EVALUATION.md)、[重放證據](scripts/p3-review/adr010/README.md) 與 [驗收](P3-ACCEPTANCE.md)。

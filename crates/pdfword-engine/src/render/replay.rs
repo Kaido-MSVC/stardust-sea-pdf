@@ -103,6 +103,8 @@ enum SourceKind {
 }
 
 struct Replay<'a> {
+    #[cfg(test)]
+    green_event: Option<usize>,
     scene: &'a Scene,
     pool: &'a Rc<BufferPool>,
     cancel: &'a AtomicBool,
@@ -234,6 +236,27 @@ impl Replay<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn check_green(&self, event: &Event, text: &crate::content::Text, budget: usize) -> Result<()> {
+        if self.green_event.is_some_and(|id| {
+            self.scene
+                .events
+                .get(id)
+                .is_some_and(|e| std::ptr::eq(e, event))
+        }) {
+            stroke::scene::offset_probe::green::measure(
+                text,
+                self.map,
+                [self.settings.width, self.settings.height],
+                budget,
+                self.pool,
+                self.cancel,
+            );
+            return Err(Error::Unsupported);
+        }
+        Ok(())
+    }
+
     fn event(&mut self, event: &Event) -> Result<()> {
         self.pay(1)?;
         #[cfg(test)]
@@ -302,6 +325,8 @@ impl Replay<'_> {
                 if matches!(text.mode, 1 | 2 | 5 | 6) {
                     budget = self.reserve(budget)?;
                     let part = budget / 5;
+                    #[cfg(test)]
+                    self.check_green(event, text, budget)?;
                     let (triangles, used) = stroke::scene::glyph(
                         text,
                         self.map,
@@ -537,6 +562,47 @@ pub(crate) fn page_with_failure(
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) -> std::result::Result<Canvas, Failure> {
+    run_page(
+        scene,
+        settings,
+        pool,
+        cancel,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn green_event(
+    scene: &Scene,
+    index: usize,
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) {
+    let (target, text) = glyph_target(scene, index, settings, pool, cancel).expect("字形");
+    stroke::scene::offset_probe::green::measure(
+        text,
+        target.map,
+        [settings.width, settings.height],
+        settings.per_paint,
+        pool,
+        cancel,
+    );
+    let failure = run_page(scene, settings, pool, cancel, Some(index))
+        .err()
+        .expect("原型不可交付");
+    assert_eq!(failure.event, Some(index));
+    assert_eq!(failure.code, Error::Unsupported);
+}
+
+fn run_page(
+    scene: &Scene,
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+    #[cfg(test)] green_event: Option<usize>,
+) -> std::result::Result<Canvas, Failure> {
     cancelled(cancel)?;
     if settings.per_paint > 196_608
         || settings.edges > 4096
@@ -562,6 +628,8 @@ pub(crate) fn page_with_failure(
     let map = device(scene.geometry, settings.width, settings.height)?;
     pixels.resize(count, Premul::rgba8(settings.background)?.encode()?)?;
     let mut replay = Replay {
+        #[cfg(test)]
+        green_event,
         scene,
         pool,
         cancel,

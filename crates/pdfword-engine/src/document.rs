@@ -1233,6 +1233,32 @@ mod replay_tests {
     }
 
     #[test]
+    #[ignore = "P3_PDF_FIXTURES 指定唯讀輸入，C3 邊界積分成本"]
+    fn real_green_events() {
+        let inputs = ordered_real_inputs();
+        for (file, event) in [(1, 268), (3, 1), (5, 0)] {
+            for (w, h) in [
+                (128, 128),
+                (512, 512),
+                (1191, 1684),
+                (2048, 2048),
+                (4096, 4096),
+            ] {
+                let data = std::fs::read(&inputs[file]).expect("PDF");
+                let cancel = AtomicBool::new(false);
+                let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).expect("開啟");
+                let pool = doc.resolver.pool();
+                let scene = doc.read_scene(0).expect("Scene");
+                let live = pool.usage().live;
+                replay::green_event(&scene, event, settings(w, h), &pool, &cancel);
+                assert_eq!(pool.usage().live, live);
+                drop(scene);
+                assert_eq!(pool.usage().live, 0);
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "以 P3_PDF_FIXTURES 指定唯讀輸入，檢查規格 4.3 的頁寬兩倍輸出"]
     fn real_product_dimensions() {
         let cancel = AtomicBool::new(false);

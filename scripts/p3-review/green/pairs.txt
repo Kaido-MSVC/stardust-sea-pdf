@@ -1,0 +1,5 @@
+fold_pixel union=255 signed_winding=0; crossing_clip=96 mode2=[104,0,48,152]
+gid 41 distinct 452 source_pairs 530 six_per_pair 3180
+double_coverage 2427 933 11 15 [('2', Fraction(33, 128)), ('13', Fraction(89, 128))] area_min=1/256
+gid 1 distinct 3684 source_pairs 5907 six_per_pair 35442
+gid 5290 distinct 2469 source_pairs 3200 six_per_pair 19200
