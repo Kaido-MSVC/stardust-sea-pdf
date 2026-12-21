@@ -10,7 +10,7 @@
 | 1.86.0 | 若只為簡化區間向外取界，這是第一個可用標準方法的版本。 | 本機未裝此版本，不能把 stable 編譯當成 1.86 驗收。兩平台均需另備離線工具鏈。 | 未證明有整頁效益，暫緩 |
 | 1.100.1 | 本機 stable，可一次取得前述方法及 1.88 的固定長度切片與 let chains。 | Windows 通過，現有 Ubuntu 離線媒體只有 1.85.0。排除全部舊版建置端。 | 適合開發及品質檢查，無需設為最低版本 |
 
-Windows x64 MSVC 的 rustc 1.85.0 為 4d91de4e4、LLVM 19.1.7，stable 1.100.1 為 20ddd0171、LLVM 23.1.5，依本機 rustc -Vv。兩者各自執行工作區 Release、all-features、locked、offline，皆 52 + 95 + 38 通過，4 ignored。Cargo metadata 的 22 個套件含兩個工作區成員。font-types、read-fonts、skrifa、rawzip、內附 jpeg-decoder 都宣告 1.85，未宣告的套件以鎖定建置為依據。未測未來依賴解析結果。
+Windows x64 MSVC 的 rustc 1.85.0 為 4d91de4e4、LLVM 19.1.7，stable 1.100.1 為 20ddd0171、LLVM 23.1.5，依本機 rustc -Vv。兩者各自執行工作區 Release、all-features、locked、offline，皆 52 + 96 + 38 通過，4 ignored。Cargo metadata 的 22 個套件含兩個工作區成員。font-types、read-fonts、skrifa、rawzip、內附 jpeg-decoder 都宣告 1.85，未宣告的套件以鎖定建置為依據。未測未來依賴解析結果。
 
 rust-version 是支援承諾。相同原始碼用 stable 編譯就會套用該版的前端、標準庫實作、LLVM 最佳化及機器碼生成。單改清單沒有可歸因的執行時間收益。編譯器不會減少顯式工作扣款，也無法替代折返根與面積證明。未以編譯時間或兩次測試耗時推估整頁速度。
 
