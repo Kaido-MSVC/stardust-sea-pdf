@@ -1,5 +1,17 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-22　[ADR-016](ADR-016.md)、[ADR-017](ADR-017.md)　描邊表示與數值來源，P3-3 NO-GO
+
+[輸入與測試日誌摘要](scripts/p3-review/section/graph-release.txt)。程式碼為提交 f758ffc。兩邊均以 Rust 1.85.0、Edition 2024 執行 cargo test --workspace --all-features --release --locked --offline。
+
+| 環境 | 結果 |
+|---|---|
+| Windows x64 MSVC | 52+126+38=216 通過，0 失敗，5 忽略。另跑實檔清冊、兩尺寸正式整頁及候選五尺寸診斷 |
+| Ubuntu 24.04.5 x86_64 | 既有離線 QEMU 快照，建置 11 分 37 秒。216 通過，0 失敗，5 忽略。P3_PROBE_EXIT=0，正常關機。核對 103 份建置輸入與工作樹相同。未帶入私有 PDF，未跑實檔診斷 |
+| 品質 | 穩定版 fmt、全工作區全目標全功能 Clippy -D warnings 通過。cargo audit --no-fetch 以本機 1,673 筆通報核對 22 個套件，未報告漏洞，未更新資料庫。本次新增或修改的腳本通過 Ruff E4/E7/E9/F/S，測試 assert 除外。修改的文件通過 zhtw-guard default |
+
+Cargo.lock、依賴、MSRV 與工具鏈未變，沒有新增 unsafe。未執行正式 T09、模糊測試及記憶體消毒工具。
+
 ## 2026-12-22　[ADR-015](ADR-015.md)　限定精度與資源試驗
 
 [輸入與測試日誌摘要](scripts/p3-review/section/bounded-release.txt)。Rust 1.85.0、Edition 2024，Windows x64 MSVC 及 Ubuntu 24.04.5 x86_64 離線 QEMU 快照。兩邊執行 cargo test --workspace --all-features --release --locked --offline，各 52+118+38=208 通過、0 失敗、5 忽略。客體核對 101 份建置輸入，P3_PROBE_EXIT=0，正常關機。Windows 首次全量測試找到開放自交曲線被誤套文字弦數上限，修正範圍後保留原像素斷言重跑。兩項實檔整頁診斷另跑，測試函式成功僅表示盤點完整，正式整頁結果仍各 6/10。

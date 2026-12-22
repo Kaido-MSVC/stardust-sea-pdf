@@ -11,7 +11,7 @@ python -B "$dir/page_budget.py" --assume-unembedded-space
 python -B "$dir/timing.py" 8
 ~~~
 
-source-results.txt 前四行是各構造的精確、拒絕及像素數，其餘是十頁的節點、參照、事件、位元組、深度、缺少來源的事件數、像素差上界，以及一般與追蹤讀取的中位微秒。controlled-timing.csv 有兩組，欄位為字形、版本、結果、總工作、建立加精化、最小、中位及最大微秒。timing.py 平行編譯，但每次只執行一個版本。
+source-results.txt 前四行是各構造的精確、拒絕及像素數，其餘是十頁的節點、參照、事件、位元組、深度、缺少來源的事件數、像素差上界，以及一般與追蹤讀取的中位微秒。controlled-timing.csv 有兩組，兩組的版本名稱意義不同。第一組的 base 是無分支捨入，branchy 是正式樹採用的分支捨入，pending 是無分支捨入加封口，both 是分支捨入加封口。第二組的 base 是當時的正式樹，pending 加上封口，select 改用比較選取乘法。封口併入候選後，現行 timing.py 的 base 已含封口，unsealed 才是停用封口的對照。兩組欄位為字形、版本、結果、總工作、建立加精化、最小、中位及最大微秒。timing.py 平行編譯，但每次只執行一個版本。
 
 後續輪次局部封口已併入測試限定候選，page_budget.py 的 --pending 等模式不再另外注入。下節與封口前後對照有關的檔案為歷史紀錄。
 
