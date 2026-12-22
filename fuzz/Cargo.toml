@@ -28,3 +28,10 @@ path = "fuzz_targets/decode_stream.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "render_font"
+path = "fuzz_targets/render_font.rs"
+test = false
+doc = false
+bench = false

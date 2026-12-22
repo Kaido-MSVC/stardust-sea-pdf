@@ -1,5 +1,18 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-22　[ADR-018](ADR-018.md)　字型指令、截面填色與候選入口，P3-3 NO-GO
+
+[輸入與測試日誌摘要](scripts/p3-review/outline/release.txt)。程式碼為提交 fc939fe。兩邊均以 Rust 1.85.0、Edition 2024 執行 cargo test --workspace --all-features --release --locked --offline。
+
+| 環境 | 結果 |
+|---|---|
+| Windows x64 MSVC | 247 通過，0 失敗，6 忽略。另跑實檔整頁、獨立真值、取消、候選命令列與正式 T09 |
+| Ubuntu 24.04.5 x86_64 | 既有離線 QEMU 快照，建置 13m 12s。247 通過，0 失敗，6 忽略。P3_PROBE_EXIT=0。未帶入私有 PDF，未跑實檔驗收 |
+| 品質 | 穩定版 fmt、全工作區全目標全功能 Clippy -D warnings 通過，vendor/jpeg-decoder 既有警告保留。cargo audit --no-fetch 以本機 1,673 筆通報核對 22 個套件，未報告漏洞，未更新資料庫。腳本通過 Ruff E4、E7、E9、F、S，測試 assert 除外 |
+| 模糊測試與 AddressSanitizer | Windows，各 60 秒。新目標 render_font 將任意指令包進合成字型後渲染，13,197 次。open_document 300,087 次。沒有當機、洩漏或逾時。Windows 不在 cargo-fuzz 官方支援範圍，時間也短，只作為開發期回歸 |
+
+Cargo.lock、依賴、MSRV 與工具鏈未變，沒有新增 unsafe。`fuzz/Cargo.lock` 是獨立 workspace，僅補上引擎既有的字型與圖片套件，版本與產品相同。一般防禦性檢視確認產品執行檔不含測試用環境變數，沒有新增網路或程序呼叫。未執行 Cloudflare 稽核模式。
+
 ## 2026-12-22　[ADR-014](ADR-014.md)、[ADR-016](ADR-016.md)、[ADR-017](ADR-017.md)　限定整合，P3-3 NO-GO
 
 [輸入與測試日誌摘要](scripts/p3-review/section/integrated-release.txt)。程式碼為提交 65827e0。兩邊均以 Rust 1.85.0、Edition 2024 執行 cargo test --workspace --all-features --release --locked --offline。

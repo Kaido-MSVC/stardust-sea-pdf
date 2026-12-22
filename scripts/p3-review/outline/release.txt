@@ -1,0 +1,31 @@
+cargo +1.85.0 test --workspace --all-features --release --locked --offline
+程式碼 fc939fe
+input.tar (112 files verified) sha256 4fdfdbf17a54f3b55861300100b35642b9b24d6b496dae13ddbcb83b149e1102
+Cargo.lock sha256 7968aa697823a20587928db85fabb39dffe1b61407a4314d6ae3b254c544e4fe
+target/ren37-win.log sha256 741e462fdbc8d00cda9c72681219081e868c5cccd99311615f3b76148360ff6e
+test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 154 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.98s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+target/ren37-ubuntu.log sha256 b9b0dc16fa7951ad3c7a6afcbb2f2561d58c104c3ed3d4b3ce0e5335e698265d
+test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 154 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 10.95s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+P3_PROBE_EXIT=0
+
+整頁取消（section/cancel.py）
+delay_ms=5 result=Cancelled return_us=413 live=0
+delay_ms=50 result=Cancelled return_us=470 live=0
+delay_ms=500 result=Cancelled return_us=703 live=0
+delay_ms=1500 result=Cancelled return_us=516 live=0
+delay_ms=3000 result=Cancelled return_us=560 live=0
+前一次執行最長 1123 us
+
+模糊測試（Windows，cargo-fuzz 0.13.2，nightly，AddressSanitizer，各 60 秒）
+render_font 13197 次，峰值 475 MB，沒有發現問題
+open_document 300087 次，峰值 433 MB，沒有發現問題
