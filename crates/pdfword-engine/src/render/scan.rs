@@ -9,6 +9,7 @@ use crate::syntax::object::cancelled;
 use crate::{Error, Result};
 
 use super::coverage::{self, Area, Rational as Q};
+use super::interval::Interval as I;
 
 pub(super) type Point = [Q; 2];
 
@@ -32,11 +33,61 @@ pub(super) struct Settings {
     pub(super) levels: usize,
     pub(super) work: usize,
     pub(super) sampling: Sampling,
+    /// 座標偏差造成的單格面積誤差上界。零表示座標就是真值。
+    pub(super) slack: f64,
+    /// 座標與真值在任一軸的最大偏差，供單格重新取界。
+    pub(super) drift: f64,
 }
 
 pub(super) struct Work<'a> {
     pub(super) left: usize,
     pub(super) cancel: &'a AtomicBool,
+    pub(super) doubts: Doubts,
+}
+
+/// 座標偏差可能改變 A8 的像素。數量超過上限時改為整個事件重算。
+#[derive(Clone, Copy, Default)]
+pub(super) struct Doubts {
+    cells: [Doubt; Self::MAX],
+    len: usize,
+}
+
+/// 未決像素，以及 binary64 幾何在該格的面積範圍。
+#[derive(Clone, Copy)]
+pub(super) struct Doubt {
+    pub(super) cell: [usize; 2],
+    pub(super) area: I,
+}
+
+impl Default for Doubt {
+    fn default() -> Self {
+        Self {
+            cell: [0; 2],
+            area: I::ZERO,
+        }
+    }
+}
+
+impl Doubts {
+    const MAX: usize = 16;
+
+    pub(super) fn push(&mut self, doubt: Doubt) -> Result<()> {
+        // 超過上限視為整個事件未決。
+        *self
+            .cells
+            .get_mut(self.len)
+            .ok_or(super::curve::UNDECIDED)? = doubt;
+        self.len += 1;
+        Ok(())
+    }
+
+    pub(super) fn cells(&self) -> &[Doubt] {
+        &self.cells[..self.len]
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 impl Work<'_> {
@@ -555,6 +606,10 @@ pub(super) fn runs(
         for &(end, delta) in cuts.iter() {
             work.pay(1)?;
             let alpha = sum.alpha()?;
+            work.pay(usize::from(settings.slack > 0.))?;
+            if !super::curve::confirmed(I::rational(sum), settings.slack)? {
+                return Err(super::curve::UNDECIDED);
+            }
             if alpha != 0 {
                 if output.len() == output.capacity() {
                     work.pay(output.len())?;
@@ -602,6 +657,7 @@ pub(super) fn masked<'a>(
     let mut work = Work {
         left: settings.work,
         cancel,
+        doubts: crate::render::scan::Doubts::default(),
     };
     masked_work(layers, settings, pool, &mut work)
 }
@@ -689,6 +745,7 @@ pub(super) fn triangles(
     let mut work = Work {
         left: settings.work,
         cancel,
+        doubts: crate::render::scan::Doubts::default(),
     };
     let mut stored = ManagedVec::new(pool);
     stored.reserve_total(triangles.len())?;
@@ -735,6 +792,8 @@ mod tests {
             width,
             height,
             sampling,
+            slack: 0.,
+            drift: 0.,
             edges: 64,
             levels: 64,
             work: 24_000,
@@ -762,6 +821,7 @@ mod tests {
                 &mut Work {
                     left: 196_608,
                     cancel: &cancel,
+                    doubts: crate::render::scan::Doubts::default(),
                 },
             )
             .expect("差分面積")
@@ -781,6 +841,7 @@ mod tests {
             let mut work = Work {
                 left: 196_608,
                 cancel: &cancel,
+                doubts: crate::render::scan::Doubts::default(),
             };
             let output = runs(
                 &layers,

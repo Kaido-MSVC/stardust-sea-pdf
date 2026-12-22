@@ -4,13 +4,15 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, ManagedVec};
-use crate::content::{ClipShape, Event, FillRule, Matrix, PathSegment, Scene};
+use crate::content::{ClipShape, Event, FillRule, Matrix, Path, PathSegment, Scene};
 use crate::syntax::object::cancelled;
 use crate::{Error, Result};
 
 use super::coverage::Rational as Q;
 use super::curve::{self, Cubic, Shape, Topology};
-use super::scan::{self, Layer, Point, Settings};
+use super::ring::{self, Outline};
+use super::scan::{self, Doubt, Doubts, Layer, Point, Settings};
+use super::source::{self, Meter, Owner, Precision, Source};
 use super::storage::push_charged;
 use super::stroke::Patch;
 
@@ -53,11 +55,31 @@ impl Contours {
 struct Build<'a> {
     map: Matrix,
     remaining: usize,
+    /// 目前為止裝置座標與真值的最大偏差。
+    drift: f64,
     pool: &'a Rc<BufferPool>,
     cancel: &'a AtomicBool,
 }
 
-impl Build<'_> {
+impl<'a> Build<'a> {
+    fn new(map: Matrix, target: &Target<'a>) -> Self {
+        Self {
+            map,
+            remaining: target.settings.work,
+            drift: 0.,
+            pool: target.pool,
+            cancel: target.cancel,
+        }
+    }
+
+    fn meter(&mut self) -> Meter<'_> {
+        Meter {
+            pool: self.pool,
+            cancel: self.cancel,
+            left: &mut self.remaining,
+        }
+    }
+
     fn tick(&mut self) -> Result<()> {
         cancelled(self.cancel)?;
         self.remaining = self.remaining.checked_sub(1).ok_or(Error::Limit)?;
@@ -69,13 +91,38 @@ impl Build<'_> {
         Ok([Q::from_f64(x)?, Q::from_f64(y)?])
     }
 
-    fn rect(&mut self, [l, b, r, t]: [f64; 4]) -> Result<Contours> {
+    fn rect(
+        &mut self,
+        [l, b, r, t]: [f64; 4],
+        source: Option<(Source<'_>, &Scene)>,
+    ) -> Result<Contours> {
         self.tick()?;
         if ![l, b, r, t].into_iter().all(f64::is_finite) {
             return Err(Error::InvalidGeometry);
         }
         let mut data = Contours::new(self.pool, FillRule::NonZero);
-        if l < r && b < t {
+        let corners = if let Some((source, scene)) = source {
+            // 空矩形也要量偏差，因為真值可能不是空的。
+            let used = [self.map.point([l, b])?, self.map.point([r, t])?];
+            let [first, last] = source.clip(scene, used, &mut self.meter())?;
+            self.drift = self.drift.max(first.drift).max(last.drift);
+            source
+                .precision
+                .eq(&Precision::Exact)
+                .then_some([first.point, last.point])
+        } else {
+            None
+        };
+        // 對角兩點在軸對齊映射下決定四個角。
+        if let Some([[x0, y0], [x1, y1]]) = corners {
+            if x0 != x1 && y0 != y1 {
+                data.points.reserve_total(4)?;
+                for point in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
+                    data.points.push(point)?;
+                }
+                data.range(0..4, self)?;
+            }
+        } else if l < r && b < t {
             data.points.reserve_total(4)?;
             for point in [[l, b], [r, b], [r, t], [l, t]] {
                 data.points.push(self.point(point)?)?;
@@ -85,17 +132,32 @@ impl Build<'_> {
         Ok(data)
     }
 
-    fn path(&mut self, pieces: &[PathSegment], rule: FillRule) -> Result<Contours> {
-        let mut result = Contours::new(self.pool, rule);
-        self.append(&mut result, pieces, Ok)?;
-        Ok(result)
-    }
-
+    /// 加入一條路徑。提供來源時記錄偏差，或改用精確座標。
     fn append(
         &mut self,
         result: &mut Contours,
         pieces: &[PathSegment],
-        mut to_page: impl FnMut([f64; 2]) -> Result<[f64; 2]>,
+        to_page: impl Fn([f64; 2]) -> Result<[f64; 2]>,
+        source: Option<(Source<'_>, &Scene, Owner)>,
+    ) -> Result<()> {
+        let Some((source, scene, owner)) = source else {
+            return self.trace(result, pieces, |build, p| build.point(to_page(p)?));
+        };
+        let mut track = source.track(scene, owner, &mut self.meter())?;
+        self.trace(result, pieces, |build, p| {
+            let used = build.map.point(to_page(p)?)?;
+            let placed = track.place(used, p, &mut build.meter())?;
+            build.drift = build.drift.max(placed.drift);
+            Ok(placed.point)
+        })?;
+        track.finish()
+    }
+
+    fn trace(
+        &mut self,
+        result: &mut Contours,
+        pieces: &[PathSegment],
+        mut place: impl FnMut(&mut Self, [f64; 2]) -> Result<Point>,
     ) -> Result<()> {
         let mut start_at = result.points.len();
         let mut origin = None;
@@ -105,7 +167,7 @@ impl Build<'_> {
                 PathSegment::Move(point) => {
                     result.range(start_at..result.points.len(), self)?;
                     start_at = result.points.len();
-                    let point = self.point(to_page(point)?)?;
+                    let point = place(self, point)?;
                     push_charged(&mut result.points, point, self.pool, &mut self.remaining)?;
                     origin = Some(point);
                 }
@@ -114,12 +176,8 @@ impl Build<'_> {
                     if start_at == result.points.len() {
                         push_charged(&mut result.points, start, self.pool, &mut self.remaining)?;
                     }
-                    push_charged(
-                        &mut result.points,
-                        self.point(to_page(point)?)?,
-                        self.pool,
-                        &mut self.remaining,
-                    )?;
+                    let point = place(self, point)?;
+                    push_charged(&mut result.points, point, self.pool, &mut self.remaining)?;
                 }
                 PathSegment::Close => {
                     origin.ok_or(Error::InvalidGeometry)?;
@@ -133,8 +191,8 @@ impl Build<'_> {
                     } else {
                         *result.points.last().ok_or(Error::InvalidGeometry)?
                     };
-                    let [a, b, end] = points.map(&mut to_page);
-                    let [a, b, end] = [self.point(a?)?, self.point(b?)?, self.point(end?)?];
+                    let [a, b, end] = points;
+                    let [a, b, end] = [place(self, a)?, place(self, b)?, place(self, end)?];
                     if start_at == result.points.len() {
                         push_charged(&mut result.points, origin, self.pool, &mut self.remaining)?;
                     }
@@ -163,6 +221,74 @@ impl Build<'_> {
 pub(super) struct Mask {
     pub(super) runs: ManagedVec<scan::Run>,
     pub(super) left: usize,
+    pub(super) proof: Proof,
+    /// 尚待以精確座標確認的像素。交付前必須清空。
+    pub(super) doubts: Doubts,
+}
+
+/// 遮罩的判定依據。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Proof {
+    /// 首次計算已足以確定每一格。
+    Direct,
+    /// 以精確座標重算後確定。
+    Rechecked,
+    /// 座標偏差可能改變 A8。此時沒有像素，不得繪製。
+    Undecided,
+}
+
+impl Mask {
+    /// 將單一像素改為 `alpha`，保持各列由左至右且互不重疊。
+    fn replace(&mut self, [x, y]: [usize; 2], alpha: u8, pool: &Rc<BufferPool>) -> Result<()> {
+        let covers = |run: &scan::Run| run.y == y && (run.start..run.end).contains(&x);
+        let current = self.runs.iter().find(|run| covers(run));
+        if current.map_or(0, |run| run.alpha) == alpha {
+            return Ok(());
+        }
+        let mut runs = ManagedVec::new(pool);
+        let mut cell = (alpha != 0).then_some(scan::Run {
+            y,
+            start: x,
+            end: x + 1,
+            alpha,
+        });
+        for &run in self.runs.iter() {
+            if covers(&run) {
+                let parts = [
+                    Some(scan::Run { end: x, ..run }),
+                    cell.take(),
+                    Some(scan::Run {
+                        start: x + 1,
+                        ..run
+                    }),
+                ];
+                for part in parts.into_iter().flatten().filter(|r| r.start < r.end) {
+                    push_charged(&mut runs, part, pool, &mut self.left)?;
+                }
+                continue;
+            }
+            if (run.y, run.start) > (y, x) {
+                if let Some(cell) = cell.take() {
+                    push_charged(&mut runs, cell, pool, &mut self.left)?;
+                }
+            }
+            push_charged(&mut runs, run, pool, &mut self.left)?;
+        }
+        if let Some(cell) = cell {
+            push_charged(&mut runs, cell, pool, &mut self.left)?;
+        }
+        self.runs = runs;
+        Ok(())
+    }
+
+    fn undecided(pool: &Rc<BufferPool>, left: usize) -> Self {
+        Self {
+            runs: ManagedVec::new(pool),
+            left,
+            proof: Proof::Undecided,
+            doubts: Doubts::default(),
+        }
+    }
 }
 
 fn sparse(
@@ -194,8 +320,12 @@ fn layered(
     let mut work = scan::Work {
         left: settings.work,
         cancel,
+        doubts: crate::render::scan::Doubts::default(),
     };
     work.pay(shapes.len())?;
+    if settings.slack > source::MAX_SLACK {
+        return Ok(Mask::undecided(pool, work.left));
+    }
     if shapes.iter().all(|s| s.curves.is_empty()) {
         let mut layers = ManagedVec::new(pool);
         layers.reserve_total(shapes.len())?;
@@ -208,50 +338,238 @@ fn layered(
                 return Ok(Mask {
                     runs,
                     left: work.left,
+                    proof: Proof::Direct,
+                    doubts: Doubts::default(),
                 });
+            }
+            Err(curve::UNDECIDED) if settings.slack > 0. => {
+                return Ok(Mask::undecided(pool, work.left));
             }
             Err(Error::Limit) if work.left != 0 => {}
             Err(error) => return Err(error),
         }
     }
-    let runs = curve::runs(shapes, topology, settings, pool, &mut work)?;
-    Ok(Mask {
-        runs,
-        left: work.left,
-    })
+    match curve::runs(shapes, topology, settings, pool, &mut work) {
+        Ok(runs) => {
+            // 先只計靠近該格的邊。仍未決才需要精確座標。
+            let mut doubts = Doubts::default();
+            for &doubt in std::mem::take(&mut work.doubts).cells() {
+                let slack = source::local_slack(shapes, settings.drift, doubt.cell, &mut work)?;
+                if !curve::confirmed(doubt.area, slack)? {
+                    doubts.push(doubt)?;
+                }
+            }
+            Ok(Mask {
+                runs,
+                left: work.left,
+                proof: Proof::Direct,
+                doubts,
+            })
+        }
+        Err(curve::UNDECIDED) if settings.slack > 0. => Ok(Mask::undecided(pool, work.left)),
+        // binary64 座標的分母較大，直邊可能無法精確掃描。原始數值通常較短，
+        // 還有餘額時改以精確座標再試一次。
+        Err(Error::Limit) if settings.slack > 0. && work.left != 0 => {
+            Ok(Mask::undecided(pool, work.left))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn path_mask(
     target: &Target<'_>,
     path: &[PathSegment],
     rule: FillRule,
-    to_page: impl FnMut([f64; 2]) -> Result<[f64; 2]>,
+    to_page: impl Fn([f64; 2]) -> Result<[f64; 2]> + Copy,
 ) -> Result<Mask> {
-    path_with(target, path, rule, to_page, sparse)
+    certified(target, |target, only| {
+        path_with(target, path, rule, to_page, framed(only.map(Cells::one)))
+    })
+}
+
+/// 只計算 `only` 指定的方塊。未指定時計算整個範圍。
+fn framed(
+    only: Option<Cells>,
+) -> impl FnOnce(&[Shape<'_>], Settings, &Rc<BufferPool>, &AtomicBool) -> Result<Mask> {
+    move |shapes, settings, pool, cancel| {
+        let Some(cells) = only else {
+            return sparse(shapes, settings, pool, cancel);
+        };
+        let corners = cells.corners()?;
+        let frame = [&corners[..]];
+        let mut all = ManagedVec::new(pool);
+        all.reserve_total(shapes.len() + 1)?;
+        all.extend_from_slice(shapes)?;
+        all.push(Shape {
+            layer: Layer {
+                contours: &frame,
+                rule: FillRule::NonZero,
+            },
+            curves: &[],
+        })?;
+        sparse(&all, settings, pool, cancel)
+    }
+}
+
+/// 首次計算未決的像素，改以精確座標重算。全程共用同一份工作量，且只重算一次。
+fn certified(
+    target: &Target<'_>,
+    make: impl Fn(&Target<'_>, Option<[usize; 2]>) -> Result<Mask>,
+) -> Result<Mask> {
+    let mut mask = make(target, None)?;
+    if mask.proof == Proof::Direct && mask.doubts.is_empty() {
+        return Ok(mask);
+    }
+    let source = target.source.ok_or(Error::InvalidGeometry)?;
+    let exact = |work: usize| Target {
+        settings: Settings {
+            work,
+            ..target.settings
+        },
+        source: Some(Source {
+            precision: Precision::Exact,
+            ..source
+        }),
+        ..*target
+    };
+    if mask.proof == Proof::Undecided {
+        mask = make(&exact(mask.left), None)?;
+        if mask.proof == Proof::Undecided || !mask.doubts.is_empty() {
+            return Ok(Mask::undecided(target.pool, mask.left));
+        }
+    }
+    let doubts = std::mem::take(&mut mask.doubts);
+    for &Doubt { cell, .. } in doubts.cells() {
+        let single = make(&exact(mask.left), Some(cell))?;
+        mask.left = single.left;
+        if single.proof == Proof::Undecided || !single.doubts.is_empty() {
+            return Ok(Mask::undecided(target.pool, mask.left));
+        }
+        let [x, y] = cell;
+        let byte = single
+            .runs
+            .iter()
+            .find(|run| run.y == y && (run.start..run.end).contains(&x))
+            .map_or(0, |run| run.alpha);
+        mask.replace(cell, byte, target.pool)?;
+    }
+    mask.proof = Proof::Rechecked;
+    Ok(mask)
+}
+
+/// 軸對齊閉合矩形的描邊。其他描邊回傳 `Unsupported`。
+pub(super) fn ring_mask(target: &Target<'_>, path: &Path) -> Result<Mask> {
+    certified(target, |target, only| {
+        let mut build = Build::new(target.map, target);
+        let sharp = ring_part(target, path, Outline::Square, only.map(Cells::one))?;
+        build.remaining = sharp.left;
+        let source = target.source.ok_or(Error::Unsupported)?;
+        if sharp.proof == Proof::Undecided || ring::is_sharp(source, path)? {
+            return Ok(sharp);
+        }
+        // 接角只影響角落方塊。其餘像素只有軸對齊的邊，由精確掃描決定，
+        // 避免恰在半階的直邊落入無法收斂的區間判定。
+        let extent = [target.settings.width, target.settings.height];
+        let mut boxes = ManagedVec::new(target.pool);
+        for corner in ring::corners(source, target.scene)? {
+            if let Some(cells) = Cells::around(&corner, extent)? {
+                insert(&mut boxes, cells, &mut build)?;
+            }
+        }
+        if let Some(cell) = only.map(Cells::one) {
+            if !boxes.iter().any(|other| other.overlaps(cell)) {
+                return Ok(Mask {
+                    left: build.remaining,
+                    ..sharp
+                });
+            }
+            boxes.truncate(0);
+            boxes.push(cell)?;
+        }
+        let mut runs = outside(&sharp.runs, &boxes, &mut build)?;
+        let mut doubts = sharp.doubts;
+        for &cells in &*boxes {
+            let target = Target {
+                settings: Settings {
+                    work: build.remaining,
+                    ..target.settings
+                },
+                ..*target
+            };
+            let part = ring_part(&target, path, Outline::Joined, Some(cells))?;
+            build.remaining = part.left;
+            if part.proof == Proof::Undecided {
+                return Ok(part);
+            }
+            for &run in part.runs.iter() {
+                push_charged(&mut runs, run, target.pool, &mut build.remaining)?;
+            }
+            for &doubt in part.doubts.cells() {
+                if doubts.push(doubt).is_err() {
+                    return Ok(Mask::undecided(target.pool, build.remaining));
+                }
+            }
+        }
+        Ok(Mask {
+            runs,
+            left: build.remaining,
+            proof: Proof::Direct,
+            doubts,
+        })
+    })
+}
+
+/// 在指定方塊內繪製矩形描邊的外框與內框。
+fn ring_part(
+    target: &Target<'_>,
+    path: &Path,
+    outline: Outline,
+    only: Option<Cells>,
+) -> Result<Mask> {
+    let source = target.source.ok_or(Error::Unsupported)?;
+    let mut build = Build::new(target.map, target);
+    let data = ring::build(source, target.scene, path, outline, &mut build.meter())?;
+    let (outer, inner) = data.points.split_at(data.outer);
+    let contours = [outer, inner];
+    let count = if inner.is_empty() { 1 } else { 2 };
+    mask_with(
+        framed(only),
+        &Target {
+            settings: Settings {
+                work: build.remaining,
+                ..target.settings
+            },
+            drift: data.drift,
+            ..*target
+        },
+        Shape {
+            layer: Layer {
+                contours: &contours[..count],
+                rule: FillRule::EvenOdd,
+            },
+            curves: &data.curves,
+        },
+    )
 }
 
 pub(super) fn path_with<T>(
     target: &Target<'_>,
     path: &[PathSegment],
     rule: FillRule,
-    to_page: impl FnMut([f64; 2]) -> Result<[f64; 2]>,
+    to_page: impl Fn([f64; 2]) -> Result<[f64; 2]>,
     rasterize: impl FnOnce(&[Shape<'_>], Settings, &Rc<BufferPool>, &AtomicBool) -> Result<T>,
 ) -> Result<T> {
     let Target {
-        map,
+        scene,
         settings,
         pool,
-        cancel,
+        source,
         ..
     } = *target;
-    let mut build = Build {
-        map,
-        remaining: settings.work,
-        pool,
-        cancel,
-    };
+    let mut build = Build::new(target.map, target);
     let mut path_data = Contours::new(pool, rule);
-    build.append(&mut path_data, path, to_page)?;
+    let source = source.map(|source| (source, scene, Owner::Event(source.event)));
+    build.append(&mut path_data, path, to_page, source)?;
     let mut contours = ManagedVec::new(pool);
     contours.reserve_total(path_data.ranges.len())?;
     for &(start, end) in path_data.ranges.iter() {
@@ -265,6 +583,7 @@ pub(super) fn path_with<T>(
                 work: build.remaining,
                 ..settings
             },
+            drift: build.drift,
             ..*target
         },
         Shape {
@@ -285,25 +604,23 @@ pub(super) struct Target<'a> {
     pub(super) settings: Settings,
     pub(super) pool: &'a Rc<BufferPool>,
     pub(super) cancel: &'a AtomicBool,
+    /// 原始數值來源。提供時，所有 A8 都必須在座標偏差下成立。
+    pub(super) source: Option<Source<'a>>,
+    /// 繪製輪廓的座標偏差，由建構輪廓的步驟填入。
+    pub(super) drift: f64,
 }
 
 /// 描邊各塊同向，非零繞數即為聯集。含曲邊扇形時改走曲邊掃描。
 pub(super) fn patch_mask(target: &Target<'_>, patches: &[Patch]) -> Result<Mask> {
-    let Target {
-        settings,
-        pool,
-        cancel,
-        ..
-    } = *target;
+    let Target { settings, pool, .. } = *target;
+    if target.source.is_some() {
+        // 三角化描邊的弦容許尚未計入 A8 判定。
+        return Err(Error::Unsupported);
+    }
     if patches.len().checked_mul(3).ok_or(Error::Limit)? > settings.edges {
         return Err(Error::Limit);
     }
-    let mut build = Build {
-        map: Matrix([1., 0., 0., 1., 0., 0.]),
-        remaining: settings.work,
-        pool,
-        cancel,
-    };
+    let mut build = Build::new(Matrix([1., 0., 0., 1., 0., 0.]), target);
     if patches
         .iter()
         .any(|patch| matches!(patch, Patch::Sector { .. }))
@@ -352,6 +669,13 @@ struct Cells {
 }
 
 impl Cells {
+    fn one([x, y]: [usize; 2]) -> Self {
+        Self {
+            lo: [x, y],
+            hi: [x + 1, y + 1],
+        }
+    }
+
     fn overlaps(self, other: Self) -> bool {
         (0..2).all(|i| self.lo[i] < other.hi[i] && other.lo[i] < self.hi[i])
     }
@@ -407,51 +731,48 @@ fn sector_cells(
         else {
             continue;
         };
-        let Some(mut cells) = Cells::around(&[center, a, b, c, d], extent)? else {
+        let Some(cells) = Cells::around(&[center, a, b, c, d], extent)? else {
             continue;
         };
-        let mut index = 0;
-        while index < boxes.len() {
-            build.tick()?;
-            if cells.overlaps(boxes[index]) {
-                cells = cells.join(boxes[index]);
-                let last = boxes.len() - 1;
-                boxes[index] = boxes[last];
-                boxes.truncate(last);
-                // 合併後的方塊可能碰到先前判為分離的方塊。
-                index = 0;
-            } else {
-                index += 1;
-            }
-        }
-        push_charged(&mut boxes, cells, build.pool, &mut build.remaining)?;
+        insert(&mut boxes, cells, build)?;
     }
     Ok(boxes)
 }
 
-/// 圓扇片只影響其外框碰到的像素，其餘像素由直邊塊的精確掃描決定，
-/// 避免恰在半階的直邊落入無法收斂的區間判定。
-fn sector_mask(target: &Target<'_>, patches: &[Patch], mut build: Build<'_>) -> Result<Mask> {
-    let pool = target.pool;
-    let extent = [target.settings.width, target.settings.height];
-    let boxes = sector_cells(patches, extent, &mut build)?;
-    let everywhere = Cells {
-        lo: [0; 2],
-        hi: extent,
-    };
-    let mut mask = cells_mask(target, patches, everywhere, Part::Straight, &mut build)?;
-    if boxes.is_empty() {
-        return Ok(mask);
+/// 加入方塊並合併重疊者，使所有方塊兩兩不重疊。
+fn insert(boxes: &mut ManagedVec<Cells>, mut cells: Cells, build: &mut Build<'_>) -> Result<()> {
+    let mut index = 0;
+    while index < boxes.len() {
+        build.tick()?;
+        if cells.overlaps(boxes[index]) {
+            cells = cells.join(boxes[index]);
+            let last = boxes.len() - 1;
+            boxes[index] = boxes[last];
+            boxes.truncate(last);
+            // 合併後的方塊可能碰到先前判為分離的方塊。
+            index = 0;
+        } else {
+            index += 1;
+        }
     }
-    build.remaining = mask.left;
+    push_charged(boxes, cells, build.pool, &mut build.remaining)
+}
+
+/// 移除方塊內的遮罩，其餘維持原順序。
+fn outside(
+    source: &[scan::Run],
+    boxes: &[Cells],
+    build: &mut Build<'_>,
+) -> Result<ManagedVec<scan::Run>> {
+    let pool = build.pool;
     let mut runs = ManagedVec::new(pool);
-    for run in mask.runs.iter() {
+    for run in source {
         // 從左到右扣除各方塊。方塊互斥，故每次只需找下一個左緣。
         let mut start = run.start;
         while start < run.end {
             let mut end = run.end;
             let mut resume = run.end;
-            for cells in boxes.iter() {
+            for cells in boxes {
                 build.tick()?;
                 let [left, right] = [cells.lo[0], cells.hi[0]];
                 if !(cells.lo[1]..cells.hi[1]).contains(&run.y) || right <= start {
@@ -469,6 +790,25 @@ fn sector_mask(target: &Target<'_>, patches: &[Patch], mut build: Build<'_>) -> 
             start = resume;
         }
     }
+    Ok(runs)
+}
+
+/// 圓扇片只影響其外框碰到的像素，其餘像素由直邊塊的精確掃描決定，
+/// 避免恰在半階的直邊落入無法收斂的區間判定。
+fn sector_mask(target: &Target<'_>, patches: &[Patch], mut build: Build<'_>) -> Result<Mask> {
+    let pool = target.pool;
+    let extent = [target.settings.width, target.settings.height];
+    let boxes = sector_cells(patches, extent, &mut build)?;
+    let everywhere = Cells {
+        lo: [0; 2],
+        hi: extent,
+    };
+    let mut mask = cells_mask(target, patches, everywhere, Part::Straight, &mut build)?;
+    if boxes.is_empty() {
+        return Ok(mask);
+    }
+    build.remaining = mask.left;
+    let mut runs = outside(&mask.runs, &boxes, &mut build)?;
     for &cells in boxes.iter() {
         let part = cells_mask(target, patches, cells, Part::All, &mut build)?;
         build.remaining = part.left;
@@ -623,6 +963,8 @@ pub(super) fn mask(
             settings,
             pool,
             cancel,
+            source: None,
+            drift: 0.,
         },
         Shape {
             layer: paint,
@@ -649,13 +991,11 @@ fn mask_with<T>(
         mut settings,
         pool,
         cancel,
+        source,
+        drift,
     } = *target;
-    let mut build = Build {
-        map,
-        remaining: settings.work,
-        pool,
-        cancel,
-    };
+    let mut build = Build::new(map, target);
+    build.drift = drift;
     let mut owned = ManagedVec::new(pool);
     // 父狀態最多 256 層，預先以小型固定索引表記錄鏈結。
     let mut chain = [0usize; 256];
@@ -676,12 +1016,17 @@ fn mask_with<T>(
         .ok_or(Error::Limit)?;
     owned.reserve_total(count)?;
     if let Some(bounds) = clip.rect {
-        owned.push(build.rect(bounds)?)?;
+        owned.push(build.rect(bounds, source.map(|source| (source, scene)))?)?;
     }
     for &id in chain[..len].iter().rev() {
         build.tick()?;
         match &scene.clips[id].shape {
-            ClipShape::Path(path) => owned.push(build.path(path.segments(), path.fill_rule)?)?,
+            ClipShape::Path(path) => {
+                let mut data = Contours::new(pool, path.fill_rule);
+                let source = source.map(|source| (source, scene, Owner::Clip(id)));
+                build.append(&mut data, path.segments(), Ok, source)?;
+                owned.push(data)?;
+            }
             ClipShape::Text(clip) => {
                 let mut glyphs = Contours::new(pool, FillRule::NonZero);
                 for &index in clip.glyph_events() {
@@ -690,9 +1035,9 @@ fn mask_with<T>(
                         return Err(Error::InvalidGeometry);
                     };
                     let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
-                    build.append(&mut glyphs, outline.segments(), |p| {
-                        text.glyph_transform.point(p)
-                    })?;
+                    let source = source.map(|source| (source, scene, Owner::Event(index)));
+                    let to_page = |p| text.glyph_transform.point(p);
+                    build.append(&mut glyphs, outline.segments(), to_page, source)?;
                 }
                 owned.push(glyphs)?;
             }
@@ -723,6 +1068,11 @@ fn mask_with<T>(
             curves: &item.curves,
         })?;
     }
+    // 矩形裁切在 binary64 下可能是空的，因此另計四條邊。
+    let extra = if clip.rect.is_some() { 4 } else { 0 };
+    let drift = build.drift;
+    settings.slack = source::slack(&shapes, drift, extra, settings.height, &mut build.meter())?;
+    settings.drift = drift;
     settings.work = build.remaining;
     rasterize(&shapes, settings, pool, cancel)
 }
@@ -738,6 +1088,7 @@ pub(super) fn raster(
         let mut work = scan::Work {
             left: settings.work,
             cancel,
+            doubts: crate::render::scan::Doubts::default(),
         };
         let mut layers = ManagedVec::new(pool);
         layers.reserve_total(shapes.len())?;
@@ -858,6 +1209,8 @@ mod tests {
             levels: 16,
             work: 4096,
             sampling: Sampling::Area,
+            slack: 0.,
+            drift: 0.,
         };
         let result =
             mask(&scene, clip, paint, map, settings, &pool, &cancel).expect("Scene 裁切鏈");
@@ -876,6 +1229,8 @@ mod tests {
             },
             pool: &pool,
             cancel: &cancel,
+            source: None,
+            drift: 0.,
         };
         let local = super::path_with(
             &target,
@@ -956,6 +1311,8 @@ mod tests {
             levels: 16,
             work: 4096,
             sampling: Sampling::Area,
+            slack: 0.,
+            drift: 0.,
         };
         for (layers, expected) in [
             (&[shape(&paint), shape(&a), shape(&a)][..], 128),
@@ -966,5 +1323,48 @@ mod tests {
             drop(result);
             assert_eq!(pool.usage().live, 0);
         }
+    }
+
+    #[test]
+    fn replacing_one_pixel_keeps_runs_ordered() {
+        let pool = BufferPool::new(1 << 16);
+        let run = |y, start, end, alpha| scan::Run {
+            y,
+            start,
+            end,
+            alpha,
+        };
+        for (cell, alpha, expected) in [
+            (
+                [3, 1],
+                9,
+                vec![run(0, 2, 5, 7), run(1, 3, 4, 9), run(2, 0, 2, 7)],
+            ),
+            (
+                [3, 0],
+                9,
+                vec![
+                    run(0, 2, 3, 7),
+                    run(0, 3, 4, 9),
+                    run(0, 4, 5, 7),
+                    run(2, 0, 2, 7),
+                ],
+            ),
+            ([0, 2], 0, vec![run(0, 2, 5, 7), run(2, 1, 2, 7)]),
+            (
+                [5, 2],
+                1,
+                vec![run(0, 2, 5, 7), run(2, 0, 2, 7), run(2, 5, 6, 1)],
+            ),
+            ([4, 0], 7, vec![run(0, 2, 5, 7), run(2, 0, 2, 7)]),
+            ([9, 9], 0, vec![run(0, 2, 5, 7), run(2, 0, 2, 7)]),
+        ] {
+            let mut mask = super::Mask::undecided(&pool, 100);
+            mask.runs.push(run(0, 2, 5, 7)).unwrap();
+            mask.runs.push(run(2, 0, 2, 7)).unwrap();
+            mask.replace(cell, alpha, &pool).unwrap();
+            assert_eq!(&*mask.runs, expected.as_slice(), "{cell:?}");
+        }
+        assert_eq!(pool.usage().live, 0);
     }
 }

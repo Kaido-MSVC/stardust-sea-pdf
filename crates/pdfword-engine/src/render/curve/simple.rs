@@ -540,15 +540,15 @@ pub(super) fn render(
         if std::env::var_os("P3_OFFSET_DIR").is_some() {
             print!("pieces={} before_area={} ", pieces.len(), work.left);
         }
-        return indexed::paint(&pieces, bounds, clip, output, pool, work);
+        return indexed::paint(&pieces, bounds, (clip, limits.slack), output, pool, work);
     }
-    paint(&pieces, bounds, clip, output, work)
+    paint(&pieces, bounds, (clip, limits.slack), output, work)
 }
 
 fn paint(
     pieces: &[Piece],
     bounds: Rect,
-    clip: Window,
+    (clip, slack): (Window, f64),
     output: &mut super::Surface,
     work: &mut Work<'_>,
 ) -> Result<bool> {
@@ -632,7 +632,7 @@ fn paint(
                 if output.indexed && value.hi - value.lo > 1. / 4096. {
                     continue;
                 }
-                byte = alpha(value, 0.)?;
+                byte = alpha(value, slack, [x, y], work)?;
                 if byte.is_some() {
                     break;
                 }

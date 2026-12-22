@@ -642,7 +642,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         invocation: u32,
         kind: StreamKind,
     ) -> Result<()> {
-        let mut meter = Meter::new(self.cancel, 64);
+        let mut meter = Meter::new(self.cancel, 64).retaining(&self.resolver.pool());
         let mut parser = Parser::new(data, 0, &mut meter).without_references();
         let mut frame = Frame {
             graphics,

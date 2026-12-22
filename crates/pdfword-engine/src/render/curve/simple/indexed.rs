@@ -128,7 +128,7 @@ fn row_piece(
 pub(super) fn paint(
     pieces: &[Piece],
     bounds: Rect,
-    clip: Window,
+    (clip, slack): (Window, f64),
     output: &mut Surface,
     pool: &Rc<BufferPool>,
     work: &mut Work<'_>,
@@ -188,7 +188,7 @@ pub(super) fn paint(
                 && interior[1].contains(&y)
                 && value.hi - value.lo <= 1. / 4096.
             {
-                alpha(value, 0.)?
+                alpha(value, slack, [cols.start + x, y], work)?
             } else {
                 None
             };
@@ -202,12 +202,11 @@ pub(super) fn paint(
                     lo: [unit(col)?, unit(y)?],
                     hi: [unit(col + 1)?, unit(y + 1)?],
                 };
-                if !super::paint(pieces, cell, clip, output, work)? {
+                if !super::paint(pieces, cell, (clip, slack), output, work)? {
                     if !interior[0].contains(&col) || !interior[1].contains(&y) {
                         return Ok(false);
                     }
-                    let Some(byte) = centered(pieces, [coordinate(col)?, coordinate(y)?], work)?
-                    else {
+                    let Some(byte) = centered(pieces, [col, y], slack, work)? else {
                         return Ok(false);
                     };
                     output.put(col, y, byte)?;
@@ -222,7 +221,13 @@ pub(super) fn paint(
 
 // 閉合邊界上 ∮dF(y)=0。把每個橫帶的常數斜率從 x 扣掉，
 // 讓交會處的未知權重只需支付局部水平殘差乘垂直總變差。
-fn centered(pieces: &[Piece], origin: Control, work: &mut Work<'_>) -> Result<Option<u8>> {
+fn centered(
+    pieces: &[Piece],
+    cell: [usize; 2],
+    slack: f64,
+    work: &mut Work<'_>,
+) -> Result<Option<u8>> {
+    let origin = [coordinate(cell[0])?, coordinate(cell[1])?];
     let mut slope = [0.; 8];
     let band = |y: f64| (1..8).take_while(|i| y >= f64::from(*i) / 8.).count();
     let local = |piece: &Piece| {
@@ -286,7 +291,7 @@ fn centered(pieces: &[Piece], origin: Control, work: &mut Work<'_>) -> Result<Op
     if value.hi - value.lo > 1. / 4096. {
         return Ok(None);
     }
-    alpha(value, 0.)
+    alpha(value, slack, cell, work)
 }
 
 #[test]
@@ -296,6 +301,7 @@ fn closed_boundary_handles_uncertain_vertical_piece() {
     let mut work = Work {
         left: 1024,
         cancel: &cancel,
+        doubts: crate::render::scan::Doubts::default(),
     };
     let edge = |x: f64, a: f64, b: f64, weight| {
         let point = |y| [I::at(x), I::at(y)];
@@ -311,14 +317,11 @@ fn closed_boundary_handles_uncertain_vertical_piece() {
         edge(0.375, 0.3, 0.35, None),
         edge(0.375, 0.35, 1., Some(1)),
     ];
-    assert_eq!(centered(&pieces, [I::ZERO; 2], &mut work), Ok(Some(96)));
+    assert_eq!(centered(&pieces, [0; 2], 0., &mut work), Ok(Some(96)));
     // 跨帶時須保留未決面積，不可沿用首帶的斜率。
     pieces[2] = edge(0.375, 0.3, 0.45, None);
     pieces[3] = edge(0.375, 0.45, 1., Some(1));
-    assert_eq!(centered(&pieces, [I::ZERO; 2], &mut work), Ok(None));
+    assert_eq!(centered(&pieces, [0; 2], 0., &mut work), Ok(None));
     work.left = 1;
-    assert_eq!(
-        centered(&pieces, [I::ZERO; 2], &mut work),
-        Err(Error::Limit)
-    );
+    assert_eq!(centered(&pieces, [0; 2], 0., &mut work), Err(Error::Limit));
 }

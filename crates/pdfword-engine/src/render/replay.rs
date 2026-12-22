@@ -8,9 +8,10 @@ use crate::syntax::object::cancelled;
 use crate::{Error, Geometry, Result, Rotation};
 
 use super::blend::{self, Premul};
-use super::clip::{self, Clip, Target};
+use super::clip::{self, Clip, Proof, Target};
 use super::coverage::Rational as Q;
 use super::sample::{Sampler, Transform};
+use super::source::{Precision, Source};
 use super::stroke::section;
 use super::{path, scan, stroke};
 
@@ -31,6 +32,8 @@ pub(crate) struct Canvas {
     width: usize,
     /// 以無墨色替代、沒有原始輪廓的文字事件數。
     pub(crate) substitutions: usize,
+    /// 以精確座標重算後才確定的遮罩數。
+    pub(crate) rechecks: usize,
     #[cfg(test)]
     pub(crate) cost: Charges,
 }
@@ -125,7 +128,7 @@ impl Replay<'_> {
         Ok(())
     }
 
-    fn target(&self, clip: Clip, work: usize) -> Target<'_> {
+    fn target(&self, index: usize, clip: Clip, work: usize) -> Target<'_> {
         Target {
             scene: self.scene,
             clip,
@@ -137,9 +140,13 @@ impl Replay<'_> {
                 levels: self.settings.levels,
                 work,
                 sampling: scan::Sampling::Area,
+                slack: 0.,
+                drift: 0.,
             },
             pool: self.pool,
             cancel: self.cancel,
+            source: self.source(index),
+            drift: 0.,
         }
     }
 
@@ -215,6 +222,11 @@ impl Replay<'_> {
         alpha: f64,
         mode: BlendMode,
     ) -> Result<()> {
+        match mask.proof {
+            Proof::Direct => {}
+            Proof::Rechecked => self.canvas.rechecks += 1,
+            Proof::Undecided => return Err(Error::Unsupported),
+        }
         let color = Premul::straight([Q::from_f64(r)?, Q::from_f64(g)?, Q::from_f64(b)?, Q::ONE])?;
         self.apply(mask, alpha, mode, SourceKind::Solid, |_, _| Ok(color))
     }
@@ -279,12 +291,17 @@ impl Replay<'_> {
 
     /// 合格的 mode 2 描邊改走截面聯集。`budget` 是已預留的填色餘額，
     /// 不合格時回傳扣除判定成本後的餘額，由原流程接續。
-    fn section(&mut self, text: &Text, budget: usize) -> Result<Option<usize>> {
+    fn section(&mut self, index: usize, text: &Text, budget: usize) -> Result<Option<usize>> {
         let Some(outline) = text.outline.as_ref() else {
             return Err(Error::Unsupported);
         };
         let dims = [self.settings.width, self.settings.height];
-        let (job, left) = section::qualify(text, self.map, dims, self.cancel, budget)?;
+        let strokes = match self.source(index) {
+            Some(source) => Some(source.strokes(self.scene)?),
+            None => None,
+        };
+        let (job, left) =
+            section::qualify(text, self.map, dims, self.cancel, budget, strokes.as_ref())?;
         let Some(job) = job else {
             return Ok(Some(left));
         };
@@ -303,6 +320,16 @@ impl Replay<'_> {
         Ok(None)
     }
 
+    /// 三角化描邊與影像取樣尚未把座標偏差納入 A8 判定。
+    /// 提供原始數值來源時明確拒絕，不混用 binary64 結果。
+    fn binary_only(&self) -> Result<()> {
+        if self.numeric.is_some() {
+            Err(Error::Unsupported)
+        } else {
+            Ok(())
+        }
+    }
+
     /// 未嵌入空白沒有墨色，文字位移已在 Scene 結算。逐件計數供回報。
     fn substituted(&mut self, text: &Text) -> bool {
         let blank = text.outline.is_none() && text.synthetic_blank.is_some();
@@ -310,18 +337,20 @@ impl Replay<'_> {
         blank
     }
 
+    /// 軸對齊矩形與平端直線可直接由原始數值取得精確 A8。
+    /// 不在此範圍時回傳餘額，由一般流程以同一份額度接續。
     fn numeric_path(
         &mut self,
         trace: &super::numeric::Trace,
         index: usize,
         path: &crate::content::Path,
-    ) -> Result<()> {
+    ) -> Result<Option<usize>> {
         let (color, alpha) = match (path.fill, path.stroke) {
             (Some((color, _)), None) => (color, path.fill_alpha),
             (None, Some(color)) => (color, path.stroke_alpha),
-            _ => return Err(Error::Unsupported),
+            _ => return Ok(Some(self.settings.per_paint)),
         };
-        let budget = self.reserve(self.settings.per_paint)?;
+        let mut left = self.reserve(self.settings.per_paint)?;
         let mask = super::decimal::mask(
             trace,
             self.scene,
@@ -329,10 +358,30 @@ impl Replay<'_> {
             [self.settings.width, self.settings.height],
             self.pool,
             self.cancel,
-            budget,
-        )?;
-        self.settle(mask.left)?;
-        self.color(&mask, color, alpha, path.blend_mode)
+            &mut left,
+        );
+        match mask {
+            Ok(mask) => {
+                self.settle(mask.left)?;
+                self.color(&mask, color, alpha, path.blend_mode)?;
+                Ok(None)
+            }
+            Err(Error::Unsupported) => {
+                self.settle(left)?;
+                Ok(Some(left))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 提供原始數值來源時，每個 A8 都必須涵蓋座標偏差。
+    fn source(&self, index: usize) -> Option<Source<'_>> {
+        self.numeric.map(|trace| Source {
+            trace,
+            event: index,
+            dims: [self.settings.width, self.settings.height],
+            precision: Precision::Enclosed,
+        })
     }
 
     fn event(&mut self, index: usize, event: &Event) -> Result<()> {
@@ -341,21 +390,47 @@ impl Replay<'_> {
         {
             self.canvas.cost.events += 1;
         }
-        if let Some(trace) = self.numeric {
-            // 其他事件尚無原始數值至像素的證明，不混用 binary64 結果。
-            // 隱形文字及 Type 3 字碼本身不著色，後者的圖形由後續路徑事件繪製。
-            return match event {
-                Event::Path(path) => self.numeric_path(trace, index, path),
-                Event::Text(text) if text.char_proc || text.mode == 3 || self.substituted(text) => {
-                    Ok(())
-                }
-                _ => Err(Error::Unsupported),
+        let mut budget = self.settings.per_paint;
+        if let (Some(trace), Event::Path(path)) = (self.numeric, event) {
+            let Some(left) = self.numeric_path(trace, index, path)? else {
+                return Ok(());
             };
+            budget = left;
         }
-        self.dispatch(event)
+        self.dispatch(index, event, budget)
     }
 
-    fn dispatch(&mut self, event: &Event) -> Result<()> {
+    fn path_stroke(
+        &mut self,
+        index: usize,
+        path: &crate::content::Path,
+        clip: Clip,
+        budget: usize,
+    ) -> Result<()> {
+        let color = path.stroke.ok_or(Error::InvalidGeometry)?;
+        let budget = self.reserve(budget)?;
+        if self.numeric.is_some() {
+            let mask = clip::ring_mask(&self.target(index, clip, budget), path)?;
+            self.settle(mask.left)?;
+            return self.color(&mask, color, path.stroke_alpha, path.blend_mode);
+        }
+        let part = budget / 5;
+        let (patches, used) = stroke::scene::vector(
+            path,
+            self.map,
+            self.stroke_settings(part),
+            self.pool,
+            self.cancel,
+        )?;
+        let mask = clip::patch_mask(
+            &self.target(index, clip, budget.checked_sub(used).ok_or(Error::Limit)?),
+            &patches,
+        )?;
+        self.settle(mask.left)?;
+        self.color(&mask, color, path.stroke_alpha, path.blend_mode)
+    }
+
+    fn dispatch(&mut self, index: usize, event: &Event, mut budget: usize) -> Result<()> {
         match event {
             // TextClip 僅往後影響裁切，後續事件的 clip_id 已保存生效時間。
             Event::TextClip(_) => Ok(()),
@@ -364,32 +439,20 @@ impl Replay<'_> {
                     rect: path.clip,
                     node: path.clip_id,
                 };
-                let mut budget = self.settings.per_paint;
                 if let Some((color, rule)) = path.fill {
                     budget = self.reserve(budget)?;
-                    let mask =
-                        clip::path_mask(&self.target(clip, budget), &path.segments, rule, Ok)?;
+                    let mask = clip::path_mask(
+                        &self.target(index, clip, budget),
+                        &path.segments,
+                        rule,
+                        Ok,
+                    )?;
                     budget = mask.left;
                     self.settle(budget)?;
                     self.color(&mask, color, path.fill_alpha, path.blend_mode)?;
                 }
-                if let Some(color) = path.stroke {
-                    budget = self.reserve(budget)?;
-                    let part = budget / 5;
-                    let (patches, used) = stroke::scene::vector(
-                        path,
-                        self.map,
-                        self.stroke_settings(part),
-                        self.pool,
-                        self.cancel,
-                    )?;
-                    let mask = clip::patch_mask(
-                        &self.target(clip, budget.checked_sub(used).ok_or(Error::Limit)?),
-                        &patches,
-                    )?;
-                    budget = mask.left;
-                    self.settle(budget)?;
-                    self.color(&mask, color, path.stroke_alpha, path.blend_mode)?;
+                if path.stroke.is_some() {
+                    return self.path_stroke(index, path, clip, budget);
                 }
                 Ok(())
             }
@@ -410,11 +473,10 @@ impl Replay<'_> {
                     rect: text.clip,
                     node: text.clip_id,
                 };
-                let mut budget = self.settings.per_paint;
                 if matches!(text.mode, 0 | 2 | 4 | 6) {
                     budget = self.reserve(budget)?;
                     let mask = clip::path_mask(
-                        &self.target(clip, budget),
+                        &self.target(index, clip, budget),
                         outline.segments(),
                         FillRule::NonZero,
                         |p| text.glyph_transform.point(p),
@@ -429,10 +491,11 @@ impl Replay<'_> {
                 }
                 if matches!(text.mode, 1 | 2 | 5 | 6) {
                     budget = self.reserve(budget)?;
-                    let Some(left) = self.section(text, budget)? else {
+                    let Some(left) = self.section(index, text, budget)? else {
                         return Ok(());
                     };
                     budget = left;
+                    self.binary_only()?;
                     let part = budget / 5;
                     let (patches, used) = stroke::scene::glyph(
                         text,
@@ -442,7 +505,7 @@ impl Replay<'_> {
                         self.cancel,
                     )?;
                     let mask = clip::patch_mask(
-                        &self.target(clip, budget.checked_sub(used).ok_or(Error::Limit)?),
+                        &self.target(index, clip, budget.checked_sub(used).ok_or(Error::Limit)?),
                         &patches,
                     )?;
                     budget = mask.left;
@@ -451,11 +514,14 @@ impl Replay<'_> {
                 }
                 Ok(())
             }
-            Event::Image(placement) => self.image(placement),
+            Event::Image(placement) => {
+                self.binary_only()?;
+                self.image(index, placement)
+            }
         }
     }
 
-    fn image(&mut self, placement: &crate::image::Placement) -> Result<()> {
+    fn image(&mut self, index: usize, placement: &crate::image::Placement) -> Result<()> {
         let budget = self.reserve(self.settings.per_paint)?;
         let sampler = Sampler::placement(placement, Transform::new(self.map)?, self.cancel)?;
         let [a, b, c, d] = placement.corners;
@@ -470,7 +536,12 @@ impl Replay<'_> {
             rect: placement.clip,
             node: placement.clip_id,
         };
-        let mask = clip::path_mask(&self.target(clip, budget), &geometry, FillRule::NonZero, Ok)?;
+        let mask = clip::path_mask(
+            &self.target(index, clip, budget),
+            &geometry,
+            FillRule::NonZero,
+            Ok,
+        )?;
         self.settle(mask.left)?;
         self.apply(
             &mask,
@@ -656,9 +727,13 @@ fn glyph_target<'a>(
             levels: settings.levels,
             work: settings.per_paint,
             sampling: scan::Sampling::Area,
+            slack: 0.,
+            drift: 0.,
         },
         pool,
         cancel,
+        source: None,
+        drift: 0.,
     };
     Ok((target, text))
 }
@@ -682,12 +757,13 @@ pub(crate) fn page_with_failure(
 
 #[cfg(test)]
 pub(crate) fn green_event(
-    scene: &Scene,
+    input: &super::decimal::RenderScene,
     index: usize,
     settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) {
+    let (scene, source) = input.parts();
     let (target, text) = glyph_target(scene, index, settings, pool, cancel).expect("字形");
     if std::env::var_os("P3_SECTION").is_none() {
         return stroke::scene::offset_probe::green::measure(
@@ -700,7 +776,7 @@ pub(crate) fn green_event(
         );
     }
     let started = std::time::Instant::now();
-    let canvas = run_page(scene, None, settings, pool, cancel, Some(index)).expect("指定事件");
+    let canvas = run_page(scene, source, settings, pool, cancel, Some(index)).expect("指定事件");
     println!(
         "event={index} size={}x{} cost={:?} us={}",
         settings.width,
@@ -715,19 +791,17 @@ pub(crate) fn render_scene(
     settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
-) -> Result<Canvas> {
+) -> std::result::Result<Canvas, Failure> {
     let (scene, source) = input.parts();
-    let source = source.ok_or(Error::Limit)?;
     run_page(
         scene,
-        Some(source),
+        Some(source.ok_or(Error::Limit)?),
         settings,
         pool,
         cancel,
         #[cfg(test)]
         None,
     )
-    .map_err(|failure| failure.code)
 }
 
 fn run_page(
@@ -778,6 +852,7 @@ fn run_page(
             pixels,
             width: settings.width,
             substitutions: 0,
+            rechecks: 0,
             #[cfg(test)]
             cost: Charges {
                 init: count + settings.width,

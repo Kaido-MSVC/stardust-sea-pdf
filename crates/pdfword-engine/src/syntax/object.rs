@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::is_pdf_whitespace;
 use super::number::{Decimal, Number};
+use crate::buffers::{BufferPool, Lease};
 use crate::{Error, Result};
 
 const MAX_TOKENS: usize = 1_000_000;
@@ -28,12 +29,32 @@ pub(crate) enum Value {
     Int(i64),
     Real(Number),
     /// 位數較多、無法由 binary64 還原來源的實數。
-    Long(Rc<(f64, Decimal)>),
+    Long(Rc<Long>),
     Name(Vec<u8>),
     Bytes(Vec<u8>),
     Array(Vec<Value>),
     Dict(Rc<Dict>),
     Ref(ObjectRef),
+}
+
+/// 較長的實數及其原始十進位值。記憶體計入文件池，最後一份參照釋放時歸還。
+#[derive(Debug)]
+pub(crate) struct Long {
+    value: f64,
+    exact: Decimal,
+    _lease: Lease,
+}
+
+impl Long {
+    /// 配置前先預留，含 `Rc` 的兩個計數。
+    fn new(value: f64, exact: Decimal, pool: &Rc<BufferPool>) -> Result<Rc<Self>> {
+        let lease = Lease::reserve(pool, size_of::<Self>() + 2 * size_of::<usize>())?;
+        Ok(Rc::new(Self {
+            value,
+            exact,
+            _lease: lease,
+        }))
+    }
 }
 
 impl Value {
@@ -91,7 +112,7 @@ impl Value {
     pub(crate) fn number(&self) -> Result<f64> {
         match self {
             Self::Real(n) => Ok(n.value()),
-            Self::Long(long) => Ok(long.0),
+            Self::Long(long) => Ok(long.value),
             Self::Int(n) => Ok(*n as f64),
             _ => Err(Error::Malformed),
         }
@@ -101,7 +122,7 @@ impl Value {
     pub(crate) fn decimal(&self) -> Option<Decimal> {
         match self {
             Self::Real(n) => n.decimal(),
-            Self::Long(long) => Some(long.1),
+            Self::Long(long) => Some(long.exact),
             Self::Int(n) => Some(Decimal {
                 coefficient: i128::from(*n),
                 scale: 0,
@@ -149,6 +170,8 @@ pub(crate) struct Meter<'a> {
     bytes: usize,
     tokens: usize,
     depth: usize,
+    /// 長實數來源計入的文件池。沒有時不保留來源。
+    pool: Option<Rc<BufferPool>>,
 }
 
 impl<'a> Meter<'a> {
@@ -158,7 +181,14 @@ impl<'a> Meter<'a> {
             bytes: 0,
             tokens: 0,
             depth: depth.min(64),
+            pool: None,
         }
+    }
+
+    /// 保留長實數的原始十進位值，記憶體計入 `pool`。
+    pub(crate) fn retaining(mut self, pool: &Rc<BufferPool>) -> Self {
+        self.pool = Some(Rc::clone(pool));
+        self
     }
 
     fn consume(&mut self, count: usize) -> Result<()> {
@@ -360,7 +390,14 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
             let exact = Decimal::parse(word);
             let number = Number::new(value, exact);
             return Ok(match exact {
-                Some(exact) if !number.is_complete() => Value::Long(Rc::new((value, exact))),
+                // 沒有文件池或額度不足時不保留來源。值仍正確，
+                // 需要原始十進位的流程會因缺少來源而明確拒絕。
+                Some(exact) if !number.is_complete() => self
+                    .meter
+                    .pool
+                    .as_ref()
+                    .and_then(|pool| Long::new(value, exact, pool).ok())
+                    .map_or(Value::Real(number), Value::Long),
                 _ => Value::Real(number),
             });
         }
@@ -665,5 +702,44 @@ mod tests {
             Parser::new(b"[[[0]]]", 0, &mut meter).value(),
             Err(Error::Limit)
         ));
+    }
+
+    #[test]
+    fn long_decimals_are_charged_until_the_last_reference() {
+        let cancel = AtomicBool::new(false);
+        let each = size_of::<super::Long>() + 2 * size_of::<usize>();
+        let pool = BufferPool::new(2 * each);
+        let mut meter = Meter::new(&cancel, 8).retaining(&pool);
+        let parse = |text: &[u8], meter: &mut Meter<'_>| {
+            Parser::new(text, 0, meter).value().expect("實數陣列")
+        };
+        // 短實數不需要額外配置。
+        drop(parse(b"[.5 1.25 3]", &mut meter));
+        assert_eq!(pool.usage().peak, 0);
+
+        let value = parse(
+            b"[.12345678901234567 .5 .22345678901234567 .32345678901234567]",
+            &mut meter,
+        );
+        assert_eq!(pool.usage().live, 2 * each);
+        let items = value.array().expect("陣列");
+        // 額度用完後仍有正確的 binary64 值，但沒有原始十進位來源。
+        let kept = items.iter().map(|item| item.decimal().is_some());
+        assert!(kept.eq([true, true, true, false]));
+        assert_eq!(items[3].number(), Ok(0.323_456_789_012_345_67));
+
+        let super::Value::Long(first) = &items[0] else {
+            panic!("保留來源的長實數")
+        };
+        let shared = std::rc::Rc::clone(first);
+        drop(value);
+        assert_eq!(pool.usage().live, each);
+        drop(shared);
+        assert_eq!(pool.usage().live, 0);
+
+        // 沒有文件池的剖析用途不保留來源。
+        let mut plain = Meter::new(&cancel, 8);
+        let value = parse(b"[.12345678901234567]", &mut plain);
+        assert_eq!(value.array().expect("陣列")[0].decimal(), None);
     }
 }

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
-use crate::buffers::BufferPool;
+use crate::buffers::{BufferPool, Lease};
 use crate::content::{BlankEncoding, GlyphOutline, Matrix, SyntheticBlankGlyph};
 use crate::syntax::number::{Decimal, Number};
 use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, field, push, required};
@@ -34,6 +34,8 @@ pub(crate) struct Font {
     blank: Option<SyntheticBlankGlyph>,
     outlines: RefCell<HashMap<u32, Rc<GlyphOutline>>>,
     pub(crate) type3: Option<Type3>,
+    /// 字寬、對照表及度量來源計入文件池的份額。
+    lease: Option<Lease>,
 }
 
 #[derive(Debug)]
@@ -159,6 +161,8 @@ impl Font {
                 dictionary: Rc::clone(dict),
             });
         }
+        // 剖析階段受語彙數與單一字型上限限制，保留的內容再計入共用池。
+        font.lease = Some(Lease::reserve(&resolver.pool(), font.size())?);
         Ok(font)
     }
 
@@ -250,6 +254,7 @@ impl Font {
             blank,
             outlines: RefCell::default(),
             type3: None,
+            lease: None,
         })
     }
 

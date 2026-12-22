@@ -2,7 +2,7 @@
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::buffers::{DecoderBudget, ManagedVec};
+use crate::buffers::{Lease, ManagedVec};
 use crate::syntax::resolver::Resolver;
 use crate::{Error, Result};
 
@@ -95,7 +95,7 @@ pub(crate) fn decode(
         .reserve
         .checked_add(encoded.len())
         .ok_or(Error::Limit)?;
-    let lease = DecoderBudget::reserve(&resolver.pool(), reservation)?;
+    let lease = Lease::reserve(&resolver.pool(), reservation)?;
     let decoded = {
         check_cancel(cancel)?;
         let mut decoder = jpeg_decoder::Decoder::new(CheckedReader {

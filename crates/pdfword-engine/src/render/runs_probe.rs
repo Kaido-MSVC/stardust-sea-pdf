@@ -130,10 +130,12 @@ fn delayed_rows_match_quantized_layers() {
         let mut paint = Work {
             left: 196_608,
             cancel: &cancel,
+            doubts: crate::render::scan::Doubts::default(),
         };
         let mut page = Work {
             left: 1_000_000_000,
             cancel: &cancel,
+            doubts: crate::render::scan::Doubts::default(),
         };
         let events = [
             Paint {
@@ -196,10 +198,12 @@ fn rejection_returns_storage() {
     let mut page = Work {
         left: 1_000,
         cancel: &cancel,
+        doubts: crate::render::scan::Doubts::default(),
     };
     let mut paint = Work {
         left: 196_608,
         cancel: &cancel,
+        doubts: crate::render::scan::Doubts::default(),
     };
     assert!(matches!(
         stream(128, &[], &pool, &mut paint, &mut page, |_, _| Ok(())),

@@ -112,7 +112,11 @@ struct Job<'a> {
 impl<'a> Job<'a> {
     fn new(pool: &'a Rc<BufferPool>, cancel: &'a AtomicBool, left: usize) -> Self {
         Self {
-            work: Work { left, cancel },
+            work: Work {
+                left,
+                cancel,
+                doubts: crate::render::scan::Doubts::default(),
+            },
             pool,
             patches: ManagedVec::new(pool),
             uncertain: 0,

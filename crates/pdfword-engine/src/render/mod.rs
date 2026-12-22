@@ -7,8 +7,10 @@ mod interval;
 pub(crate) mod numeric;
 mod path;
 pub(crate) mod replay;
+mod ring;
 mod sample;
 mod scan;
+mod source;
 mod storage;
 mod stroke;
 

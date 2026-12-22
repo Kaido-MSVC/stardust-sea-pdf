@@ -78,13 +78,16 @@ impl BufferPool {
     }
 }
 
-/// 預先扣除解碼器的總容量上限。成功後只保留實際像素容量。
-pub(crate) struct DecoderBudget {
+/// 已向文件池預留的位元組，釋放時歸還。
+///
+/// 用於無法改存於 [`ManagedVec`] 的配置，例如影像解碼器的暫存及長實數來源。
+#[derive(Debug)]
+pub(crate) struct Lease {
     bytes: usize,
     pool: Rc<BufferPool>,
 }
 
-impl DecoderBudget {
+impl Lease {
     pub(crate) fn reserve(pool: &Rc<BufferPool>, bytes: usize) -> Result<Self> {
         pool.acquire(bytes)?;
         Ok(Self {
@@ -93,6 +96,7 @@ impl DecoderBudget {
         })
     }
 
+    /// 解碼完成後只保留實際像素容量。
     pub(crate) fn into_pixels(mut self, items: Vec<u8>) -> Result<ManagedVec<u8>> {
         let charged = items.capacity();
         let Some(rest) = self.bytes.checked_sub(charged) else {
@@ -108,7 +112,7 @@ impl DecoderBudget {
     }
 }
 
-impl Drop for DecoderBudget {
+impl Drop for Lease {
     fn drop(&mut self) {
         self.pool.release(self.bytes);
     }

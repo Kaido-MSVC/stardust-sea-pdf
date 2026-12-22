@@ -15,7 +15,7 @@ impl Affine {
     pub(super) fn new(m: Matrix) -> Result<Self> {
         Self(m.0.map(I::at)).checked()
     }
-    fn checked(self) -> Result<Self> {
+    pub(super) fn checked(self) -> Result<Self> {
         if self
             .0
             .iter()

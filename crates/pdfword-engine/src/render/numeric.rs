@@ -617,6 +617,11 @@ impl Trace {
         self.records.get(index).copied().ok_or(Error::Unsupported)
     }
 
+    /// 裁切路徑各點的來源，順序同路徑片段。
+    pub(super) fn clip_points(&self, id: usize) -> Result<&[Id]> {
+        self.slice(self.clips.get(id).copied().ok_or(Error::Unsupported)?)
+    }
+
     pub(super) fn slice(&self, span: Span) -> Result<&[Id]> {
         let start = usize::try_from(span.start).map_err(|_| Error::Limit)?;
         let len = usize::try_from(span.len).map_err(|_| Error::Limit)?;

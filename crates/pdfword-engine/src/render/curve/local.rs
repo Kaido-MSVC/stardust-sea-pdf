@@ -67,6 +67,7 @@ fn render(
     let mut work = Work {
         left: limits.work,
         cancel,
+        doubts: crate::render::scan::Doubts::default(),
     };
     validate_source(shapes, limits, &mut work)?;
     let (first, rest) = shapes.split_first().ok_or(Error::InvalidGeometry)?;
@@ -142,6 +143,8 @@ fn corners_empty_and_large_paints() {
             work: 196_608,
             levels: 128,
             sampling: Sampling::Area,
+            slack: 0.,
+            drift: 0.,
         };
         let n = i128::try_from(size).expect("畫布") * 2;
         for (lo, hi) in [(-3, -1), (-2, 1), (n - 1, n + 1), (0, n / 2), (0, n)] {

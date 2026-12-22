@@ -665,11 +665,14 @@ fn rotation(value: &Value) -> Result<Rotation> {
 #[cfg(test)]
 mod replay_tests {
     use super::PdfDocument;
+    use crate::render::decimal::RenderScene;
     use crate::render::replay;
     use crate::{Error, Limits};
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
+
+    mod certified;
 
     fn settings(width: usize, height: usize) -> replay::Settings {
         replay::Settings {
@@ -1784,9 +1787,9 @@ mod replay_tests {
                     data[at..at + inline.len()].fill(b' ');
                 }
                 let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).unwrap();
-                let input = crate::render::decimal::RenderScene::read(&mut doc, 0).unwrap();
+                let input = RenderScene::read(&mut doc, 0).unwrap();
                 let pool = doc.resolver.pool();
-                let page = replay::render_scene(&input, settings(2, 2), &pool, &cancel);
+                let page = certified(&input, settings(2, 2), &pool, &cancel);
                 // 字寬表不保存超過 15 位的來源。此時拒絕，不退回 binary64。
                 if ops.contains("(AB)") && !ops.contains("Tc") && raw.len() > 16 {
                     assert!(matches!(page, Err(Error::Unsupported)), "{ops}");
@@ -1810,7 +1813,7 @@ mod replay_tests {
 
     #[test]
     fn numeric_sources_cover_scene_coordinates() {
-        use crate::render::decimal::{RenderScene, audit};
+        use crate::render::decimal::audit;
         let objects = [
             "<< /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-V /DescendantFonts [6 0 R] >>".to_owned(),
             "<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /FontFile2 7 0 R >> /DW 700.5 /DW2 [880.25 -100.125] /W2 [0 [-250.5 12.5 33.75]] >>".to_owned(),
@@ -1845,26 +1848,50 @@ mod replay_tests {
         let data = pdf("1 1 .49999999999999999 1 re f", 0);
         let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).unwrap();
         let pool = doc.resolver.pool();
-        let input = crate::render::decimal::RenderScene::read(&mut doc, 0).unwrap();
+        let input = RenderScene::read(&mut doc, 0).unwrap();
         let base = pool.usage().live;
         let mut limits = settings(2, 2);
-        let used = replay::render_scene(&input, limits, &pool, &cancel)
+        let used = certified(&input, limits, &pool, &cancel)
             .unwrap()
             .cost
             .total();
         limits.work = used - 1;
         assert!(matches!(
-            replay::render_scene(&input, limits, &pool, &cancel),
+            certified(&input, limits, &pool, &cancel),
             Err(Error::Limit)
         ));
         limits.work = used;
-        assert!(replay::render_scene(&input, limits, &pool, &cancel).is_ok());
+        assert!(certified(&input, limits, &pool, &cancel).is_ok());
         limits.per_paint = 320;
         assert!(matches!(
-            replay::render_scene(&input, limits, &pool, &cancel),
+            certified(&input, limits, &pool, &cancel),
             Err(Error::Limit)
         ));
         assert_eq!(pool.usage().live, base);
+    }
+
+    /// 以原始數值來源重放，失敗時只保留錯誤碼。
+    fn certified(
+        input: &crate::render::decimal::RenderScene,
+        settings: replay::Settings,
+        pool: &std::rc::Rc<crate::buffers::BufferPool>,
+        cancel: &AtomicBool,
+    ) -> crate::Result<replay::Canvas> {
+        replay::render_scene(input, settings, pool, cancel).map_err(|failure| failure.code)
+    }
+
+    /// 實檔驗收預設走帶來源的正式流程。設定 `P3_BINARY64` 時改走舊流程以供比對。
+    fn replay_real(
+        input: &crate::render::decimal::RenderScene,
+        settings: replay::Settings,
+        pool: &std::rc::Rc<crate::buffers::BufferPool>,
+        cancel: &AtomicBool,
+    ) -> Result<replay::Canvas, replay::Failure> {
+        if std::env::var_os("P3_BINARY64").is_some() {
+            replay::page_with_failure(input.parts().0, settings, pool, cancel)
+        } else {
+            replay::render_scene(input, settings, pool, cancel)
+        }
     }
 
     fn ordered_real_inputs() -> Vec<std::path::PathBuf> {
@@ -2007,11 +2034,11 @@ mod replay_tests {
                 let cancel = AtomicBool::new(false);
                 let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).expect("開啟");
                 let pool = doc.resolver.pool();
-                let scene = doc.read_scene(0).expect("Scene");
+                let input = RenderScene::read(&mut doc, 0).expect("Scene");
                 let live = pool.usage().live;
-                replay::green_event(&scene, event, settings(w, h), &pool, &cancel);
+                replay::green_event(&input, event, settings(w, h), &pool, &cancel);
                 assert_eq!(pool.usage().live, live);
-                drop(scene);
+                drop(input);
                 assert_eq!(pool.usage().live, 0);
             }
         }
@@ -2027,7 +2054,8 @@ mod replay_tests {
             let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).expect("開啟");
             let pool = doc.resolver.pool();
             for page in 0..doc.pages().len() {
-                let scene = doc.read_scene(page).expect("Scene");
+                let input = RenderScene::read(&mut doc, page).expect("Scene");
+                let scene = input.parts().0;
                 let base = pool.usage().live;
                 let g = scene.geometry;
                 let [left, bottom, right, top] = g.visible;
@@ -2044,31 +2072,29 @@ mod replay_tests {
                 )]
                 let [w, h] = dims.map(|x| (x * scale).round().clamp(1., 4096.) as usize);
                 let started = Instant::now();
-                let result = replay::page_with_failure(&scene, settings(w, h), &pool, &cancel).map(
-                    |canvas| {
-                        assert_eq!(canvas.substitutions, scene.blank_substitutions().total);
-                        print_charges(file, page, &scene, &canvas);
-                        let mut bytes = 0;
-                        let mut artifact = std::env::var_os("P3_PRODUCT_OUTPUT").map(|dir| {
-                            std::fs::File::create_new(
-                                std::path::PathBuf::from(dir)
-                                    .join(format!("file-{file}-page-{page}.rgba")),
-                            )
-                            .expect("建立正式尺寸證據")
-                        });
-                        canvas
-                            .rows(&pool, &cancel, |row| {
-                                if let Some(file) = &mut artifact {
-                                    file.write_all(row).expect("輸出正式尺寸列");
-                                }
-                                bytes += row.len();
-                                Ok(())
-                            })
-                            .expect("完整輸出");
-                        assert_eq!(bytes, w * h * 4);
-                        bytes
-                    },
-                );
+                let result = replay_real(&input, settings(w, h), &pool, &cancel).map(|canvas| {
+                    assert_eq!(canvas.substitutions, scene.blank_substitutions().total);
+                    print_charges(file, page, scene, &canvas);
+                    let mut bytes = 0;
+                    let mut artifact = std::env::var_os("P3_PRODUCT_OUTPUT").map(|dir| {
+                        std::fs::File::create_new(
+                            std::path::PathBuf::from(dir)
+                                .join(format!("file-{file}-page-{page}.rgba")),
+                        )
+                        .expect("建立正式尺寸證據")
+                    });
+                    canvas
+                        .rows(&pool, &cancel, |row| {
+                            if let Some(file) = &mut artifact {
+                                file.write_all(row).expect("輸出正式尺寸列");
+                            }
+                            bytes += row.len();
+                            Ok(())
+                        })
+                        .expect("完整輸出");
+                    assert_eq!(bytes, w * h * 4);
+                    bytes
+                });
                 println!(
                     "product file={file} page={page} size={w}x{h} result={result:?} peak={} us={}",
                     pool.usage().peak,
@@ -2080,7 +2106,7 @@ mod replay_tests {
                     }
                 }
                 assert_eq!(pool.usage().live, base);
-                drop(scene);
+                drop(input);
                 assert_eq!(pool.usage().live, 0);
                 total += 1;
             }
@@ -2109,25 +2135,25 @@ mod replay_tests {
             for page in 0..doc.pages().len() {
                 pages += 1;
                 let started = Instant::now();
-                let parsed = doc.read_scene(page);
+                let parsed = RenderScene::read(&mut doc, page);
                 let scene_us = started.elapsed().as_micros();
                 let render_us = match parsed {
-                    Ok(scene) => {
+                    Ok(input) => {
+                        let scene = input.parts().0;
                         scenes += 1;
                         let before = pool.usage().live;
                         if let Some((dir, probe_file, probe_page, event)) = &probe {
                             if (*probe_file, *probe_page) == (file, page) {
-                                write_glyph_probe(dir, &scene, *event, &pool, &cancel);
+                                write_glyph_probe(dir, scene, *event, &pool, &cancel);
                                 assert_eq!(pool.usage().live, before);
                             }
                         }
                         let started = Instant::now();
-                        let result =
-                            replay::page_with_failure(&scene, settings(128, 128), &pool, &cancel);
+                        let result = replay_real(&input, settings(128, 128), &pool, &cancel);
                         match result {
                             Ok(canvas) => {
                                 assert_eq!(canvas.substitutions, scene.blank_substitutions().total);
-                                print_charges(file, page, &scene, &canvas);
+                                print_charges(file, page, scene, &canvas);
                                 let mut artifact = output.as_ref().map(|dir| {
                                     std::fs::OpenOptions::new()
                                         .create_new(true)
@@ -2195,9 +2221,10 @@ mod replay_tests {
         canvas: &replay::Canvas,
     ) {
         println!(
-            "charges file={file} page={page} events={} substitutions={} total={} {:?}",
+            "charges file={file} page={page} events={} substitutions={} rechecks={} total={} {:?}",
             scene.events.len(),
             canvas.substitutions,
+            canvas.rechecks,
             canvas.cost.total(),
             canvas.cost
         );

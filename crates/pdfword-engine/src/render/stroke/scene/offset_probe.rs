@@ -123,6 +123,7 @@ impl<'a> Probe<'a> {
             work: Work {
                 left: BUDGET,
                 cancel,
+                doubts: crate::render::scan::Doubts::default(),
             },
             pool,
             pairs: ManagedVec::new(pool),
@@ -352,6 +353,8 @@ mod tests {
             levels: 128,
             work,
             sampling: scan::Sampling::Area,
+            slack: 0.,
+            drift: 0.,
         };
         Ok(scan::masked(&layers, settings, pool, cancel)?[0])
     }

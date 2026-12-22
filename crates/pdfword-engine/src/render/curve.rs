@@ -11,7 +11,7 @@ use crate::{Error, Result};
 
 use super::coverage::Rational as Q;
 use super::interval::{Interval as I, up};
-use super::scan::{Layer, Point, Sampling, Settings, Work};
+use super::scan::{Doubt, Layer, Point, Sampling, Settings, Work};
 use super::storage::{push, push_charged};
 
 const BITS: u32 = 27;
@@ -767,15 +767,30 @@ fn integrate_span(
     Ok(())
 }
 
-fn alpha(area: I, error: f64) -> Result<Option<u8>> {
-    quantize(
-        area.add(I {
-            lo: -error,
-            hi: error,
-        })
-        .unit(),
-    )
+/// `area` 只涵蓋 binary64 幾何，`slack` 是座標偏差的面積上界。
+/// 偏差可能改變結果時記入 `work`，由遮罩入口逐格重算。
+fn alpha(area: I, slack: f64, cell: [usize; 2], work: &mut Work<'_>) -> Result<Option<u8>> {
+    let byte = quantize(area.unit())?;
+    if byte.is_some() && !confirmed(area, slack)? {
+        work.doubts.push(Doubt { cell, area })?;
+    }
+    Ok(byte)
 }
+
+/// 座標偏差是否不會改變 A8。
+pub(super) fn confirmed(area: I, slack: f64) -> Result<bool> {
+    if slack == 0. {
+        return Ok(true);
+    }
+    let widened = area.add(I {
+        lo: -slack,
+        hi: slack,
+    });
+    Ok(quantize(widened.unit())?.is_some())
+}
+
+/// 只在 `Settings::slack` 大於零時出現，由遮罩入口轉為未決結果。
+pub(super) const UNDECIDED: Error = Error::Unsupported;
 
 pub(super) fn quantize(bounds: I) -> Result<Option<u8>> {
     if bounds.lo > bounds.hi {
@@ -861,7 +876,7 @@ fn sweep(
             let known = &mut proofs[index + i];
             known.lo = known.lo.max(proof.lo);
             known.hi = known.hi.min(proof.hi);
-            match quantize(*known)? {
+            match alpha(*known, grid.limits.slack, [grid.cols.start + i, y], work)? {
                 Some(byte) => {
                     output.put(grid.cols.start + i, y, byte)?;
                     *pending = 0;
@@ -905,6 +920,7 @@ pub(super) fn masked(
     let mut work = Work {
         left: limits.work,
         cancel,
+        doubts: crate::render::scan::Doubts::default(),
     };
     validate_source(shapes, limits, &mut work)?;
     let bounds = paint_bounds(
@@ -1069,6 +1085,7 @@ fn render_into(
     let mut simple_work = Work {
         left: allotted,
         cancel: work.cancel,
+        doubts: crate::render::scan::Doubts::default(),
     };
     let simple = simple::render(shapes, bounds, limits, output, pool, &mut simple_work);
 
@@ -1078,7 +1095,10 @@ fn render_into(
         eprintln!("simple={simple:?} left={}", work.left);
     }
     match simple {
-        Ok(true) => return Ok(()),
+        Ok(true) => {
+            work.doubts = simple_work.doubts;
+            return Ok(());
+        }
         Ok(false) | Err(Error::Limit) => {}
         Err(error) => return Err(error),
     }
@@ -1166,6 +1186,7 @@ mod tests {
         let mut work = super::Work {
             left: 0,
             cancel: &cancel,
+            doubts: crate::render::scan::Doubts::default(),
         };
         let mut items = [2, 1, 1, 3];
         let calls = std::cell::Cell::new(0);
@@ -1206,6 +1227,8 @@ mod tests {
             levels: 128,
             work: 196_608,
             sampling: Sampling::Area,
+            slack: 0.,
+            drift: 0.,
         }
     }
 
@@ -1293,6 +1316,7 @@ mod tests {
             let mut work = super::Work {
                 left: settings().work,
                 cancel: &cancel,
+                doubts: crate::render::scan::Doubts::default(),
             };
             let bounds = super::paint_bounds(shapes[0], settings(), &mut work).expect("範圍");
             let mut output = super::Surface::new([0; 2], [1; 2], &pool, &mut work).expect("一格");
@@ -1305,6 +1329,7 @@ mod tests {
             let mut indexed_work = super::Work {
                 left: settings().work,
                 cancel: &cancel,
+                doubts: crate::render::scan::Doubts::default(),
             };
             let mut indexed =
                 super::Surface::new([0; 2], [1; 2], &pool, &mut indexed_work).expect("新畫布");
@@ -1355,6 +1380,7 @@ mod tests {
         let mut work = super::Work {
             left: settings().work,
             cancel: &cancel,
+            doubts: crate::render::scan::Doubts::default(),
         };
         let bounds = super::paint_bounds(shapes[0], settings(), &mut work).expect("範圍");
         let mut output = super::Surface::new([0; 2], [1; 2], &pool, &mut work).expect("一格");
@@ -1367,6 +1393,7 @@ mod tests {
         let mut indexed_work = super::Work {
             left: settings().work,
             cancel: &cancel,
+            doubts: crate::render::scan::Doubts::default(),
         };
         let mut indexed =
             super::Surface::new([0; 2], [1; 2], &pool, &mut indexed_work).expect("新畫布");

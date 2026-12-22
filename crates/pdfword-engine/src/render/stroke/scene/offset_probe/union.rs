@@ -167,6 +167,7 @@ pub(super) fn measure(
             work: Work {
                 left: BUDGET,
                 cancel,
+                doubts: crate::render::scan::Doubts::default(),
             },
             nodes: 0,
             pixels: 0,
@@ -295,6 +296,7 @@ fn folded_band_and_repeated_ink() {
             work: Work {
                 left: BUDGET,
                 cancel: &AtomicBool::new(false),
+                doubts: crate::render::scan::Doubts::default(),
             },
             nodes: 0,
             pixels: 0,

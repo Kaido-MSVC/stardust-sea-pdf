@@ -327,6 +327,7 @@ impl Tree<'_> {
                 work: Work {
                     left: self.work.left,
                     cancel: self.work.cancel,
+                    doubts: crate::render::scan::Doubts::default(),
                 },
                 method: Method::Distance,
                 radius2: self.radius2,
@@ -551,6 +552,7 @@ pub(crate) fn probe(
         work: Work {
             left: BUDGET,
             cancel,
+            doubts: crate::render::scan::Doubts::default(),
         },
         device,
         radius2: I::at(radius).mul(I::at(radius)),
@@ -656,6 +658,7 @@ fn folded_pixel_is_inside() {
         work: Work {
             left: BUDGET,
             cancel: &cancel,
+            doubts: crate::render::scan::Doubts::default(),
         },
         device: Matrix([512., 0., 0., 512., 0.5, -383.5]),
         radius2: I::ONE,

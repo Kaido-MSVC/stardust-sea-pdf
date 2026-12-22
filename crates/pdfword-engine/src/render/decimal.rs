@@ -2,7 +2,12 @@
 //!
 //! 每格先用外包區間取 A8。兩端不同階時才以 checked i128 重建該事件一次。
 use super::numeric::{Id, Record, Trace};
-use super::{clip::Mask, scan::Run, storage::push_charged};
+use super::source::Meter;
+use super::{
+    clip::{Mask, Proof},
+    scan::{Doubts, Run},
+    storage::push_charged,
+};
 use super::{coverage::Rational as Q, curve::quantize, interval::Interval as I};
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::content::{Event, Path, PathSegment, Scene};
@@ -35,7 +40,7 @@ impl RenderScene {
     }
 }
 
-trait Scalar: Copy {
+pub(super) trait Scalar: Copy {
     const HALF: Self;
     fn integer(value: usize) -> Result<Self>;
     fn plus(self, other: Self) -> Result<Self>;
@@ -311,6 +316,16 @@ fn equal(
     Ok(x == y)
 }
 
+/// 每一對的兩值是否都精確相等。
+pub(super) fn aligned(trace: &Trace, pairs: &[[Id; 2]], meter: &mut Meter<'_>) -> Result<bool> {
+    for &pair in pairs {
+        if !equal(trace, pair, meter.pool, meter.cancel, meter.left)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// 確認路徑種類並取得葉節點。無法以現有來源證明時拒絕。
 fn describe(
     trace: &Trace,
@@ -321,12 +336,8 @@ fn describe(
     left: &mut usize,
 ) -> Result<(Leaves<Id>, Shape)> {
     let mut aligned = |pairs: &[[Id; 2]]| {
-        for &pair in pairs {
-            if !equal(trace, pair, pool, cancel, left)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        let mut meter = Meter { pool, cancel, left };
+        aligned(trace, pairs, &mut meter)
     };
     let points = trace.slice(record.data)?;
     let ctm = record.state.ctm;
@@ -391,7 +402,8 @@ fn describe(
     }
 }
 
-/// 取得事件遮罩。每列先扣 1，邊緣像素各扣 1，精確像素另扣 32。
+/// 取得事件遮罩。`Unsupported` 只表示不在此路徑的範圍，已用的工作量仍由 `left` 扣除。
+/// 每列先扣 1，邊緣像素各扣 1，精確像素另扣 32。
 pub(super) fn mask(
     trace: &Trace,
     scene: &Scene,
@@ -399,7 +411,7 @@ pub(super) fn mask(
     dims: [usize; 2],
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
-    mut left: usize,
+    left: &mut usize,
 ) -> Result<Mask> {
     let Some(Event::Path(path)) = scene.events.get(index) else {
         return Err(Error::Unsupported);
@@ -407,8 +419,8 @@ pub(super) fn mask(
     if scene.geometry.rotation != Rotation::R0 {
         return Err(Error::Unsupported);
     }
-    left = left.checked_sub(64).ok_or(Error::Limit)?;
-    let (ids, shape) = describe(trace, trace.event(index)?, path, pool, cancel, &mut left)?;
+    *left = left.checked_sub(64).ok_or(Error::Limit)?;
+    let (ids, shape) = describe(trace, trace.event(index)?, path, pool, cancel, left)?;
     let enclosure = Rect::new(enclosed_leaves(trace, ids)?, shape, dims)?;
     let mut exact = Lazy {
         trace,
@@ -428,12 +440,12 @@ pub(super) fn mask(
     let mut runs = ManagedVec::new(pool);
     for y in top..bottom {
         cancelled(cancel)?;
-        left = left.checked_sub(1).ok_or(Error::Limit)?;
+        *left = left.checked_sub(1).ok_or(Error::Limit)?;
         let height = enclosure.length(1, y)?;
         let mut open: Option<Run> = None;
         let mut x = first;
         while x < last {
-            left = left.checked_sub(1).ok_or(Error::Limit)?;
+            *left = left.checked_sub(1).ok_or(Error::Limit)?;
             let inside = (inner_start..inner_end).contains(&x);
             let area = if inside {
                 height
@@ -442,14 +454,14 @@ pub(super) fn mask(
             };
             let alpha = match quantize(area)? {
                 Some(alpha) => alpha,
-                None => exact.alpha([x, y], &mut left)?,
+                None => exact.alpha([x, y], left)?,
             };
             let end = if inside { inner_end } else { x + 1 };
             match &mut open {
                 Some(run) if run.alpha == alpha => run.end = end,
                 _ => {
                     if let Some(run) = open.take() {
-                        push_charged(&mut runs, run, pool, &mut left)?;
+                        push_charged(&mut runs, run, pool, left)?;
                     }
                     open = (alpha > 0).then_some(Run {
                         y,
@@ -462,10 +474,15 @@ pub(super) fn mask(
             x = end;
         }
         if let Some(run) = open {
-            push_charged(&mut runs, run, pool, &mut left)?;
+            push_charged(&mut runs, run, pool, left)?;
         }
     }
-    Ok(Mask { runs, left })
+    Ok(Mask {
+        runs,
+        left: *left,
+        proof: Proof::Direct,
+        doubts: Doubts::default(),
+    })
 }
 
 /// 實檔審核：缺少來源的事件數，以及 Scene 座標與原始數值的最大像素差上界。

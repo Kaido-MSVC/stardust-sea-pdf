@@ -70,7 +70,7 @@ impl<'a> Resolver<'a> {
         Ok(Self {
             input,
             xref,
-            meter,
+            meter: meter.retaining(&pool),
             budget,
             pool,
             active: Vec::new(),

@@ -13,7 +13,12 @@ use std::time::{Duration, Instant};
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::content::{Matrix, PathSegment, Text};
 use crate::render::interval::{Interval as I, up};
-use crate::render::{clip::Mask, curve::quantize, scan::Run};
+use crate::render::source::Strokes;
+use crate::render::{
+    clip::{Mask, Proof},
+    curve::quantize,
+    scan::{Doubts, Run},
+};
 use crate::{Error, Result};
 
 mod affine;
@@ -955,6 +960,8 @@ impl Trial<'_> {
         Ok(Mask {
             runs,
             left: self.meter.left,
+            proof: Proof::Direct,
+            doubts: Doubts::default(),
         })
     }
 }
@@ -970,24 +977,18 @@ fn bounds(points: Cubic, user: Affine, map: Affine, r: f64) -> Vector {
     transform(map, p)
 }
 
-fn check_clip(text: &Text, map: Matrix, ink: Option<Vector>) -> Result<()> {
-    if let Some([x, y, u, v]) = text.clip {
-        if map.0[1] != 0. || map.0[2] != 0. {
+/// 墨跡必須確定位於裁切矩形內。
+fn check_clip(clip: Option<[Vector; 2]>, ink: Option<Vector>) -> Result<()> {
+    let Some([first, last]) = clip else {
+        return Ok(());
+    };
+    for (k, z) in ink.ok_or(Error::Unsupported)?.into_iter().enumerate() {
+        let ends = [first[k], last[k]];
+        if ends.iter().any(|v| !v.lo.is_finite() || !v.hi.is_finite())
+            || z.lo < ends[0].hi.min(ends[1].hi)
+            || z.hi > ends[0].lo.max(ends[1].lo)
+        {
             return Err(Error::Unsupported);
-        }
-        let map = Affine::new(map)?;
-        let first = transform(map, [x, y].map(I::at));
-        let last = transform(map, [u, v].map(I::at));
-        for (k, z) in ink.ok_or(Error::Unsupported)?.into_iter().enumerate() {
-            if !first[k].hi.is_finite()
-                || !last[k].hi.is_finite()
-                || !first[k].lo.is_finite()
-                || !last[k].lo.is_finite()
-                || z.lo < first[k].hi.min(last[k].hi)
-                || z.hi > first[k].lo.max(last[k].lo)
-            {
-                return Err(Error::Unsupported);
-            }
         }
     }
     Ok(())
@@ -1053,10 +1054,12 @@ struct Pen {
     to_user: Affine,
     radius: f64,
     miter: I,
+    /// 裝置座標的裁切矩形對角。沒有矩形裁切時為空。
+    clip: Option<[Vector; 2]>,
 }
 
 impl Pen {
-    fn new(text: &Text, page: Matrix) -> Result<Self> {
+    fn new(text: &Text, page: Matrix, source: Option<&Strokes>) -> Result<Self> {
         let style = &text.stroke_style;
         let radius = style.width * 0.5;
         if !radius.is_finite()
@@ -1065,13 +1068,59 @@ impl Pen {
         {
             return Err(Error::Unsupported);
         }
-        let ctm = Affine::new(style.ctm)?;
+        let Some(strokes) = source else {
+            return Self::binary(text, page, radius);
+        };
+        // 半徑固定為 `radius`，與真值的比例移入兩側映射，畫出的圖形不變。
+        let Strokes {
+            page,
+            ctm,
+            glyph,
+            clip: [l, b, r, t],
+            width,
+            miter,
+        } = *strokes;
+        if width.lo <= 0. {
+            return Err(Error::Unsupported);
+        }
+        let nominal = I::at(radius).mul(I::at(2.));
+        let uniform = |s: I| Affine([s, I::ZERO, I::ZERO, s, I::ZERO, I::ZERO]);
+        let page = Affine(page).checked()?;
         Ok(Self {
-            device: Affine::new(page)?.compose(ctm)?,
+            device: page
+                .compose(Affine(ctm).checked()?)?
+                .compose(uniform(width.div_positive(nominal)))?,
+            to_user: uniform(nominal.div_positive(width)).compose(Affine(glyph).checked()?)?,
+            radius,
+            miter,
+            clip: Self::corners(page, text.clip.is_some().then_some([[l, b], [r, t]]))?,
+        })
+    }
+
+    /// 未提供原始數值來源時，以 Scene 的 binary64 數為真值。
+    fn binary(text: &Text, page: Matrix, radius: f64) -> Result<Self> {
+        let ctm = Affine::new(text.stroke_style.ctm)?;
+        let page = Affine::new(page)?;
+        let clip = text
+            .clip
+            .map(|[l, b, r, t]| [[l, b], [r, t]].map(|p| p.map(I::at)));
+        Ok(Self {
+            device: page.compose(ctm)?,
             to_user: ctm.inverse()?.compose(Affine::new(text.glyph_transform)?)?,
             radius,
-            miter: I::at(style.miter),
+            miter: I::at(text.stroke_style.miter),
+            clip: Self::corners(page, clip)?,
         })
+    }
+
+    /// 只有軸對齊的頁面映射才保持矩形。
+    fn corners(page: Affine, clip: Option<[Vector; 2]>) -> Result<Option<[Vector; 2]>> {
+        let zero = |v: I| v.lo == 0. && v.hi == 0.;
+        match clip {
+            Some(_) if !(zero(page.0[1]) && zero(page.0[2])) => Err(Error::Unsupported),
+            Some(clip) => Ok(Some(clip.map(|point| transform(page, point)))),
+            None => Ok(None),
+        }
     }
 }
 
@@ -1091,6 +1140,7 @@ pub(in crate::render) fn qualify(
     dims: [usize; 2],
     cancel: &AtomicBool,
     available: usize,
+    source: Option<&Strokes>,
 ) -> Result<(Option<Job>, usize)> {
     let mut meter = Meter::limited(cancel, ceiling(dims)?, available);
     let style = &text.stroke_style;
@@ -1109,7 +1159,8 @@ pub(in crate::render) fn qualify(
     {
         return Ok((None, meter.left));
     }
-    let job = inspect(text, segments, page, dims, &mut meter);
+    let job =
+        Pen::new(text, page, source).and_then(|pen| inspect(&pen, segments, dims, &mut meter));
     let left = meter.left;
     match job {
         Ok(job) => Ok((Some(job), left)),
@@ -1119,15 +1170,13 @@ pub(in crate::render) fn qualify(
 }
 
 fn inspect(
-    text: &Text,
+    pen: &Pen,
     segments: &[PathSegment],
-    page: Matrix,
     dims: [usize; 2],
     meter: &mut Meter<'_>,
 ) -> Result<Job> {
     meter.pay(BUILD, 32)?;
     check_paths(segments, meter)?;
-    let pen = Pen::new(text, page)?;
     let reach = I::at(pen.radius).mul(pen.miter.max(I::at(2.))).hi;
     let mut lo = dims;
     let mut hi = [0, 0];
@@ -1148,8 +1197,8 @@ fn inspect(
         }));
         Ok(())
     })?;
-    check_clip(text, page, ink)?;
-    Ok(Job { pen, lo, hi })
+    check_clip(pen.clip, ink)?;
+    Ok(Job { pen: *pen, lo, hi })
 }
 
 impl Job {
@@ -1168,6 +1217,8 @@ impl Job {
             return Ok(Mask {
                 runs: ManagedVec::new(pool),
                 left: available,
+                proof: Proof::Direct,
+                doubts: Doubts::default(),
             });
         }
         let grid = Grid::new(pool, &mut meter, self.lo, self.hi)?;
