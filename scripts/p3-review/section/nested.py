@@ -7,7 +7,7 @@ from probe_build import build, root, src
 
 case = Path(__file__).with_name("nested.rs").read_text(encoding="utf8")
 case += "\n" + Path(__file__).with_name("special.rs").read_text(encoding="utf8")
-layers = ["render", "stroke", "scene", "offset_probe", "union", "green", "section"]
+layers = ["render", "stroke", "section"]
 files = [src / "lib.rs", src / "render/mod.rs"]
 path = src / "render"
 for name in layers[1:]:

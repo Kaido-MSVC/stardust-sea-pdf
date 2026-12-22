@@ -8,10 +8,6 @@ from probe_build import build, root, src
 layers = [
     "render",
     "stroke",
-    "scene",
-    "offset_probe",
-    "union",
-    "green",
     "section",
     "sweep",
 ]

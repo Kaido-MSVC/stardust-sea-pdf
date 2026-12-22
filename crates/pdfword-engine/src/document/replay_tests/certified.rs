@@ -80,6 +80,12 @@ fn curved_edges_recheck_single_pixels_or_reject() {
         assert_eq!(corner(&traced), Ok(expected), "{height}");
         assert_eq!(corner(&plain), Ok(expected), "{height}");
     }
+    // 與半階的差距小於 binary64 座標偏差，只能靠單格精確座標判定。
+    for (height, alpha) in [("0.200000000001", 128), ("0.199999999999", 127)] {
+        let [traced, _] = both(&shape(height), 0, [2, 2]);
+        assert_eq!(corner(&traced), Ok(alpha), "{height}");
+        assert_eq!(traced.expect("完整頁面").1, 1, "{height}");
+    }
     // 恰在半階的曲線無法由區間證明，必須拒絕，不得交付任一側。
     let [traced, _] = both(&shape("0.2"), 0, [2, 2]);
     assert!(traced.is_err());
@@ -256,4 +262,37 @@ fn numeric_sources_share_the_document_pool() {
         assert_eq!(pool.usage().live, 0);
     }
     assert!(complete > 0 && only_scene > 0, "{complete} {only_scene}");
+}
+
+#[test]
+fn text_and_path_clips_combine_with_sources() {
+    let objects = [
+        "<< /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /DescendantFonts [6 0 R] >>"
+            .to_owned(),
+        "<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /FontFile2 7 0 R >> >>"
+            .to_owned(),
+        font_stream(include_bytes!("../../../tests/fixtures/p3-font/test.ttf"), ""),
+    ];
+    // 字形三角形佔左下角像素一半，矩形裁切再留下左側或整格。
+    for (clip, alpha) in [("1 1 1 1", 128), ("1 1 2 2", 128), ("2 1 1 1", 0)] {
+        let content = format!(
+            "{clip} re W n BT /F 10 Tf 7 Tr 1 0 0 1 1 1 Tm <0001> Tj ET 1 0 0 rg 1 1 2 2 re f"
+        );
+        let bytes = pdf_with_resources(&content, 0, "/Font << /F 5 0 R >>", &objects);
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+        let pool = doc.resolver.pool();
+        let input = RenderScene::read(&mut doc, 0).expect("文字裁切");
+        let page = certified(&input, settings(2, 2), &pool, &cancel);
+        let result = pixels(page, &pool, &cancel);
+        assert_eq!(corner(&result), Ok(alpha), "{clip}");
+    }
+}
+
+#[test]
+fn pictures_are_refused_without_a_proof() {
+    let content = "q 2 0 0 2 1 1 cm BI /W 2 /H 2 /BPC 8 /CS /RGB ID R000G000BWWW EI Q";
+    let [traced, plain] = both(content, 0, [2, 2]);
+    assert_eq!(corner(&traced), Err(Error::Unsupported));
+    assert!(plain.is_ok());
 }

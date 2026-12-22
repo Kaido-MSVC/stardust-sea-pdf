@@ -71,7 +71,7 @@ fn decimal_affine_enclosure(){
 """
 for key, value in (("LOCAL", local), ("CASES", cases), ("POINT", point)):
     case = case.replace(key, repr(value).replace("'", '"'))
-layers = ["render", "stroke", "scene", "offset_probe", "union", "green", "section"]
+layers = ["render", "stroke", "section"]
 files = [src / "lib.rs", src / "render/mod.rs"]
 path = src / "render"
 for name in layers[1:]:

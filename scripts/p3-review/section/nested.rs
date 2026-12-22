@@ -15,11 +15,9 @@ fn adr012_nested_and_unsupported() {
             det: I::ONE,
             edges: ManagedVec::new(&pool),
             tol: 1e-5,
-            max_edges: 0,
-            folds: 0,
             passes: 1,
         };
-        trial.geometry(paths, Affine::new(ID).unwrap(), limit)?;
+        trial.geometry(paths, Affine::new(ID).unwrap(), I::at(limit))?;
         trial.scan()?;
         assert_eq!(trial.finish()?, 0);
         let mask = trial.grid.bytes.to_vec();

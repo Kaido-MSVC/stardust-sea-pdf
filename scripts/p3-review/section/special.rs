@@ -23,8 +23,6 @@ mod special {
             det: I::at(abs(map.determinant()?)),
             edges: ManagedVec::new(&pool),
             tol: 1e-5,
-            max_edges: 0,
-            folds: 0,
             passes: 1,
         };
         build(&mut job)?;

@@ -54,8 +54,6 @@ fn layered_intersection() {
             det: I::ONE,
             edges: ManagedVec::new(&pool),
             tol: 1e-5,
-            max_edges: 0,
-            folds: 0,
             passes: 1,
         };
         let line = Source::from([[-1., 0.5], [-1., 0.5], [2., 0.5], [2., 0.5]], "L").unwrap();

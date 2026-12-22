@@ -38,7 +38,7 @@ EXTRA = r"""
                         }).unwrap();
                         println!("case {index} {w} {h} {out:?}");
                     }
-                    Err(error) => println!("case {index} {w} {h} {error:?}"),
+                    Err(error) => println!("case {index} {w} {h} {:?}", error.code),
                 }
             }
             assert_eq!(pool.usage().live, base);
@@ -80,11 +80,11 @@ EXTRA = r"""
 """
 
 
-def run(test, env):
+def run(test, env, extra=EXTRA):
     doc = (src / "document.rs").read_text(encoding="utf8")
     marker = "    fn ordered_real_inputs()"
     assert doc.count(marker) == 1
-    doc = doc.replace(marker, EXTRA + marker).replace(
+    doc = doc.replace(marker, extra + marker).replace(
         "../tests/fixtures/", (src.parent / "tests/fixtures").as_posix() + "/"
     )
     source = (
@@ -325,11 +325,12 @@ def check():
         print(f"{kind}: exact={exact} limit={limit} pixels={pixels}")
 
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--pages", action="store_true")
-if parser.parse_args().pages:
-    for row in run("source_pages", {}).splitlines():
-        if "page " in row and "nodes=" in row:
-            print(row[row.index("page ") :])
-else:
-    check()
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--pages", action="store_true")
+    if parser.parse_args().pages:
+        for row in run("source_pages", {}).splitlines():
+            if "page " in row and "nodes=" in row:
+                print(row[row.index("page ") :])
+    else:
+        check()
