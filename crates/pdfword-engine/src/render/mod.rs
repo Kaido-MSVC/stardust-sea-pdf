@@ -4,6 +4,7 @@ mod clip;
 mod coverage;
 mod curve;
 mod interval;
+pub(crate) mod numeric;
 mod path;
 pub(crate) mod replay;
 mod sample;

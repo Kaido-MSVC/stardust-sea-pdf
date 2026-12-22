@@ -131,6 +131,10 @@ impl<T> ManagedVec<T> {
         }
     }
 
+    pub(crate) fn pool(&self) -> &Rc<BufferPool> {
+        &self.pool
+    }
+
     /// 已計入預算的位元組數，等於目前容量所占的位元組。
     pub(crate) fn charged(&self) -> usize {
         self.charged

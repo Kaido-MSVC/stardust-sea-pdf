@@ -106,7 +106,7 @@ struct Replay<'a> {
     #[cfg(test)]
     green_event: Option<usize>,
     scene: &'a Scene,
-    numeric: Option<&'a super::decimal::Source>,
+    numeric: Option<&'a super::numeric::Trace>,
     pool: &'a Rc<BufferPool>,
     cancel: &'a AtomicBool,
     canvas: Canvas,
@@ -344,7 +344,8 @@ impl Replay<'_> {
 
     fn numeric_path(
         &mut self,
-        source: &super::decimal::Source,
+        trace: &super::numeric::Trace,
+        index: usize,
         path: &crate::content::Path,
     ) -> Result<()> {
         let (color, alpha) = match (path.fill, path.stroke) {
@@ -353,8 +354,10 @@ impl Replay<'_> {
             _ => return Err(Error::Unsupported),
         };
         let budget = self.reserve(self.settings.per_paint)?;
-        let mask = source.mask(
+        let mask = super::decimal::mask(
+            trace,
             self.scene,
+            index,
             [self.settings.width, self.settings.height],
             self.pool,
             self.cancel,
@@ -364,14 +367,20 @@ impl Replay<'_> {
         self.color(&mask, color, alpha, path.blend_mode)
     }
 
-    fn event(&mut self, event: &Event) -> Result<()> {
+    fn event(&mut self, index: usize, event: &Event) -> Result<()> {
         self.pay(1)?;
         #[cfg(test)]
         {
             self.canvas.cost.events += 1;
         }
-        if let (Some(source), Event::Path(path)) = (self.numeric, event) {
-            return self.numeric_path(source, path);
+        if let Some(trace) = self.numeric {
+            // 其他事件尚無原始數值至像素的證明，不混用 binary64 結果。
+            // 隱形文字及 Type 3 字碼本身不著色，後者的圖形由後續路徑事件繪製。
+            return match event {
+                Event::Path(path) => self.numeric_path(trace, index, path),
+                Event::Text(text) if text.char_proc || text.mode == 3 => Ok(()),
+                _ => Err(Error::Unsupported),
+            };
         }
         self.dispatch(event)
     }
@@ -751,9 +760,6 @@ pub(crate) fn render_scene(
 ) -> Result<Canvas> {
     let (scene, source) = input.parts();
     let source = source.ok_or(Error::Limit)?;
-    if !matches!(scene.events.as_slice(), [Event::Path(_)]) || !scene.clips.is_empty() {
-        return Err(Error::Unsupported);
-    }
     run_page(
         scene,
         Some(source),
@@ -768,7 +774,7 @@ pub(crate) fn render_scene(
 
 fn run_page(
     scene: &Scene,
-    numeric: Option<&super::decimal::Source>,
+    numeric: Option<&super::numeric::Trace>,
     settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
@@ -825,7 +831,7 @@ fn run_page(
         remaining,
     };
     for (index, event) in scene.events.iter().enumerate() {
-        replay.event(event).map_err(|code| Failure {
+        replay.event(index, event).map_err(|code| Failure {
             code,
             event: Some(index),
         })?;

@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 
 use crate::buffers::BufferPool;
 use crate::content::{GlyphOutline, Matrix};
+use crate::syntax::number::{Decimal, Number};
 use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
 use crate::{Error, Mapping, Result};
@@ -21,7 +22,7 @@ pub(crate) struct Font {
     win_ansi: bool,
     differences: HashMap<u32, Vec<u8>>,
     widths: Vec<Width>,
-    default_width: f64,
+    default_width: Number,
     vertical: Option<VerticalMetrics>,
     pub(crate) ascent: f64,
     pub(crate) descent: f64,
@@ -33,6 +34,7 @@ pub(crate) struct Font {
 #[derive(Debug)]
 pub(crate) struct Type3 {
     pub(crate) matrix: Matrix,
+    pub(crate) source: [Option<Decimal>; 6],
     pub(crate) bbox: [f64; 4],
     pub(crate) dictionary: Rc<Dict>,
 }
@@ -47,7 +49,7 @@ fn array_numbers<const N: usize>(value: &Value) -> Result<[f64; N]> {
 }
 
 #[derive(Debug)]
-enum Width<T = f64> {
+enum Width<T = Number> {
     Run(u32, Vec<T>),
     Range(u32, u32, T),
 }
@@ -78,8 +80,8 @@ fn lookup_width<T: Copy>(widths: &[Width<T>], code: u32) -> Option<T> {
 
 #[derive(Debug)]
 struct VerticalMetrics {
-    widths: Vec<Width<[f64; 3]>>,
-    default: [f64; 2],
+    widths: Vec<Width<[Number; 3]>>,
+    default: [Number; 2],
 }
 
 #[derive(Debug, Default)]
@@ -110,7 +112,7 @@ impl Font {
             .widths
             .iter()
             .map(|width| match width {
-                Width::Run(_, values) => values.capacity() * size_of::<f64>(),
+                Width::Run(_, values) => values.capacity() * size_of::<Number>(),
                 Width::Range(..) => 0,
             })
             .sum::<usize>();
@@ -120,12 +122,12 @@ impl Font {
             + self.name.capacity()
             + self.differences.capacity() * 16
             + self.vertical.as_ref().map_or(0, |vertical| {
-                vertical.widths.capacity() * size_of::<Width<[f64; 3]>>()
+                vertical.widths.capacity() * size_of::<Width<[Number; 3]>>()
                     + vertical
                         .widths
                         .iter()
                         .map(|width| match width {
-                            Width::Run(_, values) => values.capacity() * size_of::<[f64; 3]>(),
+                            Width::Run(_, values) => values.capacity() * size_of::<[Number; 3]>(),
                             Width::Range(..) => 0,
                         })
                         .sum::<usize>()
@@ -140,8 +142,14 @@ impl Font {
         };
         let mut font = Self::from_dict(resolver, dict)?;
         if required(dict, b"Subtype")?.name()? == b"Type3" {
+            let matrix = required(dict, b"FontMatrix")?;
+            let mut source = [None; 6];
+            for (number, value) in source.iter_mut().zip(matrix.array()?) {
+                *number = value.decimal();
+            }
             font.type3 = Some(Type3 {
-                matrix: Matrix(array_numbers(required(dict, b"FontMatrix")?)?),
+                matrix: Matrix(array_numbers(matrix)?),
+                source,
                 bbox: array_numbers(required(dict, b"FontBBox")?)?,
                 dictionary: Rc::clone(dict),
             });
@@ -285,7 +293,7 @@ impl Font {
         Ok(result)
     }
 
-    pub(crate) fn advance(&self, code: u32) -> f64 {
+    pub(crate) fn advance(&self, code: u32) -> Number {
         lookup_width(&self.widths, code).unwrap_or(self.default_width)
     }
 
@@ -293,17 +301,21 @@ impl Font {
         self.vertical.is_some()
     }
 
-    pub(crate) fn vertical_position(&self, code: u32, width: f64) -> Option<[f64; 3]> {
+    /// 垂直位移、原點 y，以及原點 x。沒有指定原點 x 時，由呼叫端取字寬的一半。
+    pub(crate) fn vertical_position(&self, code: u32) -> Option<([Number; 2], Option<Number>)> {
         self.vertical.as_ref().map(|metrics| {
             let [origin_y, advance_y] = metrics.default;
-            lookup_width(&metrics.widths, code).unwrap_or([advance_y, width / 2., origin_y])
+            match lookup_width(&metrics.widths, code) {
+                Some([advance_y, origin_x, origin_y]) => ([advance_y, origin_y], Some(origin_x)),
+                None => ([advance_y, origin_y], None),
+            }
         })
     }
 }
 
 struct Metrics {
     widths: Vec<Width>,
-    default_width: f64,
+    default_width: Number,
     vertical: Option<VerticalMetrics>,
     ascent: f64,
     descent: f64,
@@ -317,7 +329,7 @@ fn metrics(
     let composite = writing_mode.is_some();
     let mut result = Metrics {
         widths: Vec::new(),
-        default_width: if composite { 1000.0 } else { 0.0 },
+        default_width: Number::whole(if composite { 1000.0 } else { 0.0 }),
         vertical: None,
         ascent: 0.0,
         descent: 0.0,
@@ -328,13 +340,13 @@ fn metrics(
             result.ascent = optional_number(dict, b"Ascent", 0.0)?;
             result.descent = optional_number(dict, b"Descent", 0.0)?;
             if !composite {
-                result.default_width = optional_number(dict, b"MissingWidth", 0.0)?;
+                result.default_width = optional_compact(dict, b"MissingWidth", 0.0)?;
             }
             Ok(())
         })?;
     }
     if composite {
-        result.default_width = optional_number(dict, b"DW", 1000.0)?;
+        result.default_width = optional_compact(dict, b"DW", 1000.0)?;
         if let Some(w) = field(dict, b"W") {
             with_value(resolver, w, |_, value| {
                 cid_widths::<_, 1>(value.array()?, &mut result.widths, |[width]| width)
@@ -346,10 +358,10 @@ fn metrics(
                     let [origin, advance] = value.array()? else {
                         return Err(Error::Malformed);
                     };
-                    Ok([origin.number()?, advance.number()?])
+                    Ok([origin.compact()?, advance.compact()?])
                 })?
             } else {
-                [880., -1000.]
+                [Number::whole(880.), Number::whole(-1000.)]
             };
             let mut widths = Vec::new();
             if let Some(value) = field(dict, b"W2") {
@@ -388,13 +400,17 @@ fn optional_number(dict: &Dict, key: &[u8], default: f64) -> Result<f64> {
     field(dict, key).map_or(Ok(default), Value::number)
 }
 
-fn width_values(values: &[Value]) -> Result<Vec<f64>> {
+fn optional_compact(dict: &Dict, key: &[u8], default: f64) -> Result<Number> {
+    field(dict, key).map_or(Ok(Number::whole(default)), Value::compact)
+}
+
+fn width_values(values: &[Value]) -> Result<Vec<Number>> {
     let mut widths = Vec::new();
     widths
         .try_reserve_exact(values.len())
         .map_err(|_| Error::Limit)?;
     for value in values {
-        widths.push(value.number()?);
+        widths.push(value.compact()?);
     }
     Ok(widths)
 }
@@ -402,12 +418,12 @@ fn width_values(values: &[Value]) -> Result<Vec<f64>> {
 fn cid_widths<T, const N: usize>(
     values: &[Value],
     target: &mut Vec<Width<T>>,
-    convert: impl Fn([f64; N]) -> T,
+    convert: impl Fn([Number; N]) -> T,
 ) -> Result<()> {
     let read = |mut values: std::slice::Iter<'_, Value>| {
-        let mut numbers = [0.; N];
+        let mut numbers = [Number::whole(0.); N];
         for number in &mut numbers {
-            *number = values.next().ok_or(Error::Malformed)?.number()?;
+            *number = values.next().ok_or(Error::Malformed)?.compact()?;
         }
         Ok(convert(numbers))
     };

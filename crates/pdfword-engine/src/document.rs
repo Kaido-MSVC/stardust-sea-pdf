@@ -1,5 +1,6 @@
 //! 從 Catalog 建立頁面索引，並依 PDF 陣列順序提供內容串流。
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -8,6 +9,8 @@ use std::sync::atomic::AtomicBool;
 use crate::buffers::ManagedVec;
 use crate::content::{Interpreter, Scene};
 use crate::filters::Decoded;
+use crate::render::numeric::Trace;
+use crate::syntax::number::Decimal;
 use crate::syntax::object::{Dict, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
 use crate::syntax::xref::MAX_ENTRIES;
@@ -88,6 +91,8 @@ pub struct PageSpec {
     resources: Option<Resources>,
     contents: Vec<ObjectRef>,
     contents_visited: bool,
+    /// 可見框四邊的十進位來源，順序同 `geometry.visible`。
+    visible: Option<[Decimal; 4]>,
 }
 
 impl PageSpec {
@@ -204,7 +209,7 @@ impl<'a> PdfDocument<'a> {
     pub(crate) fn read_scene_inner(
         &mut self,
         index: usize,
-        source: Option<&mut Option<crate::render::decimal::Source>>,
+        source: Option<&mut Option<Trace>>,
     ) -> std::result::Result<Scene, ReadError> {
         let error = |code, object, offset| ReadError {
             stage: Stage::Contents,
@@ -236,11 +241,11 @@ impl<'a> PdfDocument<'a> {
             .unwrap_or(&empty);
         let page_number =
             u32::try_from(index).map_err(|_| error(Error::Limit, Some(page.object), None))?;
-        if let Some(slot) = source {
-            *slot = crate::render::decimal::Source::capture(&data);
-        }
         let mut interpreter = Interpreter::new(&mut self.resolver, self.limits, page_number);
-        interpreter
+        if source.is_some() {
+            interpreter.trace = Trace::new(data.pool(), page.visible);
+        }
+        let scene = interpreter
             .read(&data, &spans, resources, page.geometry)
             .map_err(|code| {
                 let (object, offset) = interpreter
@@ -249,7 +254,13 @@ impl<'a> PdfDocument<'a> {
                         (object, Some(offset))
                     });
                 error(code, Some(object), offset)
-            })
+            })?;
+        if let Some(slot) = source {
+            *slot = interpreter
+                .trace
+                .finish(scene.events.len(), scene.clips.len());
+        }
+        Ok(scene)
     }
 
     /// 本文件受管緩衝區的目前用量、峰值與上限，包含物件與共用內容串流快取。
@@ -352,10 +363,23 @@ impl<'a> PdfDocument<'a> {
     }
 }
 
+/// 已排序的頁框及其十進位來源。
+#[derive(Debug, Clone, Copy)]
+struct PageBox {
+    value: [f64; 4],
+    exact: Option<[Decimal; 4]>,
+}
+
+/// 依原始十進位值選取，不受 binary64 相等影響。
+fn pick(a: Decimal, b: Decimal, wanted: Ordering) -> Option<Decimal> {
+    a.compare(b)
+        .map(|order| if order == wanted { a } else { b })
+}
+
 #[derive(Debug, Default, Clone)]
 struct Inherited {
-    media: Option<[f64; 4]>,
-    crop: Option<[f64; 4]>,
+    media: Option<PageBox>,
+    crop: Option<PageBox>,
     rotate: Option<Rotation>,
     resources: Option<Resources>,
 }
@@ -477,8 +501,17 @@ impl PageTree<'_> {
         if self.pages.len() >= self.limits.pages.min(4096) {
             return Err(Error::Limit);
         }
-        let media_box = fields.media.ok_or(Error::Malformed)?;
-        let crop_box = fields.crop.unwrap_or(media_box);
+        let media = fields.media.ok_or(Error::Malformed)?;
+        let crop = fields.crop.unwrap_or(media);
+        let (media_box, crop_box) = (media.value, crop.value);
+        let visible = media.exact.zip(crop.exact).and_then(|(m, c)| {
+            Some([
+                pick(m[0], c[0], Ordering::Greater)?,
+                pick(m[1], c[1], Ordering::Greater)?,
+                pick(m[2], c[2], Ordering::Less)?,
+                pick(m[3], c[3], Ordering::Less)?,
+            ])
+        });
         let geometry = Geometry {
             visible: [
                 media_box[0].max(crop_box[0]),
@@ -503,6 +536,7 @@ impl PageTree<'_> {
                 resources: fields.resources,
                 contents,
                 contents_visited: false,
+                visible,
             },
         )
     }
@@ -574,7 +608,7 @@ impl PageTree<'_> {
         })
     }
 
-    fn field_box(&mut self, dict: &Dict, key: &[u8]) -> Result<Option<[f64; 4]>> {
+    fn field_box(&mut self, dict: &Dict, key: &[u8]) -> Result<Option<PageBox>> {
         let Some(value) = field(dict, key) else {
             return Ok(None);
         };
@@ -583,12 +617,24 @@ impl PageTree<'_> {
             return Err(Error::Malformed);
         };
         let [x0, y0, x1, y1] = [a, b, c, d].map(|value| {
-            self.resolver
-                .direct_value(value)
-                .and_then(|direct| direct.as_deref().unwrap_or(value).number())
+            self.resolver.direct_value(value).and_then(|direct| {
+                let value = direct.as_deref().unwrap_or(value);
+                Ok((value.number()?, value.decimal()))
+            })
         });
-        let (x0, y0, x1, y1) = (x0?, y0?, x1?, y1?);
-        Ok(Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]))
+        let ((x0, a), (y0, b), (x1, c), (y1, d)) = (x0?, y0?, x1?, y1?);
+        let exact = a.zip(b).zip(c.zip(d)).and_then(|((a, b), (c, d))| {
+            Some([
+                pick(a, c, Ordering::Less)?,
+                pick(b, d, Ordering::Less)?,
+                pick(a, c, Ordering::Greater)?,
+                pick(b, d, Ordering::Greater)?,
+            ])
+        });
+        Ok(Some(PageBox {
+            value: [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)],
+            exact,
+        }))
     }
 
     fn field_with<T>(
@@ -1342,6 +1388,93 @@ mod replay_tests {
         assert_eq!(pool.usage().live, baseline);
     }
 
+    /// 同一個覆蓋率以不同來源寫入。每筆依序為內容、資源及附加物件。
+    fn decimal_cases(raw: &str) -> Vec<(String, &'static str, Vec<String>)> {
+        let rest = format!("-{raw}");
+        let form = |matrix: &str, bbox: &str| {
+            let content = "0 0 1 1 re f";
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [{bbox}] /Matrix [{matrix}] /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            )
+        };
+        // 以 CharProc 的單位方塊把字型度量、文字位移及文字矩陣帶到同一像素。
+        let glyph = "1 0 d0 0 0 1 1 re f";
+        let type3 = |width: &str, matrix: &str| {
+            vec![
+                format!(
+                    "<< /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [{matrix}] /Encoding << /Differences [65 /N /A] >> /CharProcs << /N 7 0 R /A 6 0 R >> /FirstChar 65 /LastChar 66 /Widths [{width} 1] /FontDescriptor << >> >>"
+                ),
+                format!("<< /Length {} >>\nstream\n{glyph}\nendstream", glyph.len()),
+                "<< /Length 6 >>\nstream\n1 0 d0\nendstream".to_owned(),
+            ]
+        };
+        let font = "/Font << /F 5 0 R >>";
+        vec![
+            (format!("1 1 {raw} 1 re f"), "", vec![]),
+            (format!("{raw} w 1 1.5 m 2 1.5 l S"), "", vec![]),
+            (format!("{raw} w 1.5 2 m 1.5 1 l S"), "", vec![]),
+            (format!("{raw} 0 0 1 1 1 cm 0 0 1 1 re f"), "", vec![]),
+            (format!("0 {raw} 1 0 1 1 cm 0 0 1 1 re f"), "", vec![]),
+            (
+                format!("2 0 0 1 3 0 cm {raw} 0 0 1 -1 1 cm 0 0 .5 1 re f"),
+                "",
+                vec![],
+            ),
+            (format!("1 1 {raw} 1 re W n 1 1 1 1 re f"), "", vec![]),
+            (
+                "/L gs 1 1.5 m 2 1.5 l S".to_owned(),
+                "/ExtGState 5 0 R",
+                vec![format!("<< /L << /LW {raw} >> >>")],
+            ),
+            (
+                "/X Do".to_owned(),
+                "/XObject << /X 5 0 R >>",
+                vec![form(&format!("{raw} 0 0 1 1 1"), "0 0 1 1")],
+            ),
+            (
+                "1 0 0 1 1 1 cm /X Do".to_owned(),
+                "/XObject << /X 5 0 R >>",
+                vec![form("1 0 0 1 0 0", &format!("0 0 {raw} 1"))],
+            ),
+            (
+                "BT /F 1 Tf 1 0 0 1 1 1 Tm (B) Tj ET".to_owned(),
+                font,
+                type3("1", &format!("{raw} 0 0 1 0 0")),
+            ),
+            (
+                format!("BT /F 1 Tf {raw} 0 0 1 1 1 Tm (B) Tj ET"),
+                font,
+                type3("1", "1 0 0 1 0 0"),
+            ),
+            (
+                format!("1 1 1 1 re W n BT /F 1 Tf {raw} 1 Td (B) Tj ET"),
+                font,
+                type3("1", "1 0 0 1 0 0"),
+            ),
+            (
+                format!("1 1 1 1 re W n BT /F 1 Tf {raw} Tc 0 1 Td (AB) Tj ET"),
+                font,
+                type3("0", "1 0 0 1 0 0"),
+            ),
+            (
+                format!("1 1 1 1 re W n BT /F 1 Tf {raw} Ts 1 0 Td (B) Tj ET"),
+                font,
+                type3("1", "1 0 0 1 0 0"),
+            ),
+            (
+                format!("1 1 1 1 re W n BT /F 1000 Tf 0 1 Td [{rest} (B)] TJ ET"),
+                font,
+                type3("1", ".001 0 0 .001 0 0"),
+            ),
+            (
+                "1 1 1 1 re W n BT /F 1 Tf 0 1 Td (AB) Tj ET".to_owned(),
+                font,
+                type3(raw, "1 0 0 1 0 0"),
+            ),
+        ]
+    }
+
     #[test]
     fn source_decimal_pixels() {
         let cancel = AtomicBool::new(false);
@@ -1351,45 +1484,71 @@ mod replay_tests {
             ("0.50000000000000001", 128),
             ("0.25", 64),
         ] {
-            for (name, ops) in [
-                ("fill", format!("1 1 {raw} 1 re f")),
-                ("stroke", format!("{raw} w 1 1.5 m 2 1.5 l S")),
-                ("matrix", format!("{raw} 0 0 1 1 1 cm 0 0 1 1 re f")),
-                (
-                    "compound",
-                    format!("2 0 0 1 3 0 cm {raw} 0 0 1 -1 1 cm 0 0 .5 1 re f"),
-                ),
-            ] {
-                let data = pdf(&ops, 0);
+            for (ops, resources, objects) in decimal_cases(raw) {
+                let mut data = pdf_with_resources(&ops, 0, resources, &objects);
+                if resources == "/ExtGState 5 0 R" {
+                    let inline =
+                        b"/ExtGState << /M << /BM /Multiply /ca .5 >> /A << /ca .5 /CA .5 >> >>";
+                    let at = data
+                        .windows(inline.len())
+                        .position(|window| window == inline)
+                        .unwrap();
+                    data[at..at + inline.len()].fill(b' ');
+                }
                 let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).unwrap();
                 let input = crate::render::decimal::RenderScene::read(&mut doc, 0).unwrap();
                 let pool = doc.resolver.pool();
-                let mut out = Vec::new();
-                replay::render_scene(&input, settings(2, 2), &pool, &cancel)
-                    .unwrap()
-                    .rows(&pool, &cancel, |row| {
-                        out.extend_from_slice(row);
-                        Ok(())
-                    })
-                    .unwrap();
-                assert_eq!(out, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, alpha, 0, 0, 0, 0]);
-                let source = input.parts().1.unwrap();
-                let mut left = 16384;
-                for origin in [[1, 1], [1, 2], [2, 1], [2, 2]] {
-                    let (actual, exact) = source.pixel(origin, &cancel, &mut left).unwrap();
-                    if origin == [1, 1] {
-                        assert_eq!(actual, alpha);
-                        assert_eq!(exact, alpha != 64);
-                        println!(
-                            "source {name} {raw} {actual} exact={exact} work={}",
-                            16384 - left
-                        );
-                    } else {
-                        assert_eq!(actual, 0);
-                    }
+                let page = replay::render_scene(&input, settings(2, 2), &pool, &cancel);
+                // 字寬表不保存超過 15 位的來源。此時拒絕，不退回 binary64。
+                if ops.contains("(AB)") && !ops.contains("Tc") && raw.len() > 16 {
+                    assert!(matches!(page, Err(Error::Unsupported)), "{ops}");
+                    continue;
                 }
+                let page = page.unwrap_or_else(|error| panic!("{ops} {resources} {error:?}"));
+                let mut out = Vec::new();
+                page.rows(&pool, &cancel, |row| {
+                    out.extend_from_slice(row);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(
+                    out,
+                    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, alpha, 0, 0, 0, 0],
+                    "{raw} {ops} {resources}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn numeric_sources_cover_scene_coordinates() {
+        use crate::render::decimal::{RenderScene, audit};
+        let objects = [
+            "<< /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-V /DescendantFonts [6 0 R] >>".to_owned(),
+            "<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /FontFile2 7 0 R >> /DW 700.5 /DW2 [880.25 -100.125] /W2 [0 [-250.5 12.5 33.75]] >>".to_owned(),
+            font_stream(include_bytes!("../tests/fixtures/p3-font/test.ttf"), ""),
+        ];
+        let content = ".3 w [.1 .2] .05 d q .8 .6 -.6 .8 .1 .7 cm 1.1 1.2 m 1.3 1.4 1.5 1.6 1.7 1.8 c \
+            1.9 2.1 2.2 2.3 v 2.4 2.5 2.6 2.7 y 2.8 2.9 l h S 1.1 1.2 .3 .4 re f Q \
+            1.05 1.15 m 2.9 1.2 l 2 2.8 l h W n \
+            BT /F 1.7 Tf .13 Tc 85 Tz .4 TL .21 Ts .9 .1 -.1 .9 1.2 1.3 Tm <00010000> Tj \
+            [<0001> -120.5 <0000>] TJ .1 .2 TD <0001> ' .01 .02 <0001> \" T* <0001> Tj ET";
+        let bytes = pdf_with_resources(content, 0, "/Font << /F 5 0 R >>", &objects);
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+        let input = RenderScene::read(&mut doc, 0).expect("數值來源");
+        let (scene, trace) = input.parts();
+        let [nodes, _, records, charged, _] = trace.expect("運算圖").usage();
+        assert_eq!(records, scene.events.len());
+        assert!(nodes > 50 && charged > 0);
+        let (missing, error) = audit(&input, [1191, 1684]).expect("逐事件比較");
+        assert_eq!(missing, 0);
+        // 兩者算式相同，只差各步驟的 binary64 捨入。
+        assert!(error < 1e-9, "error={error}");
+
+        // 追蹤只旁觀，不得改變 Scene。
+        let plain = doc.read_scene(0).expect("一般讀取");
+        assert_eq!(format!("{scene:?}"), format!("{plain:?}"));
     }
 
     #[test]

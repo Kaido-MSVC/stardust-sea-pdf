@@ -75,6 +75,20 @@ impl Interval {
         })
     }
 
+    pub(super) fn min(self, rhs: Self) -> Self {
+        Self {
+            lo: self.lo.min(rhs.lo),
+            hi: self.hi.min(rhs.hi),
+        }
+    }
+
+    pub(super) fn max(self, rhs: Self) -> Self {
+        Self {
+            lo: self.lo.max(rhs.lo),
+            hi: self.hi.max(rhs.hi),
+        }
+    }
+
     pub(super) fn unit(self) -> Self {
         Self {
             lo: self.lo.clamp(0., 1.),

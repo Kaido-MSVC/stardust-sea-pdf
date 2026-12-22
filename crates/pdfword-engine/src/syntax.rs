@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{Limits, MAX_INPUT_BYTES};
 
+pub(crate) mod number;
 pub(crate) mod object;
 pub(crate) mod resolver;
 pub(crate) mod xref;

@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::is_pdf_whitespace;
+use super::number::{Decimal, Number};
 use crate::{Error, Result};
 
 const MAX_TOKENS: usize = 1_000_000;
@@ -25,7 +26,9 @@ pub(crate) enum Value {
     True,
     False,
     Int(i64),
-    Real(f64),
+    Real(Number),
+    /// 位數較多、無法由 binary64 還原來源的實數。
+    Long(Rc<(f64, Decimal)>),
     Name(Vec<u8>),
     Bytes(Vec<u8>),
     Array(Vec<Value>),
@@ -87,9 +90,33 @@ impl Value {
     )]
     pub(crate) fn number(&self) -> Result<f64> {
         match self {
-            Self::Real(n) => Ok(*n),
+            Self::Real(n) => Ok(n.value()),
+            Self::Long(long) => Ok(long.0),
             Self::Int(n) => Ok(*n as f64),
             _ => Err(Error::Malformed),
+        }
+    }
+
+    /// 原始十進位值。字串過長時沒有來源。
+    pub(crate) fn decimal(&self) -> Option<Decimal> {
+        match self {
+            Self::Real(n) => n.decimal(),
+            Self::Long(long) => Some(long.1),
+            Self::Int(n) => Some(Decimal {
+                coefficient: i128::from(*n),
+                scale: 0,
+            }),
+            _ => None,
+        }
+    }
+
+    /// 固定大小的數值，供數量較多的度量表使用。位數較多時只保留 binary64。
+    pub(crate) fn compact(&self) -> Result<Number> {
+        match self {
+            Self::Real(n) => Ok(*n),
+            _ => self
+                .number()
+                .map(|value| Number::new(value, self.decimal())),
         }
     }
 }
@@ -325,12 +352,17 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
             return Err(Error::Malformed);
         }
         if body.contains('.') {
-            return text
+            let value = text
                 .parse::<f64>()
                 .ok()
                 .filter(|n| n.is_finite())
-                .map(Value::Real)
-                .ok_or(Error::Malformed);
+                .ok_or(Error::Malformed)?;
+            let exact = Decimal::parse(word);
+            let number = Number::new(value, exact);
+            return Ok(match exact {
+                Some(exact) if !number.is_complete() => Value::Long(Rc::new((value, exact))),
+                _ => Value::Real(number),
+            });
         }
         let integer = text.parse::<i64>().map_err(|_| Error::Malformed)?;
         if self.references && word.iter().all(u8::is_ascii_digit) {

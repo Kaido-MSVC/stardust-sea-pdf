@@ -6,6 +6,8 @@ use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::font::{Font, with_value};
+use crate::render::numeric::{Id, State, Trace};
+use crate::syntax::number::Number;
 use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, cancelled, push, required};
 use crate::syntax::resolver::Resolver;
 use crate::{Cluster, Error, Geometry, Limits, Mapping, Result, Source};
@@ -280,6 +282,7 @@ struct Graphics {
     clip_id: Option<usize>,
     fill_alpha: f64,
     stroke_alpha: f64,
+    exact: State,
 }
 
 impl Default for Graphics {
@@ -301,6 +304,7 @@ impl Default for Graphics {
             clip_id: None,
             fill_alpha: 1.,
             stroke_alpha: 1.,
+            exact: State::default(),
         }
     }
 }
@@ -323,25 +327,58 @@ struct TextObject {
     clip_glyphs: crate::buffers::ManagedVec<usize>,
     matrix: Matrix,
     line: Matrix,
+    exact_matrix: [Id; 6],
+    exact_line: [Id; 6],
 }
 
 impl TextObject {
-    fn shift(&mut self, x: f64, y: f64) -> Result<()> {
+    fn shift(&mut self, [x, y]: [f64; 2], exact: [Id; 2], trace: &mut Trace) -> Result<()> {
         self.line = self.line.compose(Matrix::translate(x, y))?;
         self.matrix = self.line;
+        self.exact_line = trace.translate(self.exact_line, exact);
+        self.exact_matrix = self.exact_line;
         Ok(())
     }
 }
 
-#[derive(Default)]
 struct PathBuilder {
     pieces: Vec<PathSegment>,
     current: Option<[f64; 2]>,
     first: Option<[f64; 2]>,
     clip: Option<FillRule>,
+    /// 依路徑段順序保存控制點來源。未追蹤時保持空白。
+    exact: Vec<Id>,
+    exact_current: [Id; 2],
+    exact_first: [Id; 2],
+}
+
+impl Default for PathBuilder {
+    fn default() -> Self {
+        Self {
+            pieces: Vec::new(),
+            current: None,
+            first: None,
+            clip: None,
+            exact: Vec::new(),
+            exact_current: [Id::MISSING; 2],
+            exact_first: [Id::MISSING; 2],
+        }
+    }
 }
 
 impl PathBuilder {
+    /// 與 [`Self::add`] 成對呼叫。空白控制點代表閉合路徑。
+    fn trace(&mut self, piece: PathSegment, points: &[[Id; 2]]) -> Result<()> {
+        for &id in points.as_flattened() {
+            push(&mut self.exact, id)?;
+        }
+        self.exact_current = points.last().copied().unwrap_or(self.exact_first);
+        if matches!(piece, PathSegment::Move(_)) {
+            self.exact_first = self.exact_current;
+        }
+        self.add(piece)
+    }
+
     fn add(&mut self, piece: PathSegment) -> Result<()> {
         match piece {
             PathSegment::Move(point) => {
@@ -359,13 +396,26 @@ impl PathBuilder {
         push(&mut self.pieces, piece)
     }
 
-    fn rectangle(&mut self, matrix: Matrix, [x, y, w, h]: [f64; 4]) -> Result<()> {
+    fn rectangle(
+        &mut self,
+        matrix: Matrix,
+        [x, y, w, h]: [f64; 4],
+        exact: Option<[[Id; 2]; 4]>,
+    ) -> Result<()> {
         let points = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
-        self.add(PathSegment::Move(matrix.point(points[0])?))?;
+        let exact = exact.as_ref().map_or(&[][..], |exact| exact);
+        let mut exact = exact.chunks(1);
+        self.trace(
+            PathSegment::Move(matrix.point(points[0])?),
+            exact.next().unwrap_or_default(),
+        )?;
         for point in &points[1..] {
-            self.add(PathSegment::Line(matrix.point(*point)?))?;
+            self.trace(
+                PathSegment::Line(matrix.point(*point)?),
+                exact.next().unwrap_or_default(),
+            )?;
         }
-        self.add(PathSegment::Close)
+        self.trace(PathSegment::Close, &[])
     }
 
     #[expect(clippy::float_cmp, reason = "只接受精確對齊的矩形裁切")]
@@ -432,6 +482,7 @@ pub(crate) struct Interpreter<'r, 'pdf> {
     ops: u32,
     scalar_count: usize,
     pub(crate) current: Option<(ObjectRef, usize)>,
+    pub(crate) trace: Trace,
 }
 
 type Spans = [(usize, ObjectRef)];
@@ -445,6 +496,7 @@ enum StreamKind {
 impl<'r, 'pdf> Interpreter<'r, 'pdf> {
     pub(crate) fn new(resolver: &'r mut Resolver<'pdf>, limits: Limits, page: u32) -> Self {
         let cancel = resolver.cancel_flag();
+        let trace = Trace::off(&resolver.pool());
         Self {
             resolver,
             cancel,
@@ -461,6 +513,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             ops: 0,
             scalar_count: 0,
             current: None,
+            trace,
         }
     }
 
@@ -473,6 +526,10 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
     ) -> Result<Scene> {
         let graphics = Graphics {
             clip: Some(geometry.visible),
+            exact: State {
+                clip: self.trace.view(),
+                ..State::default()
+            },
             ..Graphics::default()
         };
         self.stream(data, spans, resources, graphics, 0, StreamKind::Content)?;
@@ -594,10 +651,11 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         cancelled(self.cancel)
     }
 
-    fn event(&mut self, event: Event) -> Result<()> {
+    fn event(&mut self, event: Event, state: State, data: &[Id]) -> Result<()> {
         if self.events.len() + self.clips.len() >= 500_000 {
             return Err(Error::Limit);
         }
+        self.trace.record(state, data);
         push(&mut self.events, event)
     }
 
@@ -623,17 +681,25 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 Ok(())
             }
             b"cm" => {
-                frame.graphics.transform =
-                    frame.graphics.transform.compose(Matrix(numbers(args)?))?;
+                let g = &mut frame.graphics;
+                g.transform = g.transform.compose(Matrix(numbers(args)?))?;
+                let local = self.trace.values(args);
+                g.exact.ctm = self.trace.compose(g.exact.ctm, local);
                 Ok(())
             }
             b"Do" => self.xobject(resources, only(args)?.name()?, &frame.graphics, source),
             b"gs" => self.ext_state(resources, only(args)?.name()?, &mut frame.graphics),
             b"w" | b"J" | b"j" | b"M" | b"d" | b"g" | b"G" | b"rg" | b"RG" | b"k" | b"K" => {
-                graphics_parameter(op, args, &mut frame.graphics, self.resolver)
+                graphics_parameter(
+                    op,
+                    args,
+                    &mut frame.graphics,
+                    self.resolver,
+                    &mut self.trace,
+                )
             }
             b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" | b"W" | b"W*" => {
-                path_operator(op, args, frame)
+                path_operator(op, args, frame, &mut self.trace)
             }
             b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" => {
                 self.paint(op, args, frame, source)
@@ -647,18 +713,20 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         }
     }
 
-    fn save_clip(&mut self, parent: Option<usize>, shape: ClipShape) -> Result<usize> {
+    fn save_clip(&mut self, parent: Option<usize>, shape: ClipShape, data: &[Id]) -> Result<usize> {
         if self.events.len() + self.clips.len() >= 500_000 {
             return Err(Error::Limit);
         }
         let id = self.clips.len();
         push(&mut self.clips, ClipNode { parent, shape })?;
+        self.trace.record_clip(data);
         Ok(id)
     }
 
     fn path_clip(&mut self, g: &mut Graphics, path: &PathBuilder, rule: FillRule) -> Result<()> {
         if let Ok(rect) = path.clipping_rect() {
             g.clip = Some(intersect(g.clip, rect));
+            g.exact.clip = self.trace.clip(g.exact.clip, &path.exact);
         } else {
             let mut segments = crate::buffers::ManagedVec::new(&self.resolver.pool());
             segments.extend_from_slice(&path.pieces)?;
@@ -668,6 +736,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                     fill_rule: rule,
                     segments,
                 }),
+                &path.exact,
             )?);
         }
         Ok(())
@@ -684,9 +753,10 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         let mut path = std::mem::take(&mut frame.path);
         let g = &mut frame.graphics;
         if matches!(op, b"s" | b"b" | b"b*") {
-            path.add(PathSegment::Close)?;
+            path.trace(PathSegment::Close, &[])?;
         }
         let old_clip = (g.clip, g.clip_id);
+        let exact = g.exact;
         if let Some(rule) = path.clip {
             self.path_clip(g, &path, rule)?;
         }
@@ -701,7 +771,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                     FillRule::NonZero
                 },
             ));
-            self.event(Event::Path(Path {
+            let event = Event::Path(Path {
                 source,
                 stroke_ctm: g.transform,
                 blend_mode: g.blend_mode,
@@ -719,7 +789,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 clip_id: old_clip.1,
                 fill_alpha: g.fill_alpha,
                 stroke_alpha: g.stroke_alpha,
-            }))?;
+            });
+            self.event(event, exact, &path.exact)?;
         }
         Ok(())
     }
@@ -755,10 +826,15 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             graphics.transform = graphics
                 .transform
                 .compose(Matrix(numbers(value.array()?)?))?;
+            let local = self.trace.values(value.array()?);
+            graphics.exact.ctm = self.trace.compose(graphics.exact.ctm, local);
         }
-        let [l, b, r, t] = numbers(required(dict, b"BBox")?.array()?)?;
+        let bbox = required(dict, b"BBox")?.array()?;
+        let [l, b, r, t] = numbers(bbox)?;
+        let corners = self.trace.values(bbox);
+        let exact = self.trace.corners(graphics.exact.ctm, corners);
         let mut rectangle = PathBuilder::default();
-        rectangle.rectangle(graphics.transform, [l, b, r - l, t - b])?;
+        rectangle.rectangle(graphics.transform, [l, b, r - l, t - b], exact)?;
         self.path_clip(&mut graphics, &rectangle, FillRule::NonZero)?;
         let value = dict.get(b"Resources".as_slice());
         let direct = value
@@ -886,7 +962,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             transform.point([0., 0.])?,
         ];
         cancelled(self.cancel)?;
-        self.event(Event::Image(Placement {
+        let event = Event::Image(Placement {
             source,
             asset,
             transform,
@@ -896,12 +972,14 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             alpha: graphics.fill_alpha,
             interpolate,
             blend_mode: graphics.blend_mode,
-        }))?;
+        });
+        self.event(event, graphics.exact, &[])?;
         self.image_pixels += count;
         Ok(())
     }
 
     fn ext_state(&mut self, resources: &Dict, name: &[u8], graphics: &mut Graphics) -> Result<()> {
+        let trace = &mut self.trace;
         resource(
             self.resolver,
             resources,
@@ -923,11 +1001,17 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                                     })?;
                             }
                             b"SMask" if val.name()? == b"None" => {}
-                            b"LW" => graphics.width = nonnegative(val.number()?)?,
+                            b"LW" => {
+                                graphics.width = nonnegative(val.number()?)?;
+                                graphics.exact.width = trace.value(val);
+                            }
                             b"LC" => graphics.cap = enum_int(val, 2)?,
                             b"LJ" => graphics.join = enum_int(val, 2)?,
-                            b"ML" => graphics.miter = nonnegative(val.number()?)?,
-                            b"D" => set_dash(val.array()?, graphics, &resolver.pool())?,
+                            b"ML" => {
+                                graphics.miter = nonnegative(val.number()?)?;
+                                graphics.exact.miter = trace.value(val);
+                            }
+                            b"D" => set_dash(val.array()?, graphics, &resolver.pool(), trace)?,
                             _ => return Err(Error::Unsupported),
                         }
                     }
@@ -1071,7 +1155,12 @@ fn enum_int(value: &Value, max: u8) -> Result<u8> {
     }
 }
 
-fn set_dash(args: &[Value], graphics: &mut Graphics, pool: &Rc<BufferPool>) -> Result<()> {
+fn set_dash(
+    args: &[Value],
+    graphics: &mut Graphics,
+    pool: &Rc<BufferPool>,
+    trace: &mut Trace,
+) -> Result<()> {
     let [dash, phase] = args else {
         return Err(Error::Malformed);
     };
@@ -1088,6 +1177,8 @@ fn set_dash(args: &[Value], graphics: &mut Graphics, pool: &Rc<BufferPool>) -> R
         return Err(Error::Malformed);
     }
     graphics.phase = nonnegative(phase.number()?)?;
+    graphics.exact.phase = trace.value(phase);
+    graphics.exact.dash = trace.list(numbers);
     graphics.dash = DashPattern((!result.is_empty()).then(|| Rc::new(result)));
     Ok(())
 }
@@ -1097,10 +1188,12 @@ fn graphics_parameter(
     args: &[Value],
     graphics: &mut Graphics,
     resolver: &Resolver<'_>,
+    trace: &mut Trace,
 ) -> Result<()> {
     let color = match op {
         b"w" => {
             graphics.width = nonnegative(only(args)?.number()?)?;
+            graphics.exact.width = trace.value(only(args)?);
             return Ok(());
         }
         b"J" => {
@@ -1113,9 +1206,10 @@ fn graphics_parameter(
         }
         b"M" => {
             graphics.miter = nonnegative(only(args)?.number()?)?;
+            graphics.exact.miter = trace.value(only(args)?);
             return Ok(());
         }
-        b"d" => return set_dash(args, graphics, &resolver.pool()),
+        b"d" => return set_dash(args, graphics, &resolver.pool(), trace),
         b"g" | b"G" => [only(args)?.number()?; 3],
         b"rg" | b"RG" => numbers(args)?,
         b"k" | b"K" => {
@@ -1134,14 +1228,25 @@ fn graphics_parameter(
 }
 
 #[expect(clippy::many_single_char_names, reason = "參數對應 PDF 曲線控制點")]
-fn path_operator(op: &[u8], args: &[Value], frame: &mut Frame) -> Result<()> {
+fn path_operator(op: &[u8], args: &[Value], frame: &mut Frame, trace: &mut Trace) -> Result<()> {
     let matrix = frame.graphics.transform;
+    let ctm = frame.graphics.exact.ctm;
     let path = &mut frame.path;
+    let mut exact = [[Id::MISSING; 2]; 3];
     let piece = match op {
-        b"m" => PathSegment::Move(matrix.point(numbers(args)?)?),
-        b"l" => PathSegment::Line(matrix.point(numbers(args)?)?),
+        b"m" => {
+            exact[0] = trace.pair(ctm, args);
+            PathSegment::Move(matrix.point(numbers(args)?)?)
+        }
+        b"l" => {
+            exact[0] = trace.pair(ctm, args);
+            PathSegment::Line(matrix.point(numbers(args)?)?)
+        }
         b"c" => {
             let [x, y, u, v, s, t] = numbers(args)?;
+            for (exact, pair) in exact.iter_mut().zip(args.chunks_exact(2)) {
+                *exact = trace.pair(ctm, pair);
+            }
             PathSegment::Cubic([
                 matrix.point([x, y])?,
                 matrix.point([u, v])?,
@@ -1150,6 +1255,11 @@ fn path_operator(op: &[u8], args: &[Value], frame: &mut Frame) -> Result<()> {
         }
         b"v" => {
             let [u, v, s, t] = numbers(args)?;
+            exact = [
+                path.exact_current,
+                trace.pair(ctm, &args[..2]),
+                trace.pair(ctm, &args[2..]),
+            ];
             PathSegment::Cubic([
                 path.current.ok_or(Error::Malformed)?,
                 matrix.point([u, v])?,
@@ -1159,13 +1269,19 @@ fn path_operator(op: &[u8], args: &[Value], frame: &mut Frame) -> Result<()> {
         b"y" => {
             let [x, y, s, t] = numbers(args)?;
             let last = matrix.point([s, t])?;
+            let end = trace.pair(ctm, &args[2..]);
+            exact = [trace.pair(ctm, &args[..2]), end, end];
             PathSegment::Cubic([matrix.point([x, y])?, last, last])
         }
         b"h" => {
             empty(args)?;
             PathSegment::Close
         }
-        b"re" => return path.rectangle(matrix, numbers(args)?),
+        b"re" => {
+            let values = trace.values(args);
+            let exact = trace.rectangle(ctm, values);
+            return path.rectangle(matrix, numbers(args)?, exact);
+        }
         b"W" | b"W*" => {
             empty(args)?;
             path.clip = Some(if op == b"W" {
@@ -1177,7 +1293,19 @@ fn path_operator(op: &[u8], args: &[Value], frame: &mut Frame) -> Result<()> {
         }
         _ => return Err(Error::Unsupported),
     };
-    path.add(piece)
+    let count = match piece {
+        PathSegment::Move(_) | PathSegment::Line(_) => 1,
+        PathSegment::Cubic(_) => 3,
+        PathSegment::Close => 0,
+    };
+    path.trace(
+        piece,
+        if trace.is_live() {
+            &exact[..count]
+        } else {
+            &[]
+        },
+    )
 }
 
 impl Interpreter<'_, '_> {
@@ -1294,6 +1422,7 @@ impl Interpreter<'_, '_> {
         source: Source,
     ) -> Result<()> {
         let style = &mut frame.graphics.text;
+        let exact = &mut frame.graphics.exact;
         match op {
             b"BT" => {
                 empty(args)?;
@@ -1304,6 +1433,8 @@ impl Interpreter<'_, '_> {
                     clip_glyphs: crate::buffers::ManagedVec::new(&self.resolver.pool()),
                     matrix: Matrix::IDENTITY,
                     line: Matrix::IDENTITY,
+                    exact_matrix: Id::IDENTITY,
+                    exact_line: Id::IDENTITY,
                 });
             }
             b"ET" => {
@@ -1311,10 +1442,12 @@ impl Interpreter<'_, '_> {
                 let text = frame.text.take().ok_or(Error::Malformed)?;
                 if !text.clip_glyphs.is_empty() {
                     let clip = Rc::new(TextClip(text.clip_glyphs));
-                    frame.graphics.clip_id = Some(
-                        self.save_clip(frame.graphics.clip_id, ClipShape::Text(Rc::clone(&clip)))?,
-                    );
-                    self.event(Event::TextClip(clip))?;
+                    frame.graphics.clip_id = Some(self.save_clip(
+                        frame.graphics.clip_id,
+                        ClipShape::Text(Rc::clone(&clip)),
+                        &[],
+                    )?);
+                    self.event(Event::TextClip(clip), frame.graphics.exact, &[])?;
                 }
             }
             b"Tf" => {
@@ -1333,12 +1466,29 @@ impl Interpreter<'_, '_> {
                 style.font_name = Rc::from(font.name.as_slice());
                 style.font = Some(font);
                 style.size = size.number()?;
+                exact.size = self.trace.value(size);
             }
-            b"Tc" => style.char_space = only(args)?.number()?,
-            b"Tw" => style.word_space = only(args)?.number()?,
-            b"Tz" => style.horizontal = only(args)?.number()? / 100.,
-            b"TL" => style.leading = only(args)?.number()?,
-            b"Ts" => style.rise = only(args)?.number()?,
+            b"Tc" => {
+                style.char_space = only(args)?.number()?;
+                exact.char_space = self.trace.value(only(args)?);
+            }
+            b"Tw" => {
+                style.word_space = only(args)?.number()?;
+                exact.word_space = self.trace.value(only(args)?);
+            }
+            b"Tz" => {
+                style.horizontal = only(args)?.number()? / 100.;
+                let percent = self.trace.value(only(args)?);
+                exact.horizontal = self.trace.scaled(percent, 1, 2);
+            }
+            b"TL" => {
+                style.leading = only(args)?.number()?;
+                exact.leading = self.trace.value(only(args)?);
+            }
+            b"Ts" => {
+                style.rise = only(args)?.number()?;
+                exact.rise = self.trace.value(only(args)?);
+            }
             b"Tr" => {
                 let mode = enum_int(only(args)?, 7)?;
                 if mode < 4
@@ -1358,17 +1508,22 @@ impl Interpreter<'_, '_> {
                         let matrix = Matrix(numbers(args)?);
                         text.matrix = matrix;
                         text.line = matrix;
+                        text.exact_line = self.trace.values(args);
+                        text.exact_matrix = text.exact_line;
                     }
                     b"Td" | b"TD" => {
                         let [x, y] = numbers(args)?;
+                        let offset = self.trace.values(args);
                         if op == b"TD" {
                             style.leading = -y;
+                            exact.leading = self.trace.scaled(offset[1], -1, 0);
                         }
-                        text.shift(x, y)?;
+                        text.shift([x, y], offset, &mut self.trace)?;
                     }
                     b"T*" => {
                         empty(args)?;
-                        text.shift(0., -style.leading)?;
+                        let offset = [Id::ZERO, self.trace.scaled(exact.leading, -1, 0)];
+                        text.shift([0., -style.leading], offset, &mut self.trace)?;
                     }
                     b"Tj" => self.show(
                         only(args)?.bytes()?,
@@ -1387,7 +1542,8 @@ impl Interpreter<'_, '_> {
                         )?;
                     }
                     b"'" => {
-                        text.shift(0., -style.leading)?;
+                        let offset = [Id::ZERO, self.trace.scaled(exact.leading, -1, 0)];
+                        text.shift([0., -style.leading], offset, &mut self.trace)?;
                         self.show(
                             only(args)?.bytes()?,
                             &frame.graphics,
@@ -1402,7 +1558,10 @@ impl Interpreter<'_, '_> {
                         };
                         style.word_space = word.number()?;
                         style.char_space = character.number()?;
-                        text.shift(0., -style.leading)?;
+                        exact.word_space = self.trace.value(word);
+                        exact.char_space = self.trace.value(character);
+                        let offset = [Id::ZERO, self.trace.scaled(exact.leading, -1, 0)];
+                        text.shift([0., -style.leading], offset, &mut self.trace)?;
                         self.show(string.bytes()?, &frame.graphics, text, source, resources)?;
                     }
                     _ => return Err(Error::Unsupported),
@@ -1436,6 +1595,16 @@ impl Interpreter<'_, '_> {
                     Matrix::translate(spacing * graphics.text.horizontal, 0.)
                 };
                 text.matrix = text.matrix.compose(offset)?;
+                let state = &graphics.exact;
+                let adjustment = self.trace.value(value);
+                let adjustment = self.trace.scaled(adjustment, -1, 3);
+                let spacing = self.trace.product(adjustment, state.size);
+                let offset = if font.is_vertical() {
+                    [Id::ZERO, spacing]
+                } else {
+                    [self.trace.product(spacing, state.horizontal), Id::ZERO]
+                };
+                text.exact_matrix = self.trace.translate(text.exact_matrix, offset);
             }
         }
         Ok(())
@@ -1482,7 +1651,8 @@ impl Interpreter<'_, '_> {
         while !remaining.is_empty() {
             let (length, raw) = font.read_code(remaining)?;
             let scale = style.size / 1000.;
-            let width = font.advance(raw);
+            let advance = font.advance(raw);
+            let width = advance.value();
             let word = if length == 1 && raw == 32 {
                 style.word_space
             } else {
@@ -1498,8 +1668,9 @@ impl Interpreter<'_, '_> {
                     ],
                     [0., 0.],
                 )
-            } else if let Some([advance_y, origin_x, origin_y]) = font.vertical_position(raw, width)
-            {
+            } else if let Some(([advance_y, origin_y], origin_x)) = font.vertical_position(raw) {
+                let [advance_y, origin_y] = [advance_y.value(), origin_y.value()];
+                let origin_x = origin_x.map_or(width / 2., Number::value);
                 (
                     [0., advance_y * scale + spacing],
                     [-origin_x * scale * style.horizontal, -origin_y * scale],
@@ -1507,6 +1678,17 @@ impl Interpreter<'_, '_> {
             } else {
                 ([(width * scale + spacing) * style.horizontal, 0.], [0., 0.])
             };
+            let exact = self.trace.advance(
+                &graphics.exact,
+                font.type3.as_ref().map(|type3| &type3.source),
+                advance,
+                font.vertical_position(raw),
+                if length == 1 && raw == 32 {
+                    graphics.exact.word_space
+                } else {
+                    Id::ZERO
+                },
+            );
             let baseline = graphics
                 .transform
                 .compose(text.matrix)?
@@ -1582,7 +1764,7 @@ impl Interpreter<'_, '_> {
                     return Err(Error::Unsupported);
                 }
             }
-            self.event(Event::Text(Text {
+            let event = Event::Text(Text {
                 char_proc: font.type3.is_some(),
                 stroke_style: graphics.text_stroke(),
                 blend_mode: graphics.blend_mode,
@@ -1601,11 +1783,18 @@ impl Interpreter<'_, '_> {
                 clip_id: graphics.clip_id,
                 fill_alpha: graphics.fill_alpha,
                 stroke_alpha: graphics.stroke_alpha,
-            }))?;
+            });
+            let data = crate::render::numeric::text_data(text.exact_matrix, &graphics.exact, exact);
+            self.event(event, graphics.exact, &data)?;
             if font.type3.is_some() && mode != 3 {
                 let mut local = graphics.clone();
                 local.transform = glyph_transform;
                 local.glyph_path = true;
+                if let Some(type3) = &font.type3 {
+                    local.exact.ctm =
+                        self.trace
+                            .glyph(&graphics.exact, text.exact_matrix, &type3.source);
+                }
                 self.char_proc(font, raw, resources, local)?;
             }
             source.offset = source
@@ -1614,6 +1803,7 @@ impl Interpreter<'_, '_> {
                 .ok_or(Error::Limit)?;
             remaining = &remaining[length..];
             text.matrix = text.matrix.compose(Matrix::translate(step[0], step[1]))?;
+            text.exact_matrix = self.trace.translate(text.exact_matrix, exact.step);
             if self.events.len() % 1024 == 0 {
                 cancelled(self.cancel)?;
             }
@@ -1706,10 +1896,14 @@ mod stroke_state_tests {
             Value::Array(vec![Value::Int(1), Value::Int(2)]),
             Value::Int(0),
         ];
-        set_dash(&args, &mut state, &pool).expect("雙間隔預算");
+        let mut trace = super::Trace::off(&pool);
+        set_dash(&args, &mut state, &pool, &mut trace).expect("雙間隔預算");
         assert_eq!(pool.usage().live, 2 * size_of::<f64>());
         let saved = state.clone();
-        assert_eq!(set_dash(&args, &mut state, &pool), Err(Error::Limit));
+        assert_eq!(
+            set_dash(&args, &mut state, &pool, &mut trace),
+            Err(Error::Limit)
+        );
         assert_eq!(&*state.dash, &[1., 2.]);
         drop(state);
         assert_eq!(pool.usage().live, 2 * size_of::<f64>());

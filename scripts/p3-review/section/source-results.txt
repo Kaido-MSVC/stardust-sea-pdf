@@ -1,0 +1,14 @@
+fill: exact=2000 limit=0 pixels=51000
+line: exact=1968 limit=32 pixels=50184
+form: exact=2000 limit=0 pixels=51000
+text: exact=2000 limit=0 pixels=51000
+page 0 0 nodes=2814 ids=5107 events=474 bytes=243712 depth=0 missing=0 error=1.592e-12 plain_us=2333 trace_us=2783
+page 1 0 nodes=9088 ids=10455 events=1008 bytes=815104 depth=0 missing=0 error=1.592e-12 plain_us=6880 trace_us=8370
+page 1 1 nodes=5632 ids=8206 events=746 bytes=487424 depth=0 missing=0 error=2.047e-12 plain_us=5514 trace_us=6432
+page 2 0 nodes=8387 ids=9874 events=953 bytes=815104 depth=0 missing=0 error=1.592e-12 plain_us=6855 trace_us=8318
+page 2 1 nodes=5673 ids=8206 events=746 bytes=487424 depth=0 missing=0 error=2.047e-12 plain_us=5786 trace_us=6791
+page 3 0 nodes=6811 ids=13473 events=1230 bytes=581632 depth=0 missing=0 error=1.592e-12 plain_us=3135 trace_us=4269
+page 4 0 nodes=7642 ids=10626 events=1000 bytes=487424 depth=0 missing=0 error=2.502e-12 plain_us=70600 trace_us=73440
+page 4 1 nodes=13605 ids=19168 events=1746 bytes=974848 depth=0 missing=0 error=3.184e-12 plain_us=3851 trace_us=6264
+page 4 2 nodes=6086 ids=7875 events=720 bytes=454656 depth=0 missing=0 error=3.184e-12 plain_us=69643 trace_us=70090
+page 5 0 nodes=8790 ids=12528 events=1140 bytes=909312 depth=0 missing=0 error=2.502e-12 plain_us=4922 trace_us=5502
