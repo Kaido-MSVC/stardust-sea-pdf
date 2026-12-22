@@ -345,6 +345,7 @@ mod tests {
         let make_text = |source| Text {
             char_proc: false,
             stroke_style: pdfword_engine::content::TextStroke::default(),
+            synthetic_blank: None,
             blend_mode: pdfword_engine::content::BlendMode::Normal,
             outline: None,
             glyph_transform: Matrix([1., 0., 0., 1., 0., 0.]),

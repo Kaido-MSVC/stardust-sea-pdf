@@ -6,6 +6,8 @@ use crate::{Error, Result};
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
 
+use crate::render::stroke::section::algebra::{Cubic, Point, Vector, abs, dot, path};
+
 mod union;
 pub(crate) use union::green;
 pub(crate) use union::tree::probe;
@@ -13,9 +15,6 @@ pub(crate) use union::tree::probe;
 const TOL: f64 = 1. / 65536.;
 const EDGES: usize = 4096;
 const BUDGET: usize = 196_608;
-type Point = [f64; 2];
-type Vector = [I; 2];
-type Cubic = [Point; 4];
 
 #[derive(Clone, Copy)]
 struct Pair {
@@ -27,10 +26,6 @@ struct Pair {
 
 fn mid(a: Vector, b: Vector) -> Vector {
     std::array::from_fn(|k| a[k].add(b[k]).mul(I::at(0.5)))
-}
-
-fn abs(a: I) -> f64 {
-    a.lo.abs().max(a.hi.abs())
 }
 
 // 法向估計只用來選取候選係數。正確性由下方 Bernstein 係數另行證明。
@@ -54,9 +49,6 @@ fn candidate(d: [Vector; 3]) -> Option<Cubic> {
     Some(n)
 }
 
-fn dot(a: Vector, b: Vector) -> I {
-    a[0].mul(b[0]).add(a[1].mul(b[1]))
-}
 fn ratio(a: i128, b: i128) -> I {
     I::integer(a).div_positive(I::integer(b))
 }
@@ -203,45 +195,6 @@ impl<'a> Probe<'a> {
         };
         self.branch(index, d, [0., 1.], 0)
     }
-}
-
-#[expect(clippy::float_cmp, reason = "閉合點必須完全重合")]
-fn path(
-    segments: &[PathSegment],
-    map: Matrix,
-    mut visit: impl FnMut(usize, &str, Cubic) -> Result<()>,
-) -> Result<()> {
-    let mut start = None;
-    let mut current = None;
-    for (i, segment) in segments.iter().enumerate() {
-        match *segment {
-            PathSegment::Move(p) => {
-                start = Some(map.point(p)?);
-                current = start;
-            }
-            PathSegment::Line(p) => {
-                let a = current.ok_or(Error::InvalidGeometry)?;
-                let b = map.point(p)?;
-                visit(i, "L", [a, a, b, b])?;
-                current = Some(b);
-            }
-            PathSegment::Cubic([b, c, end]) => {
-                let a = current.ok_or(Error::InvalidGeometry)?;
-                let end = map.point(end)?;
-                visit(i, "C", [a, map.point(b)?, map.point(c)?, end])?;
-                current = Some(end);
-            }
-            PathSegment::Close => {
-                let a = current.ok_or(Error::InvalidGeometry)?;
-                let b = start.ok_or(Error::InvalidGeometry)?;
-                if a != b {
-                    visit(i, "L", [a, a, b, b])?;
-                }
-                current = start;
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn measure(

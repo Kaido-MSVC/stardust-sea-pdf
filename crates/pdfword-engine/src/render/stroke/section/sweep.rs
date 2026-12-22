@@ -450,9 +450,13 @@ impl Trial<'_> {
     }
 
     pub(super) fn scan(&mut self) -> Result<()> {
+        #[cfg(test)]
         let start = std::time::Instant::now();
         self.sort()?;
-        self.meter.ledger.sort_us += start.elapsed().as_micros();
+        #[cfg(test)]
+        {
+            self.meter.stats.sort_us += start.elapsed().as_micros();
+        }
         let mut row = Row {
             hits: ManagedVec::new(self.pool),
             sum: ManagedVec::new(self.pool),
@@ -569,8 +573,6 @@ mod tests {
             det: I::ONE,
             edges: ManagedVec::new(&pool),
             tol: 1e-5,
-            max_edges: 0,
-            folds: 0,
             passes: 1,
         };
         for (x, lo, hi, w) in [

@@ -9,6 +9,7 @@ use super::{
     Result, Vector, Work, dot, path, push,
 };
 use crate::render::coverage::Rational as Q;
+use crate::render::stroke::section::algebra::{Polynomial, add, mul, scale, sub};
 
 pub(crate) mod green;
 pub(crate) mod tree;
@@ -19,46 +20,7 @@ enum Method {
     Distance,
 }
 
-#[derive(Clone, Copy)]
-struct Polynomial([Vector; 4]);
-
-fn sub(a: Vector, b: Vector) -> Vector {
-    std::array::from_fn(|i| a[i].sub(b[i]))
-}
-fn add(a: Vector, b: Vector) -> Vector {
-    std::array::from_fn(|i| a[i].add(b[i]))
-}
-fn scale(a: Vector, s: f64) -> Vector {
-    a.map(|x| x.mul(I::at(s)))
-}
-fn mul(a: Vector, s: I) -> Vector {
-    a.map(|x| x.mul(s))
-}
-
 impl Polynomial {
-    fn from_points(points: Cubic, kind: &str) -> Self {
-        let [a, b, c, d] = points.map(|p| p.map(I::at));
-        if kind == "L" {
-            return Self([a, sub(d, a), [I::ZERO; 2], [I::ZERO; 2]]);
-        }
-        let u = sub(b, a);
-        let v = sub(c, b);
-        let w = sub(d, c);
-        Self([
-            a,
-            scale(u, 3.),
-            scale(sub(v, u), 3.),
-            sub(sub(w, v), sub(v, u)),
-        ])
-    }
-
-    fn evaluate(self, t: I, p: Vector) -> (Vector, Vector, Vector) {
-        let [a, b, c, d] = self.0;
-        let delta = sub(sub(p, a), mul(add(b, mul(add(c, mul(d, t)), t)), t));
-        let speed = add(b, mul(add(scale(c, 2.), mul(scale(d, 3.), t)), t));
-        (delta, speed, add(scale(c, 2.), mul(scale(d, 6.), t)))
-    }
-
     fn foot(self, t: f64, p: Vector) -> I {
         let (q, v, _) = self.evaluate(I::at(t), p);
         dot(q, v)

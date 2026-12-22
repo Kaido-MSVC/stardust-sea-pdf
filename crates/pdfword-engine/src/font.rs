@@ -8,11 +8,14 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::BufferPool;
-use crate::content::{GlyphOutline, Matrix};
+use crate::content::{BlankEncoding, GlyphOutline, Matrix, SyntheticBlankGlyph};
 use crate::syntax::number::{Decimal, Number};
 use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
 use crate::{Error, Mapping, Result};
+
+/// `WinAnsiEncoding` 與 `MacRomanEncoding` 都把此字碼定為 `space`。
+const SPACE: u32 = 0x20;
 
 #[derive(Debug)]
 pub(crate) struct Font {
@@ -27,6 +30,8 @@ pub(crate) struct Font {
     pub(crate) ascent: f64,
     pub(crate) descent: f64,
     embedded: Option<embedded::Embedded>,
+    /// 字碼 0x20 可依 ADR-016 方案 A 以合成空白替代。
+    blank: Option<SyntheticBlankGlyph>,
     outlines: RefCell<HashMap<u32, Rc<GlyphOutline>>>,
     pub(crate) type3: Option<Type3>,
 }
@@ -211,6 +216,25 @@ impl Font {
                 embedded::Embedded::load(resolver, dict)?,
             )
         };
+        let blank = if !composite
+            && subtype != b"Type3"
+            && !differences.contains_key(&SPACE)
+            && blank_mapping(&unicode)
+            && unembedded_text_font(resolver, dict)?
+        {
+            let width = lookup_width(&metrics.widths, SPACE)
+                .map(Number::value)
+                .filter(|width| width.is_finite() && *width >= 0.);
+            standard_encoding(resolver, dict)?
+                .zip(width)
+                .map(|(encoding, width)| SyntheticBlankGlyph {
+                    encoding,
+                    code: SPACE,
+                    width,
+                })
+        } else {
+            None
+        };
         Ok(Self {
             name,
             composite,
@@ -223,6 +247,7 @@ impl Font {
             ascent: metrics.ascent,
             descent: metrics.descent,
             embedded,
+            blank,
             outlines: RefCell::default(),
             type3: None,
         })
@@ -293,6 +318,11 @@ impl Font {
         Ok(result)
     }
 
+    /// 未嵌入字型的合成空白。只在沒有輪廓時由內容解譯器採用。
+    pub(crate) fn synthetic_blank(&self, raw: u32) -> Option<SyntheticBlankGlyph> {
+        self.blank.filter(|glyph| glyph.code == raw)
+    }
+
     pub(crate) fn advance(&self, code: u32) -> Number {
         lookup_width(&self.widths, code).unwrap_or(self.default_width)
     }
@@ -311,6 +341,55 @@ impl Font {
             }
         })
     }
+}
+
+/// 字碼 0x20 沒有 `ToUnicode` 對照，或對照仍是空白。
+fn blank_mapping(unicode: &Cmap) -> bool {
+    unicode
+        .values
+        .iter()
+        .filter(|((_, code), _)| *code == SPACE)
+        .all(|(_, text)| matches!(text.as_str(), " " | "\u{a0}"))
+}
+
+/// 基礎編碼必須明示。缺少時由字型程式決定，無法確認字碼的意義。
+fn standard_encoding(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Option<BlankEncoding>> {
+    let Some(encoding) = field(dict, b"Encoding") else {
+        return Ok(None);
+    };
+    with_value(resolver, encoding, |_, value| {
+        let base = match value {
+            Value::Name(name) => Some(name.as_slice()),
+            Value::Dict(dict) => field(dict, b"BaseEncoding").map(Value::name).transpose()?,
+            _ => return Err(Error::Malformed),
+        };
+        Ok(match base {
+            Some(b"WinAnsiEncoding") => Some(BlankEncoding::WinAnsi),
+            Some(b"MacRomanEncoding") => Some(BlankEncoding::MacRoman),
+            _ => None,
+        })
+    })
+}
+
+/// 描述子確認沒有任何字型程式，且宣告為使用標準拉丁字集的非符號字型。
+/// 有字型程式但格式未支援時，不算未嵌入。
+fn unembedded_text_font(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<bool> {
+    const SYMBOLIC: i64 = 1 << 2;
+    const NONSYMBOLIC: i64 = 1 << 5;
+    let Some(descriptor) = field(dict, b"FontDescriptor") else {
+        return Ok(false);
+    };
+    with_value(resolver, descriptor, |_, value| {
+        let descriptor = value.dict()?;
+        let programs: [&[u8]; 3] = [b"FontFile", b"FontFile2", b"FontFile3"];
+        if programs.iter().any(|key| field(descriptor, key).is_some()) {
+            return Ok(false);
+        }
+        let Some(&Value::Int(flags)) = field(descriptor, b"Flags") else {
+            return Ok(false);
+        };
+        Ok(flags & NONSYMBOLIC != 0 && flags & SYMBOLIC == 0)
+    })
 }
 
 struct Metrics {

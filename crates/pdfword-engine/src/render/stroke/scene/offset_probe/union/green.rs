@@ -1,22 +1,13 @@
 //! 限測試的平端法向帶。只在已證明單射的參數片內使用 Green 公式。
 mod exposed;
-pub(crate) mod section;
 use super::super::{Text, abs, composition, inverse};
 use super::{
     AtomicBool, BufferPool, EDGES, Error, I, ManagedVec, Matrix, Polynomial, Rc, Result, Vector,
     Work, add, dot, mul, path, sub,
 };
+use crate::render::stroke::section::algebra::{UNIT, coord, cross, hull, span};
 use crate::render::{curve::quantize, interval::up, storage::push_charged};
 
-fn cross(u: Vector, v: Vector) -> I {
-    u[0].mul(v[1]).sub(u[1].mul(v[0]))
-}
-fn hull(a: I, b: I) -> I {
-    I {
-        lo: a.lo.min(b.lo),
-        hi: a.hi.max(b.hi),
-    }
-}
 fn linear(m: Matrix, v: Vector) -> Vector {
     let [a, b, c, d, ..] = m.0.map(I::at);
     [a.mul(v[0]).add(c.mul(v[1])), b.mul(v[0]).add(d.mul(v[1]))]
@@ -336,20 +327,6 @@ impl<'a> Job<'a> {
         Ok(())
     }
 }
-const UNIT: I = I { lo: 0., hi: 1. };
-fn coord(n: usize) -> Result<I> {
-    Ok(I::integer(i128::try_from(n).map_err(|_| Error::Limit)?))
-}
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "僅轉換畫布內格界，尺寸至多 4096"
-)]
-fn span(v: I, len: usize) -> std::ops::Range<usize> {
-    let bound = |x: f64| (x.clamp(0., 4096.) as usize).min(len);
-    bound(v.lo.floor())..bound(v.hi.ceil())
-}
 
 pub(crate) fn measure(
     text: &Text,
@@ -427,6 +404,29 @@ pub(crate) fn measure(
         pool.usage().peak,
         style.join
     );
+}
+
+/// 供截面聯集比對的獨立參考。只適用已證明單射的單一曲段。
+pub(in crate::render) fn reference(
+    points: [[f64; 2]; 4],
+    radius: f64,
+    map: Matrix,
+    dims: [usize; 2],
+) -> Result<Vec<u8>> {
+    let pool = BufferPool::new(256 << 20);
+    let cancel = AtomicBool::new(false);
+    let mut job = Job::new(&pool, &cancel, super::BUDGET);
+    let band = Band {
+        poly: Polynomial::from_points(points, "C"),
+        map,
+        radius,
+    };
+    job.index(band, UNIT, 0)?;
+    let mut mask = vec![0; dims[0] * dims[1]];
+    job.scan(dims, |x, y, _, a| {
+        mask[dims[0] * y + x] = a.expect("同階");
+    })?;
+    Ok(mask)
 }
 
 #[cfg(test)]

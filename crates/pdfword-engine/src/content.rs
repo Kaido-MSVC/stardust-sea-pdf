@@ -152,6 +152,80 @@ pub struct Path {
     pub stroke_alpha: f64,
 }
 
+/// 明示字碼 0x20 為 `space` 的標準編碼。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BlankEncoding {
+    WinAnsi,
+    MacRoman,
+}
+
+/// 未嵌入字型的合成替代空白，判定條件見 ADR-016。
+///
+/// 只表示沒有墨色與採用的度量，不是字型程式提供的輪廓。
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct SyntheticBlankGlyph {
+    pub encoding: BlankEncoding,
+    pub code: u32,
+    /// 字型 `Widths` 明示的字寬，單位為千分之一字身。
+    pub width: f64,
+}
+
+/// 相同字型、編碼、字碼與字寬的替代空白彙總。
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct BlankSubstitution {
+    pub font: Rc<[u8]>,
+    pub glyph: SyntheticBlankGlyph,
+    /// 首次出現的 Scene 事件索引。
+    pub event: usize,
+    /// 首次出現的內容串流位置。
+    pub source: Option<Source>,
+    /// 首次出現的頁面座標。
+    pub origin: [f64; 2],
+    pub count: usize,
+}
+
+/// 整頁的替代空白紀錄。列出的種類有上限，次數不受影響。
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct BlankReport {
+    /// 依首次出現排序，至多 [`BlankReport::MAX_RECORDS`] 種。
+    pub records: Vec<BlankSubstitution>,
+    /// 所有替代事件數。
+    pub total: usize,
+    /// 種類超過上限而沒有列出的事件數。
+    pub unlisted: usize,
+}
+
+impl BlankReport {
+    /// 列出的種類上限。
+    pub const MAX_RECORDS: usize = 64;
+
+    fn add(&mut self, event: usize, text: &Text, glyph: SyntheticBlankGlyph) {
+        self.total += 1;
+        let known = self
+            .records
+            .iter_mut()
+            .find(|record| record.glyph == glyph && record.font == text.font);
+        if let Some(record) = known {
+            record.count += 1;
+        } else if self.records.len() < Self::MAX_RECORDS {
+            self.records.push(BlankSubstitution {
+                font: Rc::clone(&text.font),
+                glyph,
+                event,
+                source: text.cluster.source,
+                origin: text.origin,
+                count: 1,
+            });
+        } else {
+            self.unlisted += 1;
+        }
+    }
+}
+
 /// 一個來源字碼及其頁面空間排版證據。
 #[derive(Debug)]
 pub struct Text {
@@ -160,7 +234,10 @@ pub struct Text {
     pub stroke_style: TextStroke,
     pub blend_mode: BlendMode,
     pub cluster: Cluster,
+    /// 字型程式提供的原始輪廓。零段表示明示的空字形。
     pub outline: Option<Rc<GlyphOutline>>,
+    /// 僅在沒有原始輪廓時存在。兩者皆無即為缺失輪廓。
+    pub synthetic_blank: Option<SyntheticBlankGlyph>,
     pub glyph_transform: Matrix,
     pub font: Rc<[u8]>,
     pub transform: Matrix,
@@ -233,6 +310,22 @@ pub struct Scene {
     pub geometry: Geometry,
     pub events: Vec<Event>,
     pub clips: Vec<ClipNode>,
+}
+
+impl Scene {
+    /// 彙總沒有原始輪廓、以合成空白處理的文字事件。
+    #[must_use]
+    pub fn blank_substitutions(&self) -> BlankReport {
+        let mut report = BlankReport::default();
+        for (index, event) in self.events.iter().enumerate() {
+            if let Event::Text(text) = event {
+                if let Some(glyph) = text.synthetic_blank {
+                    report.add(index, text, glyph);
+                }
+            }
+        }
+        report
+    }
 }
 
 #[derive(Clone)]
@@ -1769,6 +1862,10 @@ impl Interpreter<'_, '_> {
                 stroke_style: graphics.text_stroke(),
                 blend_mode: graphics.blend_mode,
                 cluster,
+                synthetic_blank: outline
+                    .is_none()
+                    .then(|| font.synthetic_blank(raw))
+                    .flatten(),
                 outline,
                 glyph_transform,
                 font: Rc::clone(&style.font_name),

@@ -460,6 +460,7 @@ mod tests {
                 advance: Some(1.),
                 segments,
             })),
+            synthetic_blank: None,
             glyph_transform: STROKE,
             font: Rc::from(b"Test".as_slice()),
             transform: MAP,

@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, ManagedVec};
-use crate::content::{BlendMode, Event, FillRule, Matrix, PathSegment, Scene};
+use crate::content::{BlendMode, Event, FillRule, Matrix, PathSegment, Scene, Text};
 use crate::syntax::object::cancelled;
 use crate::{Error, Geometry, Result, Rotation};
 
@@ -11,6 +11,7 @@ use super::blend::{self, Premul};
 use super::clip::{self, Clip, Target};
 use super::coverage::Rational as Q;
 use super::sample::{Sampler, Transform};
+use super::stroke::section;
 use super::{path, scan, stroke};
 
 #[derive(Clone, Copy)]
@@ -28,6 +29,8 @@ pub(crate) struct Settings {
 pub(crate) struct Canvas {
     pixels: ManagedVec<[u8; 4]>,
     width: usize,
+    /// 以無墨色替代、沒有原始輪廓的文字事件數。
+    pub(crate) substitutions: usize,
     #[cfg(test)]
     pub(crate) cost: Charges,
 }
@@ -238,14 +241,13 @@ impl Replay<'_> {
     }
 
     #[cfg(test)]
-    fn record_section(
-        &self,
-        text: &crate::content::Text,
-        mask: &clip::Mask,
-        tag: &str,
-    ) -> Result<()> {
+    fn record_section(&self, text: &Text, mask: &clip::Mask, tag: &str) -> Result<()> {
         use std::io::Write;
-        let Some(folder) = std::env::var_os("P3_SECTION_OUT") else {
+        let selected = self
+            .green_event
+            .and_then(|id| self.scene.events.get(id))
+            .is_some_and(|event| matches!(event, Event::Text(t) if std::ptr::eq(t, text)));
+        let Some(folder) = std::env::var_os("P3_SECTION_OUT").filter(|_| selected) else {
             return Ok(());
         };
         let gid = text.outline.as_ref().ok_or(Error::Unsupported)?.gid;
@@ -275,71 +277,37 @@ impl Replay<'_> {
         file.flush().map_err(|_| Error::Unsupported)
     }
 
-    #[cfg(test)]
-    fn section_event(&self, event: &Event) -> bool {
-        self.green_event.is_some_and(|id| {
-            self.scene
-                .events
-                .get(id)
-                .is_some_and(|e| std::ptr::eq(e, event))
-        }) && std::env::var_os("P3_SECTION").is_some()
+    /// 合格的 mode 2 描邊改走截面聯集。`budget` 是已預留的填色餘額，
+    /// 不合格時回傳扣除判定成本後的餘額，由原流程接續。
+    fn section(&mut self, text: &Text, budget: usize) -> Result<Option<usize>> {
+        let Some(outline) = text.outline.as_ref() else {
+            return Err(Error::Unsupported);
+        };
+        let dims = [self.settings.width, self.settings.height];
+        let (job, left) = section::qualify(text, self.map, dims, self.cancel, budget)?;
+        let Some(job) = job else {
+            return Ok(Some(left));
+        };
+        // 兩級上限包含同事件的填色，因此只補足差額。
+        let extra = section::ceiling(dims)?
+            .checked_sub(self.settings.per_paint)
+            .ok_or(Error::Limit)?;
+        let available = left.checked_add(self.reserve(extra)?).ok_or(Error::Limit)?;
+        let mask = job.render(outline.segments(), dims, available, self.pool, self.cancel)?;
+        self.settle(mask.left)?;
+        #[cfg(test)]
+        self.record_section(text, &mask, "sb")?;
+        self.color(&mask, text.stroke, text.stroke_alpha, text.blend_mode)?;
+        #[cfg(test)]
+        self.record_section(text, &mask, "sa")?;
+        Ok(None)
     }
 
-    #[cfg(test)]
-    fn check_green(
-        &mut self,
-        event: &Event,
-        text: &crate::content::Text,
-        budget: usize,
-    ) -> Result<()> {
-        if self.green_event.is_some_and(|id| {
-            self.scene
-                .events
-                .get(id)
-                .is_some_and(|e| std::ptr::eq(e, event))
-        }) {
-            if std::env::var_os("P3_SECTION").is_some() {
-                let before = self.canvas.cost.blended + self.canvas.cost.runs;
-                let dims = [self.settings.width, self.settings.height];
-                let cap = stroke::scene::offset_probe::green::section::ceiling(dims)?;
-                let extra = self.reserve(
-                    cap.checked_sub(self.settings.per_paint)
-                        .ok_or(Error::Limit)?,
-                )?;
-                let available = budget.checked_add(extra).ok_or(Error::Limit)?;
-                if let Ok((mask, used)) = stroke::scene::offset_probe::green::section::diagnose(
-                    text,
-                    self.map,
-                    dims,
-                    self.pool,
-                    self.cancel,
-                    available,
-                ) {
-                    self.settle(available.checked_sub(used).ok_or(Error::Limit)?)?;
-                    self.record_section(text, &mask, "sb")?;
-                    self.color(&mask, text.stroke, text.stroke_alpha, text.blend_mode)?;
-                    self.record_section(text, &mask, "sa")?;
-                    println!(
-                        "diag_event fill={} stroke={used} geometry={} stroke_apply={} g_left={}",
-                        self.settings.per_paint - budget,
-                        self.settings.per_paint - budget + used,
-                        self.canvas.cost.blended + self.canvas.cost.runs - before,
-                        self.remaining
-                    );
-                }
-                return Err(Error::Unsupported);
-            }
-            stroke::scene::offset_probe::green::measure(
-                text,
-                self.map,
-                [self.settings.width, self.settings.height],
-                budget,
-                self.pool,
-                self.cancel,
-            );
-            return Err(Error::Unsupported);
-        }
-        Ok(())
+    /// 未嵌入空白沒有墨色，文字位移已在 Scene 結算。逐件計數供回報。
+    fn substituted(&mut self, text: &Text) -> bool {
+        let blank = text.outline.is_none() && text.synthetic_blank.is_some();
+        self.canvas.substitutions += usize::from(blank);
+        blank
     }
 
     fn numeric_path(
@@ -378,7 +346,9 @@ impl Replay<'_> {
             // 隱形文字及 Type 3 字碼本身不著色，後者的圖形由後續路徑事件繪製。
             return match event {
                 Event::Path(path) => self.numeric_path(trace, index, path),
-                Event::Text(text) if text.char_proc || text.mode == 3 => Ok(()),
+                Event::Text(text) if text.char_proc || text.mode == 3 || self.substituted(text) => {
+                    Ok(())
+                }
                 _ => Err(Error::Unsupported),
             };
         }
@@ -427,6 +397,9 @@ impl Replay<'_> {
                 if text.char_proc || text.mode == 3 || text.mode == 7 {
                     return Ok(());
                 }
+                if self.substituted(text) {
+                    return Ok(());
+                }
                 // 缺少輪廓不能推定為空白。已取得且零段的輪廓沒有面積，
                 // 也沒有子路徑可描邊，與字碼或 Unicode 無關。
                 let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
@@ -449,23 +422,18 @@ impl Replay<'_> {
                     budget = mask.left;
                     self.settle(budget)?;
                     #[cfg(test)]
-                    let before = self.remaining;
-                    #[cfg(test)]
-                    if self.section_event(event) {
-                        self.record_section(text, &mask, "fb")?;
-                    }
+                    self.record_section(text, &mask, "fb")?;
                     self.color(&mask, text.fill, text.fill_alpha, text.blend_mode)?;
                     #[cfg(test)]
-                    if self.section_event(event) {
-                        self.record_section(text, &mask, "fa")?;
-                        println!("fill_apply={}", before - self.remaining);
-                    }
+                    self.record_section(text, &mask, "fa")?;
                 }
                 if matches!(text.mode, 1 | 2 | 5 | 6) {
                     budget = self.reserve(budget)?;
+                    let Some(left) = self.section(text, budget)? else {
+                        return Ok(());
+                    };
+                    budget = left;
                     let part = budget / 5;
-                    #[cfg(test)]
-                    self.check_green(event, text, budget)?;
                     let (patches, used) = stroke::scene::glyph(
                         text,
                         self.map,
@@ -721,22 +689,8 @@ pub(crate) fn green_event(
     cancel: &AtomicBool,
 ) {
     let (target, text) = glyph_target(scene, index, settings, pool, cancel).expect("字形");
-    if let Ok(mode) = std::env::var("P3_SECTION") {
-        if mode == "standalone" {
-            let result = stroke::scene::offset_probe::green::section::diagnose(
-                text,
-                target.map,
-                [settings.width, settings.height],
-                pool,
-                cancel,
-                settings.work,
-            );
-            println!("standalone={:?}", result.map(|(_, used)| used));
-            return;
-        }
-        assert_eq!(mode, "event");
-    } else {
-        stroke::scene::offset_probe::green::measure(
+    if std::env::var_os("P3_SECTION").is_none() {
+        return stroke::scene::offset_probe::green::measure(
             text,
             target.map,
             [settings.width, settings.height],
@@ -745,11 +699,15 @@ pub(crate) fn green_event(
             cancel,
         );
     }
-    let failure = run_page(scene, None, settings, pool, cancel, Some(index))
-        .err()
-        .expect("原型不可交付");
-    assert_eq!(failure.event, Some(index));
-    assert_eq!(failure.code, Error::Unsupported);
+    let started = std::time::Instant::now();
+    let canvas = run_page(scene, None, settings, pool, cancel, Some(index)).expect("指定事件");
+    println!(
+        "event={index} size={}x{} cost={:?} us={}",
+        settings.width,
+        settings.height,
+        canvas.cost,
+        started.elapsed().as_micros()
+    );
 }
 
 pub(crate) fn render_scene(
@@ -819,6 +777,7 @@ fn run_page(
         canvas: Canvas {
             pixels,
             width: settings.width,
+            substitutions: 0,
             #[cfg(test)]
             cost: Charges {
                 init: count + settings.width,
@@ -835,6 +794,10 @@ fn run_page(
             code,
             event: Some(index),
         })?;
+        #[cfg(test)]
+        if green_event == Some(index) {
+            break;
+        }
     }
     cancelled(cancel)?;
     #[cfg(test)]

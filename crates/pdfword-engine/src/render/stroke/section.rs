@@ -1,24 +1,34 @@
-//! ADR-014。只有測試可用的法向截面診斷。每片按 Jacobian 定向後才求聯集。
+//! ADR-014 的文字描邊：法向截面聯集、局部封口與有界掃描。
+//!
+//! 只處理 [`qualify`] 判定合格的閉合實線輪廓。每片按 Jacobian 定向後才求聯集，
+//! 每個像素的面積區間必須落在同一個 A8 階，否則整個事件失敗。
 #![expect(
     clippy::many_single_char_names,
     reason = "沿用參數曲線與區間運算的數學記號"
 )]
-use super::super::{Cubic, path, scale};
-use super::{
-    AtomicBool, BufferPool, Error, I, ManagedVec, Matrix, Polynomial, Rc, Result, Text, UNIT,
-    Vector, abs, add, coord, cross, dot, hull, mul, quantize, span, sub, up,
-};
-use crate::content::PathSegment;
-use crate::render::{clip::Mask, scan::Run};
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use crate::buffers::{BufferPool, ManagedVec};
+use crate::content::{Matrix, PathSegment, Text};
+use crate::render::interval::{Interval as I, up};
+use crate::render::{clip::Mask, curve::quantize, scan::Run};
+use crate::{Error, Result};
+
 mod affine;
-use affine::{Affine, linear, transform};
+pub(super) mod algebra;
 mod sweep;
+use affine::{Affine, linear, transform};
+use algebra::{
+    Cubic, Polynomial, UNIT, Vector, abs, add, coord, cross, dot, hull, mul, path, scale, span, sub,
+};
+
 const CAP: usize = 1 << 24;
 const BATCH: usize = 4096;
 
-pub(crate) fn ceiling(dims: [usize; 2]) -> Result<usize> {
+/// 填色與描邊共用的幾何工作上限，依長邊分兩級。
+pub(in crate::render) fn ceiling(dims: [usize; 2]) -> Result<usize> {
     if dims.contains(&0) {
         return Err(Error::InvalidGeometry);
     }
@@ -29,7 +39,6 @@ pub(crate) fn ceiling(dims: [usize; 2]) -> Result<usize> {
     }
 }
 const MAX_EDGES: usize = 1_500_000;
-#[cfg(test)]
 const ID: Matrix = Matrix([1., 0., 0., 1., 0., 0.]);
 const BUILD: usize = 0;
 const REFINE: usize = 1;
@@ -39,29 +48,33 @@ const UNION: usize = 4;
 const AREA: usize = 5;
 const OUTPUT: usize = 6;
 
+/// 弦數跨輪累計。切換輪次不會重新取得額度。
 #[derive(Default)]
 struct Ledger {
     lines: usize,
+    current: usize,
+    path_lines: [[usize; 32]; 2],
+}
+
+/// 只供量測輸出，不影響計算。
+#[cfg(test)]
+#[derive(Default, Debug)]
+struct Stats {
     max_lines: usize,
     largest_path: usize,
     paths: usize,
-    current: usize,
-    path_lines: [[usize; 32]; 2],
     moved: usize,
     sort_us: u128,
     build_us: u128,
     scan_us: u128,
-}
-
-impl Ledger {
-    fn close_path(&mut self) {
-        self.paths += 1;
-        self.current += 1;
-    }
+    max_edges: usize,
+    folds: usize,
 }
 
 struct Meter<'a> {
     ledger: Ledger,
+    #[cfg(test)]
+    stats: Stats,
     start: Instant,
     cancel: &'a AtomicBool,
     initial: usize,
@@ -78,6 +91,8 @@ impl<'a> Meter<'a> {
         let initial = tier.min(available);
         Self {
             ledger: Ledger::default(),
+            #[cfg(test)]
+            stats: Stats::default(),
             start: Instant::now(),
             cancel,
             initial,
@@ -98,8 +113,18 @@ impl<'a> Meter<'a> {
         }
         *count += 1;
         l.lines += 1;
-        l.largest_path = l.largest_path.max(*count);
+        #[cfg(test)]
+        {
+            self.stats.largest_path = self.stats.largest_path.max(*count);
+        }
         Ok(())
+    }
+    fn close_path(&mut self) {
+        self.ledger.current += 1;
+        #[cfg(test)]
+        {
+            self.stats.paths += 1;
+        }
     }
     fn initialize<T: Copy>(&self, items: &mut ManagedVec<T>, n: usize, value: T) -> Result<()> {
         items.reserve_total(n)?;
@@ -312,8 +337,6 @@ struct Trial<'a> {
     edges: ManagedVec<Edge>,
     grid: Grid,
     tol: f64,
-    max_edges: usize,
-    folds: usize,
     passes: usize,
 }
 impl Trial<'_> {
@@ -368,8 +391,9 @@ impl Trial<'_> {
             if self.edges.len() >= MAX_EDGES {
                 return Err(Error::Limit);
             }
+            #[cfg(test)]
             if self.edges.len() == self.edges.capacity() {
-                self.meter.ledger.moved += self.edges.len();
+                self.meter.stats.moved += self.edges.len();
             }
             self.meter.push(
                 BUILD,
@@ -542,7 +566,10 @@ impl Trial<'_> {
                     }
                     if width(qs[i]) > 0. {
                         self.charge(transform(self.map, add(f.p, mul(f.n, qs[i]))), wrong)?;
-                        self.folds += 1;
+                        #[cfg(test)]
+                        {
+                            self.meter.stats.folds += 1;
+                        }
                     }
                 }
                 *last = q;
@@ -707,7 +734,7 @@ impl Trial<'_> {
         Ok([a, b])
     }
 
-    fn join(&mut self, p: Vector, before: Frame, after: Frame, limit: f64) -> Result<()> {
+    fn join(&mut self, p: Vector, before: Frame, after: Frame, limit: I) -> Result<()> {
         self.meter.pay(BUILD, 1)?;
         let turn = cross(before.n, after.n);
         let cosine = dot(before.n, after.n);
@@ -741,7 +768,7 @@ impl Trial<'_> {
         let a = mul(before.n, I::at(side));
         let b = mul(after.n, I::at(side));
         let denom = I::ONE.add(cosine);
-        let check = denom.mul(I::at(limit)).mul(I::at(limit));
+        let check = denom.mul(limit).mul(limit);
         let mut prev = transform(self.map, p);
         let mut edge = |vertex| {
             let next = transform(self.map, vertex);
@@ -760,7 +787,7 @@ impl Trial<'_> {
     }
 
     #[expect(clippy::float_cmp, reason = "來源路徑與常值曲段只比較精確端點")]
-    fn geometry(&mut self, segments: &[PathSegment], user: Affine, miter: f64) -> Result<()> {
+    fn geometry(&mut self, segments: &[PathSegment], user: Affine, miter: I) -> Result<()> {
         let mut start = None;
         let mut prev = None;
         let mut prior = 0;
@@ -790,7 +817,7 @@ impl Trial<'_> {
                         first,
                         miter,
                     )?;
-                    self.meter.ledger.close_path();
+                    self.meter.close_path();
                 }
             }
             if points.iter().all(|p| *p == points[0]) {
@@ -842,7 +869,7 @@ impl Trial<'_> {
                 first,
                 miter,
             )?;
-            self.meter.ledger.close_path();
+            self.meter.close_path();
         }
         Ok(())
     }
@@ -851,6 +878,7 @@ impl Trial<'_> {
 impl Trial<'_> {
     fn finish(&mut self) -> Result<usize> {
         let mut n = 0;
+        #[cfg(test)]
         let mut widest = 0_f64;
         for i in 0..self.grid.area.len() {
             self.meter.pay(OUTPUT, 1)?;
@@ -864,7 +892,10 @@ impl Trial<'_> {
                 return Err(Error::InvalidGeometry);
             }
             let bound = area.unit();
-            widest = widest.max(width(bound));
+            #[cfg(test)]
+            {
+                widest = widest.max(width(bound));
+            }
             if width(bound) <= 1. / 4096. {
                 if let Some(a) = quantize(bound)? {
                     self.grid.pending[i] = false;
@@ -875,12 +906,15 @@ impl Trial<'_> {
             self.grid.err[i] = 0.;
             n += 1;
         }
-        println!(
-            "pass={} edges={} pending={n} widest={widest:.4e} work={}",
-            self.passes,
-            self.edges.len(),
-            self.meter.initial - self.meter.left
-        );
+        #[cfg(test)]
+        if traced() {
+            println!(
+                "pass={} edges={} pending={n} widest={widest:.4e} work={}",
+                self.passes,
+                self.edges.len(),
+                self.meter.initial - self.meter.left
+            );
+        }
         Ok(n)
     }
     fn mask(&mut self) -> Result<Mask> {
@@ -959,21 +993,27 @@ fn check_clip(text: &Text, map: Matrix, ink: Option<Vector>) -> Result<()> {
     Ok(())
 }
 
-fn run(t: &mut Trial<'_>, segments: &[PathSegment], to_user: Affine, miter: f64) -> Result<Mask> {
+fn run(t: &mut Trial<'_>, segments: &[PathSegment], to_user: Affine, miter: I) -> Result<Mask> {
     for _ in 0..7 {
         t.passes += 1;
         t.meter.ledger.current = 0;
         t.edges.truncate(0);
-        let start = Instant::now();
-        let prior = t.meter.ledger.lines;
+        #[cfg(test)]
+        let (start, prior) = (Instant::now(), t.meter.ledger.lines);
         t.geometry(segments, to_user, miter)?;
-        t.meter.ledger.build_us += start.elapsed().as_micros();
-        t.meter.ledger.max_lines = t.meter.ledger.max_lines.max(t.meter.ledger.lines - prior);
-        t.max_edges = t.max_edges.max(t.edges.len());
-        let start = Instant::now();
-        let scanned = t.scan();
-        t.meter.ledger.scan_us += start.elapsed().as_micros();
-        scanned?;
+        #[cfg(test)]
+        let start = {
+            let stats = &mut t.meter.stats;
+            stats.build_us += start.elapsed().as_micros();
+            stats.max_lines = stats.max_lines.max(t.meter.ledger.lines - prior);
+            stats.max_edges = stats.max_edges.max(t.edges.len());
+            Instant::now()
+        };
+        t.scan()?;
+        #[cfg(test)]
+        {
+            t.meter.stats.scan_us += start.elapsed().as_micros();
+        }
         if t.finish()? == 0 {
             return t.mask();
         }
@@ -981,21 +1021,7 @@ fn run(t: &mut Trial<'_>, segments: &[PathSegment], to_user: Affine, miter: f64)
     }
     Err(Error::Unsupported)
 }
-fn report(t: &Trial<'_>, segments: &[PathSegment]) {
-    let ledger = &t.meter.ledger;
-    println!(
-        "ledger segments={} paths={} lines={} peak_lines={} path_lines={} edge_moves={} build_us={} sort_us={} sweep_us={}",
-        segments.len(),
-        ledger.paths,
-        ledger.lines,
-        ledger.max_lines,
-        ledger.largest_path,
-        ledger.moved,
-        ledger.build_us,
-        ledger.sort_us,
-        ledger.scan_us - ledger.sort_us
-    );
-}
+/// 每個子路徑都以 Move 開始、以 Close 結束，且不超過 64 條。
 fn check_paths(segments: &[PathSegment], meter: &mut Meter<'_>) -> Result<()> {
     let mut paths = 0;
     let mut open = false;
@@ -1020,52 +1046,98 @@ fn check_paths(segments: &[PathSegment], meter: &mut Meter<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn diagnose(
+/// 筆與輪廓的映射。每個區間都必須包含真值。
+#[derive(Clone, Copy)]
+struct Pen {
+    device: Affine,
+    to_user: Affine,
+    radius: f64,
+    miter: I,
+}
+
+impl Pen {
+    fn new(text: &Text, page: Matrix) -> Result<Self> {
+        let style = &text.stroke_style;
+        let radius = style.width * 0.5;
+        if !radius.is_finite()
+            || !(f64::MIN_POSITIVE..=1e7).contains(&radius)
+            || !(1.0..=1e4).contains(&style.miter)
+        {
+            return Err(Error::Unsupported);
+        }
+        let ctm = Affine::new(style.ctm)?;
+        Ok(Self {
+            device: Affine::new(page)?.compose(ctm)?,
+            to_user: ctm.inverse()?.compose(Affine::new(text.glyph_transform)?)?,
+            radius,
+            miter: I::at(style.miter),
+        })
+    }
+}
+
+/// 已通過資格判定的描邊。之後的失敗都是整個事件的失敗。
+pub(in crate::render) struct Job {
+    pen: Pen,
+    lo: [usize; 2],
+    hi: [usize; 2],
+}
+
+/// 判定文字描邊是否在 ADR-014 已證明的範圍，並回傳剩餘工作量。
+///
+/// 不合格時回傳 `None`，由呼叫端以同一份餘額走原流程。判定成本不另給額度。
+pub(in crate::render) fn qualify(
     text: &Text,
-    map: Matrix,
+    page: Matrix,
     dims: [usize; 2],
-    pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
     available: usize,
-) -> Result<(Mask, usize)> {
-    let style = &text.stroke_style;
-    let glyph = text.outline.as_ref().ok_or(Error::Unsupported)?;
-    if text.mode != 2
-        || style.width <= 0.
-        || style.join != 0
-        || !style.dash.is_empty()
-        || text.clip_id.is_some()
-    {
-        return Err(Error::Unsupported);
-    }
+) -> Result<(Option<Job>, usize)> {
     let mut meter = Meter::limited(cancel, ceiling(dims)?, available);
-    meter.pay(
-        BUILD,
-        glyph.segments().len().checked_add(32).ok_or(Error::Limit)?,
-    )?;
-    check_paths(glyph.segments(), &mut meter)?;
-    let r = style.width * 0.5;
-    let ctm = Affine::new(style.ctm)?;
-    let to_user = ctm.inverse()?.compose(Affine::new(text.glyph_transform)?)?;
-    let device = Affine::new(map)?.compose(ctm)?;
-    let det = I::at(abs(device.determinant()?));
+    let style = &text.stroke_style;
+    let Some(glyph) = text.outline.as_ref() else {
+        return Ok((None, meter.left));
+    };
+    if text.mode != 2 || style.join != 0 || !style.dash.is_empty() || text.clip_id.is_some() {
+        return Ok((None, meter.left));
+    }
+    let segments = glyph.segments();
+    // 直線輪廓的角點可由原流程表示，不需要截面聯集。
+    meter.pay(BUILD, segments.len())?;
+    if !segments
+        .iter()
+        .any(|segment| matches!(segment, PathSegment::Cubic(_)))
+    {
+        return Ok((None, meter.left));
+    }
+    let job = inspect(text, segments, page, dims, &mut meter);
+    let left = meter.left;
+    match job {
+        Ok(job) => Ok((Some(job), left)),
+        Err(Error::Unsupported) => Ok((None, left)),
+        Err(error) => Err(error),
+    }
+}
+
+fn inspect(
+    text: &Text,
+    segments: &[PathSegment],
+    page: Matrix,
+    dims: [usize; 2],
+    meter: &mut Meter<'_>,
+) -> Result<Job> {
+    meter.pay(BUILD, 32)?;
+    check_paths(segments, meter)?;
+    let pen = Pen::new(text, page)?;
+    let reach = I::at(pen.radius).mul(pen.miter.max(I::at(2.))).hi;
     let mut lo = dims;
     let mut hi = [0, 0];
-    if r < f64::MIN_POSITIVE
-        || !r.is_finite()
-        || r > 1e7
-        || !style.miter.is_finite()
-        || !(1.0..=1e4).contains(&style.miter)
-    {
-        return Err(Error::InvalidGeometry);
-    }
     let mut ink = None;
-    path(glyph.segments(), ID, |_, _, p| {
+    path(segments, ID, |_, _, p| {
         meter.pay(BUILD, 5)?;
         if p.iter().flatten().any(|x| x.abs() > 1e7) {
             return Err(Error::Unsupported);
         }
-        let bbox = bounds(p, to_user, device, up(r * style.miter.max(2.)));
+        let bbox = bounds(p, pen.to_user, pen.device, reach);
         for k in 0..2 {
             let range = span(bbox[k], dims[k]);
             lo[k] = lo[k].min(range.start);
@@ -1076,74 +1148,80 @@ pub(crate) fn diagnose(
         }));
         Ok(())
     })?;
-    check_clip(text, map, ink)?;
-    let grid = Grid::new(pool, &mut meter, lo, hi)?;
-    let mut t = Trial {
-        meter,
-        pool,
-        map: device,
-        r,
-        det,
-        edges: ManagedVec::new(pool),
-        grid,
-        tol: 1e-5,
-        max_edges: 0,
-        folds: 0,
-        passes: 0,
-    };
-    println!(
-        "pen miter={} join={} radius={r:?} device={:?}",
-        style.miter,
-        style.join,
-        device.0.map(center)
-    );
-    let result = run(&mut t, glyph.segments(), to_user, style.miter);
-    report(&t, glyph.segments());
-    let used = t.meter.initial - t.meter.left;
-    if used != t.meter.counts.iter().sum::<usize>() {
-        return Err(Error::InvalidGeometry);
-    }
-    println!(
-        "section gid={} dim={}x{} result={:?} used={used} phases={:?} max_edges={} folds={} passes={} peak={} us={}",
-        glyph.gid,
-        dims[0],
-        dims[1],
-        result.as_ref().map(|m| m.runs.len()),
-        t.meter.counts,
-        t.max_edges.max(t.edges.len()),
-        t.folds,
-        t.passes,
-        pool.usage().peak,
-        t.meter.start.elapsed().as_micros()
-    );
-    if result.is_ok() {
-        save(&t.grid, glyph.gid, dims)?;
-    }
-    result.map(|m| (m, used))
+    check_clip(text, page, ink)?;
+    Ok(Job { pen, lo, hi })
 }
 
-fn save(grid: &Grid, glyph_id: u32, dims: [usize; 2]) -> Result<()> {
-    let lo = grid.lo;
-    let hi = grid.hi;
-    if let Some(folder) = std::env::var_os("P3_SECTION_OUT") {
-        use std::io::Write;
-        let path = std::path::PathBuf::from(folder).join(format!("{}-{}.a8", glyph_id, dims[0]));
-        let mut out = std::fs::File::create_new(path).map_err(|_| Error::Unsupported)?;
-        writeln!(
-            out,
-            "{} {} {} {} {} {}",
-            dims[0], dims[1], lo[0], lo[1], hi[0], hi[1]
-        )
-        .map_err(|_| Error::Unsupported)?;
-        out.write_all(&grid.bytes).map_err(|_| Error::Unsupported)?;
+impl Job {
+    /// 回傳遮罩，其 `left` 是 `available` 結算後的餘額。
+    pub(in crate::render) fn render(
+        &self,
+        segments: &[PathSegment],
+        dims: [usize; 2],
+        available: usize,
+        pool: &Rc<BufferPool>,
+        cancel: &AtomicBool,
+    ) -> Result<Mask> {
+        let mut meter = Meter::limited(cancel, ceiling(dims)?, available);
+        if (0..2).any(|k| self.hi[k] <= self.lo[k]) {
+            // 墨跡完全在畫布外。
+            return Ok(Mask {
+                runs: ManagedVec::new(pool),
+                left: available,
+            });
+        }
+        let grid = Grid::new(pool, &mut meter, self.lo, self.hi)?;
+        let mut trial = Trial {
+            meter,
+            pool,
+            map: self.pen.device,
+            r: self.pen.radius,
+            det: I::at(abs(self.pen.device.determinant()?)),
+            edges: ManagedVec::new(pool),
+            grid,
+            tol: 1e-5,
+            passes: 0,
+        };
+        let result = run(&mut trial, segments, self.pen.to_user, self.pen.miter);
+        #[cfg(test)]
+        report(&trial, segments, &result, dims);
+        let mut mask = result?;
+        let used = trial.meter.initial - trial.meter.left;
+        if used != trial.meter.counts.iter().sum::<usize>() {
+            return Err(Error::InvalidGeometry);
+        }
+        mask.left = available.checked_sub(used).ok_or(Error::Limit)?;
+        Ok(mask)
     }
+}
 
-    Ok(())
+#[cfg(test)]
+fn traced() -> bool {
+    std::env::var_os("P3_SECTION").is_some()
+}
+
+#[cfg(test)]
+fn report(t: &Trial<'_>, segments: &[PathSegment], result: &Result<Mask>, dims: [usize; 2]) {
+    if traced() {
+        println!(
+            "section dim={}x{} segments={} result={:?} used={} lines={} phases={:?} passes={} peak={} us={} {:?}",
+            dims[0],
+            dims[1],
+            segments.len(),
+            result.as_ref().map(|m| m.runs.len()),
+            t.meter.initial - t.meter.left,
+            t.meter.ledger.lines,
+            t.meter.counts,
+            t.passes,
+            t.pool.usage().peak,
+            t.meter.start.elapsed().as_micros(),
+            t.meter.stats,
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Band, Job};
     use super::*;
 
     fn render(curves: &[Cubic], r: f64, map: Matrix, dims: [usize; 2]) -> Vec<u8> {
@@ -1163,8 +1241,6 @@ mod tests {
             det,
             edges: ManagedVec::new(&pool),
             tol: 1e-5,
-            max_edges: 0,
-            folds: 0,
             passes: 1,
         };
         for &points in curves {
@@ -1229,19 +1305,13 @@ mod tests {
         let points = [[0., 0.], [1., 0.], [2., 0.5], [3., 1.5]];
         let map = Matrix([1., 0., 0., 0.25, 0.5, 1.25]);
         let actual = render(&[points], 0.125, map, [6, 3]);
-        let pool = BufferPool::new(256 << 20);
-        let cancel = AtomicBool::new(false);
-        let mut green = Job::new(&pool, &cancel, 196_608);
-        let band = Band {
-            poly: Polynomial::from_points(points, "C"),
-            radius: 0.125,
+        let oracle = crate::render::stroke::scene::offset_probe::green::reference(
+            points,
+            0.125,
             map,
-        };
-        green.index(band, UNIT, 0).expect("單射");
-        let mut oracle = [0; 18];
-        green
-            .scan([6, 3], |x, y, _, a| oracle[6 * y + x] = a.expect("同階"))
-            .expect("Green");
+            [6, 3],
+        )
+        .expect("單射");
         assert_eq!(actual, oracle);
         assert_eq!(&actual[6..12], &[8, 17, 19, 11, 0, 0]);
     }
@@ -1284,7 +1354,7 @@ mod tests {
                 for _ in 0..cap / 512 {
                     single.chord().unwrap();
                 }
-                single.ledger.close_path();
+                single.close_path();
             }
             single.ledger.current = 0;
             assert_eq!(single.chord(), Err(Error::Limit));
@@ -1295,11 +1365,11 @@ mod tests {
                     for _ in 0..cap / 512 {
                         m.chord().unwrap();
                     }
-                    m.ledger.close_path();
+                    m.close_path();
                 }
             }
             assert_eq!(m.ledger.lines, cap / 64);
-            assert_eq!(m.ledger.largest_path, cap / 256);
+            assert_eq!(m.stats.largest_path, cap / 256);
             assert_eq!(m.chord(), Err(Error::Limit));
             m.pay(AREA, m.left).unwrap();
             assert_eq!(m.pay(BUILD, 1), Err(Error::Limit));

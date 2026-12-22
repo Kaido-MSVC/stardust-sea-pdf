@@ -1233,9 +1233,9 @@ mod replay_tests {
             "<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /FontFile2 7 0 R >> >>".to_owned(),
             font_stream(font, ""),
         ];
-        // 與實檔相同，僅有度量的 WinAnsi 字型。空白字碼不能證明墨色為空。
+        // Differences 改寫了字碼，未嵌入字型的空白字碼不能證明墨色為空。
         let external = [
-            "<< /Subtype /TrueType /BaseFont /TimesNewRomanPSMT /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 32 /Widths [250] /FontDescriptor << /Flags 32 /Ascent 891 /Descent -216 >> >>".to_owned(),
+            "<< /Subtype /TrueType /BaseFont /External /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [32 /A] >> /FirstChar 32 /LastChar 32 /Widths [250] /FontDescriptor << /Flags 32 /Ascent 891 /Descent -216 >> >>".to_owned(),
         ];
         let cancel = AtomicBool::new(false);
         for mode in [0, 1, 2] {
@@ -1276,6 +1276,293 @@ mod replay_tests {
             doc.read_scene(0).expect_err("越界字形不是空白").code,
             Error::Malformed
         );
+    }
+
+    const SPACE_ENCODING: &str = "/Encoding /WinAnsiEncoding";
+    const SPACE_WIDTHS: &str = "/FirstChar 32 /LastChar 32 /Widths [250]";
+    const SPACE_DESCRIPTOR: &str = "/Flags 32 /Ascent 891 /Descent -216";
+
+    fn external_font(encoding: &str, widths: &str, descriptor: &str) -> String {
+        format!(
+            "<< /Subtype /TrueType /BaseFont /External {encoding} {widths} /FontDescriptor << {descriptor} >> >>"
+        )
+    }
+
+    /// 回傳替代事件數，以及整頁重放是否成功。
+    fn replay_code(font: &str, code: &str, mode: u8) -> (usize, Result<usize, Error>) {
+        let extra = [
+            font.to_owned(),
+            "<< /Length 0 >>\nstream\n\nendstream".to_owned(),
+            font_stream(
+                b"1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <20> <0041> endbfchar",
+                "",
+            ),
+            font_stream(
+                b"1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <20> <0020> endbfchar",
+                "",
+            ),
+        ];
+        let content = format!("0.1 w BT /F 10 Tf {mode} Tr 1 0 0 1 1 1 Tm {code} Tj ET");
+        let bytes = pdf_with_resources(&content, 0, "/Font << /F 5 0 R >>", &extra);
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+        let scene = doc.read_scene(0).expect("保留文字事件");
+        let pool = doc.resolver.pool();
+        let live = pool.usage().live;
+        let outcome = replay::page(&scene, settings(2, 2), &pool, &cancel).map(|page| {
+            assert_eq!((page.cost.geometry, page.cost.blended), (0, 0));
+            page.substitutions
+        });
+        assert_eq!(pool.usage().live, live);
+        (scene.blank_substitutions().total, outcome)
+    }
+
+    #[test]
+    fn unembedded_standard_space_is_counted_without_ink() {
+        for encoding in [
+            SPACE_ENCODING,
+            "/Encoding /MacRomanEncoding",
+            "/Encoding << /BaseEncoding /WinAnsiEncoding >>",
+            "/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /B] >>",
+            "/Encoding /WinAnsiEncoding /ToUnicode 8 0 R",
+        ] {
+            let font = external_font(encoding, SPACE_WIDTHS, SPACE_DESCRIPTOR);
+            for mode in [0, 1, 2] {
+                assert_eq!(replay_code(&font, "<2020>", mode), (2, Ok(2)), "{encoding}");
+            }
+        }
+        // 明示的零寬仍是可確定的度量。
+        let zero = external_font(
+            SPACE_ENCODING,
+            "/FirstChar 32 /LastChar 32 /Widths [0]",
+            SPACE_DESCRIPTOR,
+        );
+        assert_eq!(replay_code(&zero, "<20>", 0), (1, Ok(1)));
+    }
+
+    #[test]
+    fn substitution_requires_every_dictionary_condition() {
+        let valid = [SPACE_ENCODING, SPACE_WIDTHS, SPACE_DESCRIPTOR];
+        for (index, value) in [
+            // 編碼不明，或字碼被改寫。即使改寫後仍叫 space 也不推定。
+            (0, ""),
+            (0, "/Encoding /MacExpertEncoding"),
+            (0, "/Encoding << /Differences [65 /B] >>"),
+            (
+                0,
+                "/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [32 /A] >>",
+            ),
+            (
+                0,
+                "/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [30 /A /B /space] >>",
+            ),
+            // ToUnicode 指出不是空白。
+            (0, "/Encoding /WinAnsiEncoding /ToUnicode 7 0 R"),
+            // 沒有此字碼的明示寬度，或寬度無效。
+            (1, ""),
+            (1, "/FirstChar 33 /LastChar 33 /Widths [250]"),
+            (1, "/FirstChar 32 /LastChar 32 /Widths [-250]"),
+            // 有字型程式但格式未支援，不算未嵌入。
+            (2, "/Flags 32 /FontFile 6 0 R"),
+            (2, "/Flags 32 /FontFile3 6 0 R"),
+            // 符號字型，或沒有宣告字集。
+            (2, "/Flags 4"),
+            (2, "/Flags 36"),
+            (2, "/Ascent 891"),
+        ] {
+            let mut parts = valid;
+            parts[index] = value;
+            let font = external_font(parts[0], parts[1], parts[2]);
+            let outcome = replay_code(&font, "<20>", 0);
+            assert_eq!(outcome, (0, Err(Error::Unsupported)), "{value}");
+        }
+        let valid = external_font(valid[0], valid[1], valid[2]);
+        // 只接受 0x20，不延伸到不換行空白或其他字碼。
+        for code in ["<21>", "<41>", "<A0>"] {
+            assert_eq!(
+                replay_code(&valid, code, 0),
+                (0, Err(Error::Unsupported)),
+                "{code}"
+            );
+        }
+        // 有一個缺失輪廓就不能交付，前面的替代不改變結果。
+        assert_eq!(
+            replay_code(&valid, "<2041>", 0),
+            (1, Err(Error::Unsupported))
+        );
+        let bare = "<< /Subtype /TrueType /BaseFont /External /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 32 /Widths [250] >>";
+        assert_eq!(replay_code(bare, "<20>", 0), (0, Err(Error::Unsupported)));
+    }
+
+    #[test]
+    fn substituted_space_keeps_text_displacement() {
+        let font = external_font(SPACE_ENCODING, SPACE_WIDTHS, SPACE_DESCRIPTOR);
+        let bytes = pdf_with_resources(
+            "BT /F 10 Tf .5 Tc 2 Tw 50 Tz 2 0 0 1 1 3 Tm <2020> Tj [<20> -100 <20>] TJ ET",
+            0,
+            "/Font << /F 5 0 R >>",
+            &[font],
+        );
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+        let scene = doc.read_scene(0).expect("四個空白");
+        let origins: Vec<_> = scene
+            .events
+            .iter()
+            .map(|event| match event {
+                crate::content::Event::Text(text) => {
+                    assert!(text.outline.is_none(), "替代不得偽裝成輪廓");
+                    text.origin
+                }
+                _ => panic!("只有文字事件"),
+            })
+            .collect();
+        // 每字位移 (0.25×10 + 0.5 + 2)×0.5×2 = 5，TJ 的 −100 另加 1×0.5×2 = 1。
+        assert_eq!(origins, [[1., 3.], [6., 3.], [11., 3.], [17., 3.]]);
+    }
+
+    #[test]
+    fn synthetic_blanks_follow_rotation_and_shear() {
+        // 每次位移的文字空間長度為 (0.25×10 + 0.5 + 2)×0.5 = 2.5，再乘矩陣的第一欄。
+        for (matrix, step) in [
+            ("0 1 -1 0 2 1", [0., 2.5]),
+            ("-2 0 0 1 2 1", [-5., 0.]),
+            ("2 4 -1 .5 2 1", [5., 10.]),
+        ] {
+            let blank = external_font(SPACE_ENCODING, SPACE_WIDTHS, SPACE_DESCRIPTOR);
+            let content = format!(
+                "q 1 0 0 1 1 1 cm BT /F 10 Tf .5 Tc 2 Tw 50 Tz 1 Ts {matrix} Tm <2020> Tj [<20> -200 <20>] TJ ET Q"
+            );
+            let bytes = pdf_with_resources(&content, 0, "/Font << /F 5 0 R >>", &[blank]);
+            let cancel = AtomicBool::new(false);
+            let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+            let scene = doc.read_scene(0).expect("仿射空白");
+            let origins: Vec<_> = scene
+                .events
+                .iter()
+                .map(|event| match event {
+                    crate::content::Event::Text(text) => text.origin,
+                    _ => panic!("只有文字事件"),
+                })
+                .collect();
+            // TJ 的 −200 另推進 0.2×10×0.5 = 1，等於 0.4 個字位移。
+            for (origin, count) in origins.iter().zip([0., 1., 2., 3.4]) {
+                for axis in 0..2 {
+                    let moved = origin[axis] - origins[0][axis];
+                    assert!((moved - step[axis] * count).abs() < 1e-12, "{matrix}");
+                }
+            }
+            let pool = doc.resolver.pool();
+            let page = replay::page(&scene, settings(2, 2), &pool, &cancel).expect("無墨色");
+            assert_eq!((page.substitutions, page.cost.geometry), (4, 0));
+        }
+    }
+
+    #[test]
+    fn blank_report_is_structured_and_bounded() {
+        use crate::content::{BlankEncoding, BlankReport};
+        let win = external_font(SPACE_ENCODING, SPACE_WIDTHS, SPACE_DESCRIPTOR);
+        let mac = external_font(
+            "/Encoding /MacRomanEncoding",
+            "/FirstChar 32 /LastChar 32 /Widths [300]",
+            SPACE_DESCRIPTOR,
+        );
+        let cancel = AtomicBool::new(false);
+        let bytes = pdf_with_resources(
+            "0 0 1 1 re f BT 1 0 0 1 1 2 Tm /F 1 Tf <2020> Tj /G 1 Tf <20> Tj /F 1 Tf <20> Tj ET",
+            0,
+            "/Font << /F 5 0 R /G 6 0 R >>",
+            &[win, mac],
+        );
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+        let report = doc.read_scene(0).expect("兩種字型").blank_substitutions();
+        assert_eq!((report.total, report.unlisted), (4, 0));
+        let [first, second] = report.records.as_slice() else {
+            panic!("依字型與度量彙總")
+        };
+        assert_eq!(&*first.font, b"External");
+        assert_eq!(first.glyph.encoding, BlankEncoding::WinAnsi);
+        assert_eq!((first.glyph.code, first.glyph.width), (32, 250.));
+        assert_eq!((first.event, first.count, first.origin), (1, 3, [1., 2.]));
+        assert!(first.source.is_some());
+        assert_eq!(second.glyph.encoding, BlankEncoding::MacRoman);
+        assert_eq!(
+            (second.glyph.width, second.event, second.count),
+            (300., 3, 1)
+        );
+
+        // 種類超過上限時停止列出，次數仍完整。
+        use std::fmt::Write as _;
+        let kinds = BlankReport::MAX_RECORDS + 3;
+        let (mut content, mut names) = (String::from("BT "), String::from("/Font << "));
+        let mut fonts = Vec::new();
+        for index in 0..kinds {
+            write!(content, "/F{index} 1 Tf <20> Tj ").expect("內容");
+            write!(names, "/F{index} {} 0 R ", index + 5).expect("資源");
+            fonts.push(external_font(
+                SPACE_ENCODING,
+                &format!("/FirstChar 32 /LastChar 32 /Widths [{index}]"),
+                SPACE_DESCRIPTOR,
+            ));
+        }
+        content.push_str("/F0 1 Tf <20> Tj ET");
+        names.push_str(">>");
+        let bytes = pdf_with_resources(&content, 0, &names, &fonts);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+        let report = doc.read_scene(0).expect("多種度量").blank_substitutions();
+        assert_eq!(report.records.len(), BlankReport::MAX_RECORDS);
+        assert_eq!((report.total, report.unlisted), (kinds + 1, 3));
+        assert_eq!(report.records[0].count, 2);
+    }
+
+    #[test]
+    fn synthetic_blank_leaves_underline_and_background_untouched() {
+        let pixels = |text: &str| {
+            let font = external_font(SPACE_ENCODING, SPACE_WIDTHS, SPACE_DESCRIPTOR);
+            // 先畫背景色塊，再放文字，最後以矩形與線段各畫一條底線。
+            let content = format!(
+                "1 1 0 rg 1 1 2 2 re f {text} 0 0 1 rg 1 1.25 2 .25 re f 1 0 0 RG .1 w 1 2 m 3 2 l S"
+            );
+            let bytes = pdf_with_resources(&content, 0, "/Font << /F 5 0 R >>", &[font]);
+            let cancel = AtomicBool::new(false);
+            let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+            let scene = doc.read_scene(0).expect("色塊與底線");
+            let pool = doc.resolver.pool();
+            let page = replay::page(&scene, settings(16, 16), &pool, &cancel).expect("重放");
+            let count = page.substitutions;
+            let mut rgba = Vec::new();
+            page.rows(&pool, &cancel, |row| {
+                rgba.extend_from_slice(row);
+                Ok(())
+            })
+            .expect("輸出");
+            (count, rgba)
+        };
+        let (none, reference) = pixels("");
+        assert_eq!(none, 0);
+        assert!(reference.chunks_exact(4).any(|p| p == [0, 0, 255, 255]));
+        assert!(reference.chunks_exact(4).any(|p| p == [255, 255, 0, 255]));
+        for mode in [0, 1, 2] {
+            let text = format!("q BT /F 4 Tf {mode} Tr 1 0 0 1 1 1 Tm <202020> Tj ET Q");
+            assert_eq!(pixels(&text), (3, reference.clone()), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn substituted_space_cannot_supply_a_text_clip() {
+        let font = external_font(SPACE_ENCODING, SPACE_WIDTHS, SPACE_DESCRIPTOR);
+        for mode in 4..=7 {
+            let bytes = pdf_with_resources(
+                &format!("BT /F 10 Tf {mode} Tr <20> Tj ET 1 1 2 2 re f"),
+                0,
+                "/Font << /F 5 0 R >>",
+                std::slice::from_ref(&font),
+            );
+            let cancel = AtomicBool::new(false);
+            let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+            let error = doc.read_scene(0).expect_err("裁切仍需要原始輪廓");
+            assert_eq!(error.code, Error::Unsupported);
+        }
     }
 
     #[test]
@@ -1758,7 +2045,14 @@ mod replay_tests {
                 let started = Instant::now();
                 let result = replay::page_with_failure(&scene, settings(w, h), &pool, &cancel).map(
                     |canvas| {
-                        println!("charges file={file} page={page} {:?}", canvas.cost);
+                        assert_eq!(canvas.substitutions, scene.blank_substitutions().total);
+                        println!(
+                            "charges file={file} page={page} events={} substitutions={} total={} {:?}",
+                            scene.events.len(),
+                            canvas.substitutions,
+                            canvas.cost.total(),
+                            canvas.cost
+                        );
                         let mut bytes = 0;
                         let mut artifact = std::env::var_os("P3_PRODUCT_OUTPUT").map(|dir| {
                             std::fs::File::create_new(
@@ -1837,6 +2131,14 @@ mod replay_tests {
                             replay::page_with_failure(&scene, settings(128, 128), &pool, &cancel);
                         match result {
                             Ok(canvas) => {
+                                assert_eq!(canvas.substitutions, scene.blank_substitutions().total);
+                                println!(
+                                    "charges file={file} page={page} events={} substitutions={} total={} {:?}",
+                                    scene.events.len(),
+                                    canvas.substitutions,
+                                    canvas.cost.total(),
+                                    canvas.cost
+                                );
                                 let mut artifact = output.as_ref().map(|dir| {
                                     std::fs::OpenOptions::new()
                                         .create_new(true)
