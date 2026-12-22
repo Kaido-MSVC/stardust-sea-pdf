@@ -9,7 +9,7 @@ use crate::render::path::{self, Piece};
 use crate::syntax::object::cancelled;
 use crate::{Error, Result};
 
-use super::outline::{self, Cap, Ends, Join, Run, Style, Triangle};
+use super::outline::{self, Arcs, Cap, Ends, Join, Patch, Run, Style};
 use super::runs::dashed;
 use super::{Dash, normal};
 #[cfg(test)]
@@ -41,6 +41,18 @@ impl StyleInput<'_> {
         } else {
             path::LengthUse::DashPhase
         }
+    }
+
+    /// 折線只有真正的轉角與端點需要圓弧，曲線展開後的細小接角維持弦扇形。
+    fn arcs(self, segments: &[PathSegment], work: &mut usize) -> Result<Arcs> {
+        if self.join != 1 && self.cap != 1 {
+            return Ok(Arcs::Chords);
+        }
+        *work = work.checked_sub(segments.len()).ok_or(Error::Limit)?;
+        let curved = segments
+            .iter()
+            .any(|segment| matches!(segment, PathSegment::Cubic(_)));
+        Ok(if curved { Arcs::Chords } else { Arcs::Cubics })
     }
 
     fn outline(self) -> Result<Style> {
@@ -108,7 +120,7 @@ impl Build<'_> {
         &self,
         subpath: &[Piece],
         scratch: &mut usize,
-    ) -> Result<(ManagedVec<Triangle>, usize)> {
+    ) -> Result<(ManagedVec<Patch>, usize)> {
         let style = self.style.outline()?;
         if !self.style.pattern.is_empty() {
             let dash = Dash::new(
@@ -183,6 +195,13 @@ fn normal_limits(
     Ok((allowance, radius))
 }
 
+#[cfg(test)]
+fn trace_vertices(vertices: usize, work: usize) {
+    if std::env::var_os("P3_CURVE_TRACE").is_some() {
+        eprintln!("solid stroke vertices={vertices} work={work}");
+    }
+}
+
 fn render(
     segments: &[PathSegment],
     coordinates: Coordinates,
@@ -190,12 +209,13 @@ fn render(
     settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
-) -> Result<(ManagedVec<Triangle>, usize)> {
+) -> Result<(ManagedVec<Patch>, usize)> {
     let mut subpath = ManagedVec::new(pool);
-    let mut triangles = ManagedVec::new(pool);
+    let mut patches = ManagedVec::new(pool);
     // 第五份額先支付子路徑、頂點與三角形搬移，餘額再交掃描。
     let scratch_limit = settings.path.work;
     let mut scratch = scratch_limit;
+    let arcs = style.arcs(segments, &mut scratch)?;
     let mut used = 0usize;
     let mut remaining = settings.max_subpaths;
     let mut origin = None;
@@ -206,9 +226,10 @@ fn render(
                 work: settings.work_per_subpath,
                 triangles: settings
                     .triangles
-                    .checked_sub(triangles.len())
+                    .checked_sub(patches.len())
                     .ok_or(Error::Limit)?,
                 tolerance: settings.tolerance,
+                arcs,
             };
             let job = Build {
                 style,
@@ -223,9 +244,9 @@ fn render(
             let (layer, cost) = job.subpath(subpath, scratch)?;
             *scratch = scratch.checked_sub(layer.len()).ok_or(Error::Limit)?;
             used = used.checked_add(cost).ok_or(Error::Limit)?;
-            for &triangle in layer.iter() {
+            for &patch in layer.iter() {
                 cancelled(cancel)?;
-                push_charged(&mut triangles, triangle, pool, scratch)?;
+                push_charged(&mut patches, patch, pool, scratch)?;
             }
             subpath.truncate(0);
         }
@@ -269,13 +290,7 @@ fn render(
                 && subpath.len() >= settings.work_per_subpath / 2
             {
                 #[cfg(test)]
-                if std::env::var_os("P3_CURVE_TRACE").is_some() {
-                    eprintln!(
-                        "solid stroke vertices={} work={}",
-                        subpath.len(),
-                        settings.work_per_subpath
-                    );
-                }
+                trace_vertices(subpath.len(), settings.work_per_subpath);
                 return Err(Error::Limit);
             }
             push_charged(&mut subpath, piece, pool, &mut scratch)?;
@@ -289,7 +304,7 @@ fn render(
     cancelled(cancel)?;
     let moved = scratch_limit.checked_sub(scratch).ok_or(Error::Limit)?;
     Ok((
-        triangles,
+        patches,
         used.checked_add(path_cost)
             .and_then(|n| n.checked_add(moved))
             .ok_or(Error::Limit)?,
@@ -302,7 +317,7 @@ pub(in crate::render) fn vector(
     settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
-) -> Result<(ManagedVec<Triangle>, usize)> {
+) -> Result<(ManagedVec<Patch>, usize)> {
     cancelled(cancel)?;
     if path.stroke.is_none() {
         return Ok((ManagedVec::new(pool), 0));
@@ -334,7 +349,7 @@ pub(in crate::render) fn glyph(
     settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
-) -> Result<(ManagedVec<Triangle>, usize)> {
+) -> Result<(ManagedVec<Patch>, usize)> {
     cancelled(cancel)?;
     if !matches!(text.mode, 1 | 2 | 5 | 6) {
         return Ok((ManagedVec::new(pool), 0));
@@ -465,14 +480,22 @@ mod tests {
         assert_eq!(a.len(), 2);
         for (actual, expected) in a
             .iter()
+            .flat_map(Patch::corners)
             .flatten()
-            .flatten()
-            .zip(b.iter().flatten().flatten())
+            .zip(b.iter().flat_map(Patch::corners).flatten())
         {
             assert!((actual - expected).abs() < 1e-12);
         }
-        assert!(a.iter().flatten().any(|p| (p[1] - 9.).abs() < 1e-12));
-        assert!(a.iter().flatten().any(|p| (p[1] - 3.).abs() < 1e-12));
+        assert!(
+            a.iter()
+                .flat_map(Patch::corners)
+                .any(|p| (p[1] - 9.).abs() < 1e-12)
+        );
+        assert!(
+            a.iter()
+                .flat_map(Patch::corners)
+                .any(|p| (p[1] - 3.).abs() < 1e-12)
+        );
         drop((a, b));
         assert_eq!(pool.usage().live, base);
     }

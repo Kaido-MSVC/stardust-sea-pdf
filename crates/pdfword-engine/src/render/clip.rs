@@ -9,9 +9,10 @@ use crate::syntax::object::cancelled;
 use crate::{Error, Result};
 
 use super::coverage::Rational as Q;
-use super::curve::{self, Cubic, Shape};
+use super::curve::{self, Cubic, Shape, Topology};
 use super::scan::{self, Layer, Point, Settings};
 use super::storage::push_charged;
+use super::stroke::Patch;
 
 #[derive(Clone, Copy)]
 pub(super) struct Clip {
@@ -170,6 +171,26 @@ fn sparse(
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) -> Result<Mask> {
+    layered(shapes, Topology::Unknown, settings, pool, cancel)
+}
+
+/// 輸入各塊刻意重疊，不必嘗試證明輪廓單純。
+fn overlapping(
+    shapes: &[Shape<'_>],
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<Mask> {
+    layered(shapes, Topology::Overlapping, settings, pool, cancel)
+}
+
+fn layered(
+    shapes: &[Shape<'_>],
+    topology: Topology,
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<Mask> {
     let mut work = scan::Work {
         left: settings.work,
         cancel,
@@ -193,7 +214,7 @@ fn sparse(
             Err(error) => return Err(error),
         }
     }
-    let runs = curve::runs(shapes, settings, pool, &mut work)?;
+    let runs = curve::runs(shapes, topology, settings, pool, &mut work)?;
     Ok(Mask {
         runs,
         left: work.left,
@@ -266,14 +287,15 @@ pub(super) struct Target<'a> {
     pub(super) cancel: &'a AtomicBool,
 }
 
-pub(super) fn triangle_mask(target: &Target<'_>, triangles: &[[[f64; 2]; 3]]) -> Result<Mask> {
+/// 描邊各塊同向，非零繞數即為聯集。含曲邊扇形時改走曲邊掃描。
+pub(super) fn patch_mask(target: &Target<'_>, patches: &[Patch]) -> Result<Mask> {
     let Target {
         settings,
         pool,
         cancel,
         ..
     } = *target;
-    if triangles.len().checked_mul(3).ok_or(Error::Limit)? > settings.edges {
+    if patches.len().checked_mul(3).ok_or(Error::Limit)? > settings.edges {
         return Err(Error::Limit);
     }
     let mut build = Build {
@@ -282,10 +304,19 @@ pub(super) fn triangle_mask(target: &Target<'_>, triangles: &[[[f64; 2]; 3]]) ->
         pool,
         cancel,
     };
+    if patches
+        .iter()
+        .any(|patch| matches!(patch, Patch::Sector { .. }))
+    {
+        return sector_mask(target, patches, build);
+    }
     let mut entries = ManagedVec::new(pool);
-    entries.reserve_total(triangles.len())?;
-    for &[a, b, c] in triangles {
+    entries.reserve_total(patches.len())?;
+    for patch in patches {
         build.tick()?;
+        let &Patch::Triangle([a, b, c]) = patch else {
+            return Err(Error::InvalidGeometry);
+        };
         entries.push([build.point(a)?, build.point(b)?, build.point(c)?])?;
     }
     let mut contours = ManagedVec::new(pool);
@@ -309,6 +340,241 @@ pub(super) fn triangle_mask(target: &Target<'_>, triangles: &[[[f64; 2]; 3]]) ->
                 rule: FillRule::NonZero,
             },
             curves: &[],
+        },
+    )
+}
+
+/// 半開像素方塊。座標不超過輸出尺寸。
+#[derive(Clone, Copy)]
+struct Cells {
+    lo: [usize; 2],
+    hi: [usize; 2],
+}
+
+impl Cells {
+    fn overlaps(self, other: Self) -> bool {
+        (0..2).all(|i| self.lo[i] < other.hi[i] && other.lo[i] < self.hi[i])
+    }
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            lo: std::array::from_fn(|i| self.lo[i].min(other.lo[i])),
+            hi: std::array::from_fn(|i| self.hi[i].max(other.hi[i])),
+        }
+    }
+
+    /// 點集外框碰到的像素格。沒有面積的範圍不會影響覆蓋。
+    fn around(points: &[[f64; 2]], extent: [usize; 2]) -> Result<Option<Self>> {
+        let mut cells = Self {
+            lo: [0; 2],
+            hi: [0; 2],
+        };
+        for axis in 0..2 {
+            let values = points.iter().map(|p| p[axis]);
+            let low = Q::from_f64(values.clone().fold(f64::INFINITY, f64::min))?;
+            let high = Q::from_f64(values.fold(f64::NEG_INFINITY, f64::max))?;
+            let clamp = |n: i128| usize::try_from(n.max(0)).map_err(|_| Error::Limit);
+            cells.lo[axis] = clamp(low.pixel_bounds()?[0])?;
+            cells.hi[axis] = clamp(high.pixel_bounds()?[1])?.min(extent[axis]);
+            if cells.lo[axis] >= cells.hi[axis] {
+                return Ok(None);
+            }
+        }
+        Ok(Some(cells))
+    }
+
+    fn corners(self) -> Result<[Point; 4]> {
+        let [l, t] = self.lo.map(Q::from_usize);
+        let [r, b] = self.hi.map(Q::from_usize);
+        let (l, t, r, b) = (l?, t?, r?, b?);
+        Ok([[l, t], [r, t], [r, b], [l, b]])
+    }
+}
+
+/// 圓扇片外框碰到的像素方塊，合併到兩兩不重疊。
+fn sector_cells(
+    patches: &[Patch],
+    extent: [usize; 2],
+    build: &mut Build<'_>,
+) -> Result<ManagedVec<Cells>> {
+    let mut boxes = ManagedVec::<Cells>::new(build.pool);
+    for patch in patches {
+        build.tick()?;
+        let &Patch::Sector {
+            center,
+            arc: [a, b, c, d],
+        } = patch
+        else {
+            continue;
+        };
+        let Some(mut cells) = Cells::around(&[center, a, b, c, d], extent)? else {
+            continue;
+        };
+        let mut index = 0;
+        while index < boxes.len() {
+            build.tick()?;
+            if cells.overlaps(boxes[index]) {
+                cells = cells.join(boxes[index]);
+                let last = boxes.len() - 1;
+                boxes[index] = boxes[last];
+                boxes.truncate(last);
+                // 合併後的方塊可能碰到先前判為分離的方塊。
+                index = 0;
+            } else {
+                index += 1;
+            }
+        }
+        push_charged(&mut boxes, cells, build.pool, &mut build.remaining)?;
+    }
+    Ok(boxes)
+}
+
+/// 圓扇片只影響其外框碰到的像素，其餘像素由直邊塊的精確掃描決定，
+/// 避免恰在半階的直邊落入無法收斂的區間判定。
+fn sector_mask(target: &Target<'_>, patches: &[Patch], mut build: Build<'_>) -> Result<Mask> {
+    let pool = target.pool;
+    let extent = [target.settings.width, target.settings.height];
+    let boxes = sector_cells(patches, extent, &mut build)?;
+    let everywhere = Cells {
+        lo: [0; 2],
+        hi: extent,
+    };
+    let mut mask = cells_mask(target, patches, everywhere, Part::Straight, &mut build)?;
+    if boxes.is_empty() {
+        return Ok(mask);
+    }
+    build.remaining = mask.left;
+    let mut runs = ManagedVec::new(pool);
+    for run in mask.runs.iter() {
+        // 從左到右扣除各方塊。方塊互斥，故每次只需找下一個左緣。
+        let mut start = run.start;
+        while start < run.end {
+            let mut end = run.end;
+            let mut resume = run.end;
+            for cells in boxes.iter() {
+                build.tick()?;
+                let [left, right] = [cells.lo[0], cells.hi[0]];
+                if !(cells.lo[1]..cells.hi[1]).contains(&run.y) || right <= start {
+                    continue;
+                }
+                if left < end {
+                    end = left.max(start);
+                    resume = right.min(run.end);
+                }
+            }
+            if start < end {
+                let part = scan::Run { start, end, ..*run };
+                push_charged(&mut runs, part, pool, &mut build.remaining)?;
+            }
+            start = resume;
+        }
+    }
+    for &cells in boxes.iter() {
+        let part = cells_mask(target, patches, cells, Part::All, &mut build)?;
+        build.remaining = part.left;
+        for &run in part.runs.iter() {
+            push_charged(&mut runs, run, pool, &mut build.remaining)?;
+        }
+    }
+    mask.runs = runs;
+    mask.left = build.remaining;
+    Ok(mask)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// 只含直邊塊。
+    Straight,
+    /// 直邊塊與圓扇片。
+    All,
+}
+
+/// 各塊聯集與裁切在指定像素方塊內的覆蓋。
+fn cells_mask(
+    target: &Target<'_>,
+    patches: &[Patch],
+    cells: Cells,
+    part: Part,
+    build: &mut Build<'_>,
+) -> Result<Mask> {
+    let pool = target.pool;
+    let extent = [target.settings.width, target.settings.height];
+    let mut data = Contours::new(pool, FillRule::NonZero);
+    for patch in patches {
+        build.tick()?;
+        let (ends, inner) = match *patch {
+            Patch::Triangle(points) => (points, None),
+            Patch::Sector { .. } if part == Part::Straight => continue,
+            Patch::Sector {
+                center,
+                arc: [a, b, c, d],
+            } => ([center, a, d], Some([b, c])),
+        };
+        if part == Part::All {
+            // 控制點凸包與方塊沒有共同像素時，該塊在方塊內沒有覆蓋。
+            let mut hull = [ends[0]; 5];
+            hull[1..3].copy_from_slice(&ends[1..]);
+            if let Some(inner) = inner {
+                hull[3..].copy_from_slice(&inner);
+            }
+            if !Cells::around(&hull, extent)?.is_some_and(|other| other.overlaps(cells)) {
+                continue;
+            }
+        }
+        let start = data.points.len();
+        for point in ends {
+            let point = build.point(point)?;
+            push_charged(&mut data.points, point, pool, &mut build.remaining)?;
+        }
+        if let Some([b, c]) = inner {
+            let curve = Cubic {
+                end: data.points.len() - 1,
+                inner: [build.point(b)?, build.point(c)?],
+            };
+            push_charged(&mut data.curves, curve, pool, &mut build.remaining)?;
+        }
+        data.range(start..data.points.len(), build)?;
+    }
+    let mut contours = ManagedVec::new(pool);
+    contours.reserve_total(data.ranges.len())?;
+    for &(start, end) in data.ranges.iter() {
+        build.tick()?;
+        contours.push(&data.points[start..end])?;
+    }
+    let corners = cells.corners()?;
+    let frame = [&corners[..]];
+    let rasterize =
+        |shapes: &[Shape<'_>], settings: Settings, pool: &Rc<BufferPool>, cancel: &AtomicBool| {
+            if part == Part::Straight {
+                return overlapping(shapes, settings, pool, cancel);
+            }
+            let mut framed = ManagedVec::new(pool);
+            framed.reserve_total(shapes.len() + 1)?;
+            framed.extend_from_slice(shapes)?;
+            framed.push(Shape {
+                layer: Layer {
+                    contours: &frame,
+                    rule: FillRule::NonZero,
+                },
+                curves: &[],
+            })?;
+            overlapping(&framed, settings, pool, cancel)
+        };
+    mask_with(
+        rasterize,
+        &Target {
+            settings: Settings {
+                work: build.remaining,
+                ..target.settings
+            },
+            ..*target
+        },
+        Shape {
+            layer: Layer {
+                contours: &contours,
+                rule: FillRule::NonZero,
+            },
+            curves: &data.curves,
         },
     )
 }

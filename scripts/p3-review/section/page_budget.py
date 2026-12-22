@@ -40,7 +40,19 @@ replay = embed(
 """,
 )
 empty = sys.argv[1:] == ["--empty"]
-if empty:
+# ADR-016 的假設試算。只計量未嵌入字型事件之後的成本，不構成放行。
+assumed = sys.argv[1:] == ["--assume-unembedded-space"]
+if assumed:
+    replay = embed(
+        replay,
+        "if text.char_proc || text.mode == 3 || text.mode == 7 {",
+        """if text.outline.is_none() && text.mode == 0 && text.cluster.code == [32] {
+                    println!("assumed unembedded space");
+                    return Ok(());
+                }
+                if text.char_proc || text.mode == 3 || text.mode == 7 {""",
+    )
+if empty or assumed:
     mark = "if text.mode==2 {"
     replay = embed(
         replay,
@@ -84,7 +96,7 @@ render = embed(
     "pub(crate) mod replay {\n" + replay + "\n}",
 )
 witness = sys.argv[1:2] == ["--witness"]
-pruned = matrix or witness or empty or sys.argv[1:] == ["--pending"]
+pruned = matrix or witness or empty or assumed or sys.argv[1:] == ["--pending"]
 if pruned:
     layers = ["stroke", "scene", "offset_probe", "union", "green", "section"]
     files = [src / "render/mod.rs"]
@@ -185,7 +197,7 @@ source = embed(source, "pub mod document;", "pub mod document {\n" + doc + "\n}"
 with tempfile.TemporaryDirectory(dir=root / "target") as folder:
     if empty:
         source = embed(source, "for file in [1,2,3,5]", "for file in [2]")
-    elif pruned:
+    elif pruned and not assumed:
         source = embed(source, "for file in [1,2,3,5]", "for file in [1,2,3]")
         source = embed(
             source, "for (w,h) in [(1191,1684),(128,128)]", "for (w,h) in [(1191,1684)]"
@@ -299,8 +311,10 @@ with tempfile.TemporaryDirectory(dir=root / "target") as folder:
             "paid=",
             body.count("paid used="),
         )
-        if empty:
+        if empty or assumed:
             print("empty contours", body.count("empty mode=2"))
+        if assumed:
+            print("assumed spaces", body.count("assumed unembedded space"))
         tail = body.strip().splitlines()
         for i, line in enumerate(tail):
             if line.startswith("section gid=59 "):
@@ -308,7 +322,7 @@ with tempfile.TemporaryDirectory(dir=root / "target") as folder:
         if "Err(" in outcome:
             print("\n".join(tail[-4:]))
     if (
-        log.count("end file=") != (2 if empty else 3 if pruned else 8)
+        log.count("end file=") != (2 if empty else 3 if pruned and not assumed else 8)
         or "1 passed;" not in log
     ):
         raise RuntimeError("缺少頁面或檢查失敗")

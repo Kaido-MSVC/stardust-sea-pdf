@@ -4,6 +4,7 @@ mod normal;
 mod outline;
 mod runs;
 pub(super) mod scene;
+pub(super) use outline::Patch;
 
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;

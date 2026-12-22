@@ -11,6 +11,37 @@ use crate::{Error, Result};
 pub(super) type Point = [f64; 2];
 pub(super) type Triangle = [Point; 3];
 
+/// 一塊凸的裝置空間覆蓋。全部同向，聯集由非零掃描取得。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::render) enum Patch {
+    Triangle(Triangle),
+    /// 不超過四分之一圓的扇形。弧邊為三次曲線，第二點起依序是起點、兩個控制點、終點。
+    Sector {
+        center: Point,
+        arc: [Point; 4],
+    },
+}
+
+#[cfg(test)]
+impl Patch {
+    /// 弦表示只輸出三角形。
+    pub(super) fn corners(&self) -> &Triangle {
+        let Self::Triangle(points) = self else {
+            panic!("弦表示不產生曲邊扇形")
+        };
+        points
+    }
+}
+
+/// 圓弧的表示方式。兩者共用相同的裝置距離誤差上限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Arcs {
+    /// 弦扇形。供平順曲線的細小接角使用。
+    Chords,
+    /// 三次曲線扇形。供折線的圓接角及圓端帽使用。
+    Cubics,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Cap {
     Butt,
@@ -56,6 +87,7 @@ pub(super) struct Settings {
     pub(super) work: usize,
     pub(super) triangles: usize,
     pub(super) tolerance: f64,
+    pub(super) arcs: Arcs,
 }
 
 struct Outline<'a, F> {
@@ -94,7 +126,7 @@ fn unit(p: Point) -> Result<Option<Point>> {
     Ok((length > 0.).then(|| [p[0] / length, p[1] / length]))
 }
 
-impl<F: FnMut(Triangle) -> Result<()>> Outline<'_, F> {
+impl<F: FnMut(Patch) -> Result<()>> Outline<'_, F> {
     fn tick(&mut self) -> Result<()> {
         cancelled(self.cancel)?;
         self.settings.work = self.settings.work.checked_sub(1).ok_or(Error::Limit)?;
@@ -115,7 +147,72 @@ impl<F: FnMut(Triangle) -> Result<()>> Outline<'_, F> {
             return Ok(());
         }
         self.settings.triangles = self.settings.triangles.checked_sub(1).ok_or(Error::Limit)?;
-        (self.emit)(if winding > 0. { [a, b, c] } else { [a, c, b] })
+        (self.emit)(Patch::Triangle(if winding > 0. {
+            [a, b, c]
+        } else {
+            [a, c, b]
+        }))
+    }
+
+    fn sector(&mut self, center: Point, arc: [Point; 4]) -> Result<()> {
+        self.tick()?;
+        let center = self.map.point(center)?;
+        let [a, b, c, d] = arc.map(|p| self.map.point(p));
+        let [a, b, c, d] = [a?, b?, c?, d?];
+        let winding = cross(sub(a, center), sub(d, center));
+        if !winding.is_finite() {
+            return Err(Error::InvalidGeometry);
+        }
+        if winding == 0. {
+            return Ok(());
+        }
+        self.settings.triangles = self.settings.triangles.checked_sub(1).ok_or(Error::Limit)?;
+        let arc = if winding > 0. {
+            [a, b, c, d]
+        } else {
+            [d, c, b, a]
+        };
+        (self.emit)(Patch::Sector { center, arc })
+    }
+
+    /// 以等角三次曲線表示圓弧。令 h 為每段圓心角的四分之一，控制長度取
+    /// 4/3·tan(h)，則 ρ²−1 = 16 sin⁶h/cos²h · t²(1−t)²(1−2t)²。
+    /// 右側多項式的最大值為 1/108，且 ρ≥1，故徑向誤差不超過
+    /// 半徑乘 2/27·sin⁶h/cos²h。推導見 ADR-016。
+    fn cubics(&mut self, center: Point, start: Point, sweep: f64, end: Point) -> Result<()> {
+        const MOST: u32 = 64;
+        let mut pieces = 1_u32;
+        let mut step = sweep;
+        loop {
+            self.tick()?;
+            let (sin, cos) = (step / 4.).abs().sin_cos();
+            if step.abs() <= FRAC_PI_2 * (1. + f64::EPSILON)
+                && self.radius * sin.powi(6) / (cos * cos) * 2. / 27. <= self.local_tolerance / 2.
+            {
+                break;
+            }
+            if pieces == MOST {
+                return Err(Error::Limit);
+            }
+            pieces += 1;
+            step = sweep / f64::from(pieces);
+        }
+        let reach = (step / 4.).tan() * 4. / 3.;
+        let mut from = start;
+        for index in 1..=pieces {
+            // 每點都由起始半徑直接旋轉，不累積前段誤差，末端沿用接合處的原值。
+            let to = if index == pieces {
+                end
+            } else {
+                let (sin, cos) = (step * f64::from(index)).sin_cos();
+                add(scale(start, cos), scale(normal(start), sin))
+            };
+            let first = add(from, scale(normal(from), reach));
+            let second = sub(to, scale(normal(to), reach));
+            self.sector(center, [from, first, second, to].map(|p| add(center, p)))?;
+            from = to;
+        }
+        Ok(())
     }
 
     fn strip(&mut self, a: Point, b: Point, direction: Point) -> Result<()> {
@@ -131,6 +228,9 @@ impl<F: FnMut(Triangle) -> Result<()>> Outline<'_, F> {
     }
 
     fn arc(&mut self, center: Point, start: Point, sweep: f64, end: Point) -> Result<()> {
+        if self.settings.arcs == Arcs::Cubics {
+            return self.cubics(center, start, sweep, end);
+        }
         // R*(1-cos(theta/2)) <= R*theta²/8。每次二分保持原端點，
         // 避免用重新計算的三角函數端點與直線條帶拼接。
         self.tick()?;
@@ -261,7 +361,15 @@ pub(super) fn expand(
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) -> Result<ManagedVec<Triangle>> {
-    counted(runs, style, to_device, settings, pool, cancel).map(|(triangles, _)| triangles)
+    let (patches, _) = counted(runs, style, to_device, settings, pool, cancel)?;
+    let mut triangles = ManagedVec::new(pool);
+    for patch in patches.iter() {
+        match *patch {
+            Patch::Triangle(t) => triangles.push(t)?,
+            Patch::Sector { .. } => return Err(Error::Unsupported),
+        }
+    }
+    Ok(triangles)
 }
 
 pub(super) fn counted(
@@ -271,7 +379,7 @@ pub(super) fn counted(
     mut settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
-) -> Result<(ManagedVec<Triangle>, usize)> {
+) -> Result<(ManagedVec<Patch>, usize)> {
     let initial = settings.work;
     let identity = Matrix([1., 0., 0., 1., 0., 0.]);
     let [a, b, c, d, ..] = to_device.0;
@@ -305,7 +413,7 @@ pub(super) fn counted(
     if local_tolerance < radius * f64::EPSILON {
         return Err(Error::InvalidGeometry);
     }
-    let generate = |settings, emit: &mut dyn FnMut(Triangle) -> Result<()>| {
+    let generate = |settings, emit: &mut dyn FnMut(Patch) -> Result<()>| {
         let mut outline = Outline {
             style,
             map,
@@ -331,11 +439,11 @@ pub(super) fn counted(
     let mut result = ManagedVec::new(pool);
     cancelled(cancel)?;
     result.reserve_total(size)?;
-    let left = generate(settings, &mut |triangle| {
+    let left = generate(settings, &mut |patch| {
         if result.len() >= size {
             return Err(Error::Limit);
         }
-        result.push(triangle)
+        result.push(patch)
     })?;
     if result.len() != size {
         return Err(Error::InvalidGeometry);
@@ -352,6 +460,7 @@ mod tests {
         work: 32_768,
         triangles: 4096,
         tolerance: 1. / 4096.,
+        arcs: Arcs::Chords,
     };
 
     fn style(cap: Cap, join: Join) -> Style {

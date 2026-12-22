@@ -741,6 +741,160 @@ mod replay_tests {
         }
     }
 
+    /// 圓盤 x²+y²≤r² 位於 [0,x]×[0,y] 的面積，只接受非負參數。
+    fn disc_corner(x: f64, y: f64, r: f64) -> f64 {
+        let half = |t: f64| {
+            let t = t.min(r);
+            f64::midpoint(t * (r * r - t * t).max(0.).sqrt(), r * r * (t / r).asin())
+        };
+        let x = x.min(r);
+        let flat = if y >= r {
+            0.
+        } else {
+            (r * r - y * y).sqrt().min(x)
+        };
+        flat * y + half(x) - half(flat)
+    }
+
+    /// 圓角矩形與 [0,x]×[0,y] 的交集面積。原點在矩形左下角的圓心。
+    fn round_box(x: f64, y: f64, size: [f64; 2], r: f64) -> f64 {
+        // 以對稱性把每一象限改寫為圓心起算的矩形，再補上直邊帶。
+        let axis = |v: f64, side: f64| {
+            [
+                (-v).clamp(0., r),
+                v.clamp(0., side),
+                (v - side).clamp(0., r),
+            ]
+        };
+        let [xl, xm, xr] = axis(x, size[0]);
+        let [yl, ym, yr] = axis(y, size[1]);
+        let left = |v: f64, low: f64| if v < 0. { r - low } else { r };
+        let (wl, hl) = (left(x, xl), left(y, yl));
+        let corner = |a: f64, b: f64| disc_corner(a, b, r);
+        let ll = corner(r, r) - corner(r - wl, r) - corner(r, r - hl) + corner(r - wl, r - hl);
+        let lr = corner(xr, r) - corner(xr, r - hl);
+        let rl = corner(r, yr) - corner(r - wl, yr);
+        ll + lr + rl + corner(xr, yr) + xm * (hl + yr) + ym * (wl + xr) + xm * ym
+    }
+
+    #[test]
+    fn round_joined_rectangle_matches_closed_form_area() {
+        let cancel = AtomicBool::new(false);
+        // 頁框 2×2 單位。矩形左下角、寬高與線寬皆為使用者單位。
+        let [left, bottom, wide, high, pen] = [1.3125, 1.4375, 0.75, 0.5, 0.0625];
+        let bytes = pdf(
+            &format!("1 j {pen} w {left} {bottom} {wide} {high} re S"),
+            0,
+        );
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("圓接角 PDF");
+        let scene = doc.read_scene(0).expect("矩形");
+        let pool = doc.resolver.pool();
+        let base = pool.usage().live;
+        for n in [16_u32, 128, 333] {
+            let k = f64::from(n) / 2.;
+            let r = pen / 2. * k;
+            let size = [wide * k, high * k];
+            let origin = [(left - 1.) * k, (3. - bottom - high) * k];
+            let pixels = usize::try_from(n).expect("測試尺寸");
+            let page =
+                replay::page(&scene, settings(pixels, pixels), &pool, &cancel).expect("圓接角");
+            println!("round n={n} {:?}", page.cost);
+            let mut y = 0.;
+            page.rows(&pool, &cancel, |row| {
+                let mut x = 0.;
+                for pixel in row.chunks_exact(4) {
+                    let cell = |f: &dyn Fn(f64, f64) -> f64| {
+                        f(x + 1., y + 1.) - f(x, y + 1.) - f(x + 1., y) + f(x, y)
+                    };
+                    let outer = cell(&|x, y| round_box(x - origin[0], y - origin[1], size, r));
+                    let overlap =
+                        |v: f64, o: f64, s: f64| ((v + 1.).min(o + s - r) - v.max(o + r)).max(0.);
+                    let inner = overlap(x, origin[0], size[0]) * overlap(y, origin[1], size[1]);
+                    let expected = (outer - inner) * 255.;
+                    // 弧邊距離 1/65,536 px 對單格面積的影響低於 0.01 階。
+                    assert!(
+                        (f64::from(pixel[3]) - expected).abs() <= 0.51,
+                        "n={n} x={x} y={y} actual={} expected={expected}",
+                        pixel[3]
+                    );
+                    x += 1.;
+                }
+                y += 1.;
+                Ok(())
+            })
+            .expect("逐列比較");
+            assert_eq!(pool.usage().live, base);
+        }
+    }
+    /// 圓端帽直線等於到中心線距離不超過半徑的點集，可由距離函數獨立取樣。
+    #[test]
+    fn round_strokes_fit_page_sizes_and_match_distance_samples() {
+        const N: u32 = 128;
+        const GRID: u32 = 32;
+        let cancel = AtomicBool::new(false);
+        let (from, to, pen) = ([1.1, 1.1], [1.6, 1.3], 0.05);
+        let k = f64::from(N) / 2.;
+        let [a, b] = [from, to].map(|[x, y]: [f64; 2]| [(x - 1.) * k, (3. - y) * k]);
+        let side = [b[0] - a[0], b[1] - a[1]];
+        let square = side[0] * side[0] + side[1] * side[1];
+        let inside = |x: f64, y: f64| {
+            let t = (((x - a[0]) * side[0] + (y - a[1]) * side[1]) / square).clamp(0., 1.);
+            (x - a[0] - t * side[0]).hypot(y - a[1] - t * side[1]) <= pen / 2. * k
+        };
+        let bytes = pdf("1 J 0.05 w 1.1 1.1 m 1.6 1.3 l S", 0);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("圓端帽 PDF");
+        let scene = doc.read_scene(0).expect("斜線");
+        let pool = doc.resolver.pool();
+        let page = replay::page(&scene, settings(128, 128), &pool, &cancel).expect("斜線圓端帽");
+        let (mut y, mut total) = (0_u32, 0_u32);
+        page.rows(&pool, &cancel, |row| {
+            for (x, pixel) in (0_u32..).zip(row.chunks_exact(4)) {
+                let sample = |origin: u32, i: u32| {
+                    f64::from(origin) + (f64::from(i) + 0.5) / f64::from(GRID)
+                };
+                let hits = (0..GRID * GRID)
+                    .filter(|i| inside(sample(x, i % GRID), sample(y, i / GRID)))
+                    .count();
+                let expected =
+                    255. * f64::from(u32::try_from(hits).expect("樣本數")) / f64::from(GRID * GRID);
+                // 每格至多兩條邊界。取樣格距造成的面積誤差低於 2√2/32。
+                assert!(
+                    (f64::from(pixel[3]) - expected).abs() <= 23.,
+                    "x={x} y={y} actual={} expected={expected}",
+                    pixel[3]
+                );
+                total += u32::from(pixel[3]);
+            }
+            y += 1;
+            Ok(())
+        })
+        .expect("逐列比較");
+        // 量化誤差逐格至多半階，抵銷後總面積仍須接近解析值。
+        let radius = pen / 2. * k;
+        let area = square.sqrt() * 2. * radius + std::f64::consts::PI * radius * radius;
+        assert!(
+            (f64::from(total) / 255. - area).abs() < 0.1,
+            "total={total} area={area}"
+        );
+
+        for (content, size) in [
+            ("1 j 0.005 w 1.01 1.01 1.98 1.98 re S", 1684),
+            ("1 j 0.05 w 1.1 1.1 1.8 1.8 re S", 1684),
+            ("1 J 0.05 w 1.1 1.1 m 1.6 1.1 l S", 1684),
+        ] {
+            let bytes = pdf(content, 0);
+            let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+            let scene = doc.read_scene(0).expect("描邊");
+            let pool = doc.resolver.pool();
+            let base = pool.usage().live;
+            drop(
+                replay::page(&scene, settings(size, size), &pool, &cancel)
+                    .unwrap_or_else(|error| panic!("{content} 應在既有額度內完成 {error:?}")),
+            );
+            assert_eq!(pool.usage().live, base);
+        }
+    }
+
     #[test]
     fn mode_two_preserves_alpha_and_paint_order() {
         let objects=[
@@ -1022,6 +1176,60 @@ mod replay_tests {
             [[0; 4], [0; 4], [0, 0, 255, 153], [0; 4]].as_flattened()
         );
         assert_eq!(pool.usage().live, baseline);
+    }
+
+    #[test]
+    fn empty_glyph_is_complete_but_missing_outline_is_not() {
+        let font = include_bytes!("../tests/fixtures/p3-font/test.ttf");
+        // loca 的 GID 0 起訖相同，是字型程式明示的空輪廓。GID 1 有墨色，GID 2 不存在。
+        let embedded = [
+            "<< /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /DescendantFonts [6 0 R] >>".to_owned(),
+            "<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /FontFile2 7 0 R >> >>".to_owned(),
+            font_stream(font, ""),
+        ];
+        // 與實檔相同，僅有度量的 WinAnsi 字型。空白字碼不能證明墨色為空。
+        let external = [
+            "<< /Subtype /TrueType /BaseFont /TimesNewRomanPSMT /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 32 /Widths [250] /FontDescriptor << /Flags 32 /Ascent 891 /Descent -216 >> >>".to_owned(),
+        ];
+        let cancel = AtomicBool::new(false);
+        for mode in [0, 1, 2] {
+            for (code, objects) in [("<0000>", &embedded[..]), ("<20>", &external[..])] {
+                let bytes = pdf_with_resources(
+                    &format!("0.1 w BT /F 10 Tf {mode} Tr 1 0 0 1 1 1 Tm {code} Tj ET"),
+                    0,
+                    "/Font << /F 5 0 R >>",
+                    objects,
+                );
+                let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+                let scene = doc.read_scene(0).expect("保留文字事件");
+                let pool = doc.resolver.pool();
+                let base = pool.usage().live;
+                let outcome = replay::page_with_failure(&scene, settings(2, 2), &pool, &cancel)
+                    .map(|page| {
+                        assert_eq!(page.cost.geometry, 0);
+                        assert_eq!(page.cost.blended, 0);
+                    });
+                if code == "<0000>" {
+                    outcome.expect("空輪廓沒有可繪製的幾何");
+                } else {
+                    let failure = outcome.expect_err("缺少字型程式");
+                    assert_eq!(failure.code, Error::Unsupported);
+                    assert_eq!(failure.event, Some(0));
+                }
+                assert_eq!(pool.usage().live, base);
+            }
+        }
+        let bytes = pdf_with_resources(
+            "BT /F 10 Tf <0002> Tj ET",
+            0,
+            "/Font << /F 5 0 R >>",
+            &embedded,
+        );
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+        assert_eq!(
+            doc.read_scene(0).expect_err("越界字形不是空白").code,
+            Error::Malformed
+        );
     }
 
     #[test]

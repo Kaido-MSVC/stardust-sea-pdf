@@ -33,6 +33,13 @@ pub(super) struct Shape<'a> {
     pub(super) curves: &'a [Cubic],
 }
 
+/// 呼叫端對輪廓關係的所知。只決定是否先嘗試單純輪廓的證明，不影響結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Topology {
+    Unknown,
+    Overlapping,
+}
+
 #[derive(Clone, Copy)]
 struct Knot {
     lo: [i64; 2],
@@ -931,6 +938,7 @@ fn validate_source(shapes: &[Shape<'_>], limits: Settings, work: &mut Work<'_>) 
 /// 曲線精化可重寫未決格，僅保留交集內的暫存，完成後輸出常值區間。
 pub(super) fn runs(
     shapes: &[Shape<'_>],
+    topology: Topology,
     limits: Settings,
     pool: &Rc<BufferPool>,
     work: &mut Work<'_>,
@@ -949,7 +957,10 @@ pub(super) fn runs(
     let extent = std::array::from_fn(|i| bounds.pixels(i).len());
     let mut surface = Surface::new(origin, extent, pool, work)?;
     surface.indexed = true;
-    let result = render_into(shapes, bounds, limits, pool, work, &mut surface);
+    let result = match topology {
+        Topology::Unknown => render_into(shapes, bounds, limits, pool, work, &mut surface),
+        Topology::Overlapping => refine_into(shapes, bounds, limits, pool, work, &mut surface),
+    };
     #[cfg(test)]
     if result.is_err() {
         eprintln!("failed curve extent={extent:?} remaining={}", work.left);
@@ -1071,6 +1082,18 @@ fn render_into(
         Ok(false) | Err(Error::Limit) => {}
         Err(error) => return Err(error),
     }
+    refine_into(shapes, bounds, limits, pool, work, output)
+}
+
+/// 不假設輪廓關係的逐層精化。呼叫端已確認範圍非空。
+fn refine_into(
+    shapes: &[Shape<'_>],
+    bounds: Rect,
+    limits: Settings,
+    pool: &Rc<BufferPool>,
+    work: &mut Work<'_>,
+    output: &mut Surface,
+) -> Result<()> {
     let (cols, rows) = (bounds.pixels(0), bounds.pixels(1));
     let size = cols.len().checked_mul(rows.len()).ok_or(Error::Limit)?;
     work.pay(size.checked_mul(2).ok_or(Error::Limit)?)?;

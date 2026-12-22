@@ -10,7 +10,7 @@ use crate::{Error, Result};
 
 use super::Dash;
 use super::arc::{ArcWork, Cut};
-use super::outline::{self, Ends, Point, Run, Triangle};
+use super::outline::{self, Ends, Patch, Point, Run};
 
 #[derive(Clone, Copy)]
 struct SpanRun {
@@ -289,7 +289,7 @@ pub(super) fn dashed(
     (style, settings): (outline::Style, outline::Settings),
     pool: &Rc<BufferPool>,
     scratch: &mut usize,
-) -> Result<(ManagedVec<Triangle>, usize)> {
+) -> Result<(ManagedVec<Patch>, usize)> {
     let Some((Piece::Move(origin), tail)) = pieces.split_first() else {
         return Err(Error::InvalidGeometry);
     };
@@ -367,7 +367,7 @@ pub(super) fn dashed(
             ends: run.ends,
         })?;
     }
-    let (triangles, outline) =
+    let (patches, outline) =
         outline::counted(&runs, style, to_device, settings, pool, state.arc.cancel)?;
     let arc = settings.work - state.arc.remaining;
     let dash = settings
@@ -375,7 +375,7 @@ pub(super) fn dashed(
         .checked_sub(state.dash.work)
         .ok_or(Error::Limit)?;
     Ok((
-        triangles,
+        patches,
         outline
             .checked_add(arc)
             .and_then(|n| n.checked_add(dash))
@@ -404,12 +404,14 @@ mod tests {
         work: 65_536,
         triangles: 4096,
         tolerance: 1. / 1024.,
+        arcs: outline::Arcs::Chords,
     };
 
-    fn area(triangles: &[outline::Triangle]) -> f64 {
-        triangles
+    fn area(patches: &[outline::Patch]) -> f64 {
+        patches
             .iter()
-            .map(|&[[ax, ay], [bx, by], [cx, cy]]| {
+            .map(|patch| {
+                let [[ax, ay], [bx, by], [cx, cy]] = patch.corners();
                 ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax)) * 0.5
             })
             .sum()
@@ -449,7 +451,8 @@ mod tests {
         for gap in 0..8 {
             let center = 2. + f64::from(gap) + 0.75;
             assert!(out.iter().all(|triangle| {
-                triangle.iter().all(|p| p[0] < center) || triangle.iter().all(|p| p[0] > center)
+                triangle.corners().iter().all(|p| p[0] < center)
+                    || triangle.corners().iter().all(|p| p[0] > center)
             }));
         }
         drop(out);
@@ -474,7 +477,7 @@ mod tests {
             dashed(&path, dash, MAP, (STYLE, LIMITS), &pool, &mut scratch).expect("閉合虛線");
         assert!(
             out.iter()
-                .flatten()
+                .flat_map(outline::Patch::corners)
                 .any(|p| (p[0] + 1.).abs() < 1e-12 && (p[1] + 1.).abs() < 1e-12)
         );
     }

@@ -397,16 +397,16 @@ impl Replay<'_> {
                 if let Some(color) = path.stroke {
                     budget = self.reserve(budget)?;
                     let part = budget / 5;
-                    let (triangles, used) = stroke::scene::vector(
+                    let (patches, used) = stroke::scene::vector(
                         path,
                         self.map,
                         self.stroke_settings(part),
                         self.pool,
                         self.cancel,
                     )?;
-                    let mask = clip::triangle_mask(
+                    let mask = clip::patch_mask(
                         &self.target(clip, budget.checked_sub(used).ok_or(Error::Limit)?),
-                        &triangles,
+                        &patches,
                     )?;
                     budget = mask.left;
                     self.settle(budget)?;
@@ -418,6 +418,12 @@ impl Replay<'_> {
                 if text.char_proc || text.mode == 3 || text.mode == 7 {
                     return Ok(());
                 }
+                // 缺少輪廓不能推定為空白。已取得且零段的輪廓沒有面積，
+                // 也沒有子路徑可描邊，與字碼或 Unicode 無關。
+                let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
+                if outline.segments().is_empty() {
+                    return Ok(());
+                }
                 let clip = Clip {
                     rect: text.clip,
                     node: text.clip_id,
@@ -425,7 +431,6 @@ impl Replay<'_> {
                 let mut budget = self.settings.per_paint;
                 if matches!(text.mode, 0 | 2 | 4 | 6) {
                     budget = self.reserve(budget)?;
-                    let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
                     let mask = clip::path_mask(
                         &self.target(clip, budget),
                         outline.segments(),
@@ -452,16 +457,16 @@ impl Replay<'_> {
                     let part = budget / 5;
                     #[cfg(test)]
                     self.check_green(event, text, budget)?;
-                    let (triangles, used) = stroke::scene::glyph(
+                    let (patches, used) = stroke::scene::glyph(
                         text,
                         self.map,
                         self.stroke_settings(part),
                         self.pool,
                         self.cancel,
                     )?;
-                    let mask = clip::triangle_mask(
+                    let mask = clip::patch_mask(
                         &self.target(clip, budget.checked_sub(used).ok_or(Error::Limit)?),
-                        &triangles,
+                        &patches,
                     )?;
                     budget = mask.left;
                     self.settle(budget)?;
