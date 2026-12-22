@@ -1,5 +1,17 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-22　[ADR-014](ADR-014.md)、[ADR-016](ADR-016.md)、[ADR-017](ADR-017.md)　限定整合，P3-3 NO-GO
+
+[輸入與測試日誌摘要](scripts/p3-review/section/integrated-release.txt)。程式碼為提交 65827e0。兩邊均以 Rust 1.85.0、Edition 2024 執行 cargo test --workspace --all-features --release --locked --offline。
+
+| 環境 | 結果 |
+|---|---|
+| Windows x64 MSVC | 237 通過，0 失敗，5 忽略。另跑實檔兩尺寸整頁、五尺寸事件、取消與獨立核對 |
+| Ubuntu 24.04.5 x86_64 | 既有離線 QEMU 快照，建置 12m 45s。237 通過，0 失敗，5 忽略。P3_PROBE_EXIT=0。未帶入私有 PDF，未跑實檔診斷 |
+| 品質 | 穩定版 fmt、全工作區全目標全功能 Clippy -D warnings 通過，vendor/jpeg-decoder 既有警告保留。cargo audit --no-fetch 以本機 1,673 筆通報核對 22 個套件，未報告漏洞，未更新資料庫。新增或修改的腳本通過 Ruff E4、E7、E9、F、S |
+
+Cargo.lock、依賴、MSRV 與工具鏈未變，沒有新增 unsafe。一般防禦性檢視確認本輪變更的產品路徑沒有新增 panic、環境變數讀取、網路或程序呼叫。未執行正式 T09、模糊測試、記憶體消毒工具及 Cloudflare 稽核模式。
+
 ## 2026-12-22　[ADR-016](ADR-016.md)、[ADR-017](ADR-017.md)　描邊表示與數值來源，P3-3 NO-GO
 
 [輸入與測試日誌摘要](scripts/p3-review/section/graph-release.txt)。程式碼為提交 f758ffc。兩邊均以 Rust 1.85.0、Edition 2024 執行 cargo test --workspace --all-features --release --locked --offline。

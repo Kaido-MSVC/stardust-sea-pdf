@@ -1,0 +1,34 @@
+cargo +1.85.0 test --workspace --all-features --release --locked --offline
+程式碼 65827e0
+input.tar (107 files verified) sha256 089a3669ae0357b1860d12e8035452f2dbebeee53bd804ea3fc5688ed685dcbe
+target/ren36-win.log sha256 0ab154dfbe2dc2fe48136f4566c20038be4bc6651b015864bd6d558732309593
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 147 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.88s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+target/ren36-ubuntu.log sha256 4c1f03fbcb09cb4ca39447ce5e3cc7334545e0e3c5c5b5e8c65f67b121c821cc
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 147 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 11.52s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+P3_PROBE_EXIT=0
+
+獨立核對
+fill 51000, line 50184 (limit 32), form 51000, text 51000, wrong 0
+scenes=959 refused=1 pixels=122242 undetermined=95 wrong=0
+
+整頁取消
+delay_ms=5 result=Cancelled return_us=745 live=0
+delay_ms=50 result=Cancelled return_us=591 live=0
+delay_ms=500 result=Cancelled return_us=747 live=0
+delay_ms=1500 result=Cancelled return_us=570 live=0
+delay_ms=3000 result=Cancelled return_us=561 live=0
+
+五輪交錯
+source: median_sum_us=40621155 median_peak_working_set=41959424
+binary64: median_sum_us=36369067 median_peak_working_set=42164224
+ratio=1.1169

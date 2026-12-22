@@ -1,5 +1,27 @@
 # ADR-014 至 ADR-017 重現及資料字典
 
+## 正式整合後的核對
+
+~~~powershell
+$env:P3_PDF_FIXTURES = 'D:/projects/pdfword/pdf-test'
+$dir = 'scripts/p3-review/section'
+python -B "$dir/source_check.py"
+python -B "$dir/source_check.py" --pages
+python -B "$dir/scene_check.py"
+python -B "$dir/cancel.py"
+python -B "$dir/nested.py"
+python -B "$dir/clip_layers.py"
+python -B "$dir/affine_source.py"
+python -B "$dir/page_timing.py" <Release 測試執行檔> "$dir/page-timing.csv"
+~~~
+
+- scene_check.py 以固定種子產生 480 份 PDF，約 35 秒。輸出的 undetermined 是參考程式無法判定的半階像素，不算通過。
+- cancel.py 量測正式帶來源流程的整頁取消。
+- page_timing.py 比較同一執行檔的帶來源與 binary64 流程，五輪交錯，約 6 分鐘。它不是規格 T09。
+- 實檔整頁使用測試 `document::replay_tests::real_product_dimensions`，預設走帶來源流程。設定 `P3_BINARY64` 時走原流程。
+
+**只能在提交 `21e10aa` 重現的歷史工具**：page_budget.py、timing.py、profile_sweep.py。它們把程式片段注入舊的測試候選模組，該模組的正式版本已移至 render/stroke/section.rs。
+
 ## ADR-016、ADR-017 及受控計時
 
 ~~~powershell
