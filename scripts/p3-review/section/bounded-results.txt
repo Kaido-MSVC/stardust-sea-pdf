@@ -1,0 +1,140 @@
+ADR-015 | Windows Rust 1.85.0 Release locked offline | base 3127001
+source kind raw A8 exact work (single pixel), full 2x2 RGBA asserts in source_decimal_pixels
+lookup kind raw sum_alpha exact_count total_work ns_per_lookup (4096 calls, QEMU concurrent)
+lookup fill 0.40000000000000000 417792 0 1310720 1893
+lookup stroke 0.40000000000000000 417792 0 2097152 2159
+lookup matrix 0.40000000000000000 417792 0 3145728 3084
+lookup compound 0.40000000000000000 417792 0 4980736 3461
+lookup fill 0.49999999999999999 520192 4096 2621440 5801
+lookup stroke 0.49999999999999999 520192 4096 4194304 6971
+lookup matrix 0.49999999999999999 520192 4096 6291456 7901
+lookup compound 0.49999999999999999 520192 4096 9961472 11249
+source fill 0.49999999999999999 127 exact=true work=640
+source stroke 0.49999999999999999 127 exact=true work=1024
+source matrix 0.49999999999999999 127 exact=true work=1536
+source compound 0.49999999999999999 127 exact=true work=2432
+source fill 0.5 128 exact=true work=640
+source stroke 0.5 128 exact=true work=1024
+source matrix 0.5 128 exact=true work=1536
+source compound 0.5 128 exact=true work=2432
+source fill 0.50000000000000001 128 exact=true work=640
+source stroke 0.50000000000000001 128 exact=true work=1024
+source matrix 0.50000000000000001 128 exact=true work=1536
+source compound 0.50000000000000001 128 exact=true work=2432
+source fill 0.25 64 exact=false work=320
+source stroke 0.25 64 exact=false work=512
+source matrix 0.25 64 exact=false work=768
+source compound 0.25 64 exact=false work=1216
+inverse=30 composition=30 point=10 enclosed=70 near-singular=refused
+
+Controlled candidate compared to ADR-014. SHA-256 equality, then pruned compared to controlled.
+standalone 15 identical. SHA256(sorted name || NUL || raw digest): fbf95dbea022619f17025a142f6bb67bea6b319f2468bb7902a0902b55dd4d68
+event 75 identical. SHA256(sorted name || NUL || raw digest): 4d3c16469567f1f3333f760b6875876ffe3236d41068031cbacaf788cdb82eca
+profile_sweep, interval_check, alpha identical to scheduled-profile.csv, scheduled-interval.txt, scheduled-alpha.txt
+nested
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 123 filtered out; finished in 0.02s
+clip_layers
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 123 filtered out; finished in 0.00s
+cancel
+delay_ms=5 return_us=161 live=0
+delay_ms=50 return_us=149 live=0
+delay_ms=150 return_us=234 live=0
+delay_ms=275 return_us=371 live=0
+delay_ms=400 return_us=440 live=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 123 filtered out; finished in 0.91s
+
+Ordinary replay | no candidate geometry
+file=0 page=0 scene=1382080 peak=2526100 complete
+file=1 page=0 scene=2849280 peak=4484207 event=Some(268) Limit
+file=1 page=1 scene=3073728 peak=4484207 complete
+file=2 page=0 scene=2726528 peak=3836596 event=Some(249) Limit
+file=2 page=1 scene=3073728 peak=4286592 complete
+file=3 page=0 scene=1364160 peak=2057220 event=Some(1) Limit
+file=4 page=0 scene=1137472 peak=18730675 complete
+file=4 page=1 scene=1670592 peak=18730675 complete
+file=4 page=2 scene=862400 peak=18730675 complete
+file=5 page=0 scene=1255296 peak=3637868 event=Some(0) Limit
+real_files=6 pages=10 scenes=10 complete=6
+product file=0 page=0 size=1191x1684 result=Ok(8022576) peak=10483744 us=1836222
+product file=1 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(268) }) peak=11917022 us=652995
+product file=1 page=1 size=1191x1684 result=Ok(8022576) peak=12244392 us=3763102
+product file=2 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(249) }) peak=11794270 us=535812
+product file=2 page=1 size=1191x1684 result=Ok(8022576) peak=12244392 us=3364341
+product file=3 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(1) }) peak=10015494 us=16924
+product file=4 page=0 size=1191x1684 result=Ok(8022576) peak=18730675 us=1698868
+product file=4 page=1 size=1191x1684 result=Ok(8022576) peak=18730675 us=5111024
+product file=4 page=2 size=1191x1684 result=Ok(8022576) peak=18730675 us=1669820
+product file=5 page=0 size=1191x1684 result=Err(Failure { code: Limit, event: Some(0) }) peak=9906967 us=19641
+
+page-budget | probe only, zero-based indices. prefix = file 3 events 0..13 only
+1 w=1191 peak=27075992 outcome=Err(Failure { code: Unsupported, event: Some(969) }) attempts= 15 paid= 15
+ledger segments=12 paths=1 lines=3679 peak_lines=3679 path_lines=3679 edge_moves=4092 build_us=8700 sort_us=233 sweep_us=608
+section gid=42 dim=1191x1684 result=Ok(81) used=158220 phases=[20682, 13649, 64160, 46316, 4518, 7685, 1210] max_edges=3669 folds=0 passes=1 peak=27075992 us=9869
+paid used=158220 remaining=940437843
+2 w=1191 peak=26953240 outcome=Err(Failure { code: Unsupported, event: Some(264) }) attempts= 16 paid= 15
+section gid=42 dim=1191x1684 result=Ok(81) used=158220 phases=[20682, 13649, 64160, 46316, 4518, 7685, 1210] max_edges=3669 folds=0 passes=1 peak=26953240 us=9488
+paid used=158220 remaining=940688525
+trial left=923911308 offered=16775489
+3 w=1191 peak=29579954 outcome=Err(Failure { code: Limit, event: Some(13) }) attempts= 13 paid= 12
+pass=1 edges=241508 pending=2 widest=7.1771e-5 work=14763591
+ledger segments=314 paths=20 lines=262144 peak_lines=241798 path_lines=41205 edge_moves=262140 build_us=741633 sort_us=48432 sweep_us=391905
+section gid=59 dim=1191x1684 result=Err(Limit) used=14926897 phases=[1187982, 1164632, 4469130, 7307128, 593878, 202334, 1813] max_edges=241508 folds=66088 passes=2 peak=29579954 us=1244092
+5 w=1191 peak=17906248 outcome=Ok(34536802) attempts= 8 paid= 8
+1 w=128 peak=7401048 outcome=Err(Failure { code: Unsupported, event: Some(969) }) attempts= 15 paid= 15
+ledger segments=12 paths=1 lines=1327 peak_lines=1327 path_lines=1327 edge_moves=2044 build_us=3186 sort_us=102 sweep_us=343
+section gid=42 dim=128x128 result=Ok(4) used=62754 phases=[7458, 4689, 26903, 18763, 2221, 2698, 22] max_edges=1317 folds=0 passes=1 peak=7401048 us=3821
+paid used=62754 remaining=976117666
+2 w=128 peak=7278296 outcome=Err(Failure { code: Unsupported, event: Some(264) }) attempts= 16 paid= 15
+section gid=42 dim=128x128 result=Ok(4) used=62754 phases=[7458, 4689, 26903, 18763, 2221, 2698, 22] max_edges=1317 folds=0 passes=1 peak=7278296 us=3857
+paid used=62754 remaining=976222600
+trial left=959445383 offered=16777045
+3 w=128 peak=9762120 outcome=Ok(58842387) attempts= 17 paid= 17
+5 w=128 peak=3767832 outcome=Ok(12929779) attempts= 8 paid= 8
+
+pending | probe only, zero-based indices. prefix = file 3 events 0..13 only
+1 w=1191 peak=27075992 outcome=Err(Failure { code: Unsupported, event: Some(969) }) attempts= 15 paid= 15
+ledger segments=12 paths=1 lines=3679 peak_lines=3679 path_lines=3679 edge_moves=4092 build_us=15924 sort_us=238 sweep_us=934
+section gid=42 dim=1191x1684 result=Ok(81) used=158220 phases=[20682, 13649, 64160, 46316, 4518, 7685, 1210] max_edges=3669 folds=0 passes=1 peak=27075992 us=17455
+paid used=158220 remaining=940283921
+stop mode=0 gid=None clip=None width=1 join=0 dashed=false
+2 w=1191 peak=26953240 outcome=Err(Failure { code: Unsupported, event: Some(264) }) attempts= 16 paid= 15
+section gid=42 dim=1191x1684 result=Ok(81) used=158220 phases=[20682, 13649, 64160, 46316, 4518, 7685, 1210] max_edges=3669 folds=0 passes=1 peak=26953240 us=9474
+paid used=158220 remaining=940534603
+trial left=923757386 offered=16775489
+stop mode=2 gid=Some(33) clip=None width=0.34286 join=0 dashed=false
+3 w=1191 peak=29579954 outcome=Ok(144485343) attempts= 17 paid= 17
+ledger segments=314 paths=38 lines=253301 peak_lines=241798 path_lines=35574 edge_moves=262140 build_us=600572 sort_us=23994 sweep_us=235113 section gid=59 dim=1191x1684 result=Ok(514) used=15816021 phases=[1159590, 1137211, 4710635, 7947569, 633078, 220397, 7541] max_edges=241508 folds=63063 passes=2 peak=29579954 us=862973
+
+empty | probe only, zero-based indices. prefix = file 3 events 0..13 only
+2 w=1191 peak=26953240 outcome=Err(Failure { code: Unsupported, event: Some(936) }) attempts= 15 paid= 15
+empty contours 1
+section gid=42 dim=1191x1684 result=Ok(81) used=158220 phases=[20682, 13649, 64160, 46316, 4518, 7685, 1210] max_edges=3669 folds=0 passes=1 peak=26953240 us=10413
+paid used=158220 remaining=940534603
+empty mode=2
+stop mode=0 gid=None clip=None width=1 join=0 dashed=false
+2 w=128 peak=7278296 outcome=Err(Failure { code: Unsupported, event: Some(936) }) attempts= 15 paid= 15
+empty contours 1
+section gid=42 dim=128x128 result=Ok(4) used=62754 phases=[7458, 4689, 26903, 18763, 2221, 2698, 22] max_edges=1317 folds=0 passes=1 peak=7278296 us=4188
+paid used=62754 remaining=976222600
+empty mode=2
+stop mode=0 gid=None clip=None width=1 join=0 dashed=false
+
+prefix | probe only, zero-based indices. prefix = file 3 events 0..13 only
+blocked file=1 event=969 mode=0 whitespace=true empty=false segments=None clip=Some([177.5, 11.4, 379.27, 35.904])
+blocked file=2 event=264 mode=2 whitespace=true empty=false segments=Some(0) clip=Some([8.871e-6, 0.0, 595.32, 841.92])
+section gid=59 dim=1191x1684 result=Ok(514) used=15816021 phases=[1159590, 1137211, 4710635, 7947569, 633078, 220397, 7541] max_edges=241508 folds=63063 passes=2 peak=20372866 us=1091716
+standalone=Ok(15816021)
+blocked file=1 event=969 mode=0 whitespace=true empty=false segments=None clip=Some([177.5, 11.4, 379.27, 35.904])
+blocked file=2 event=264 mode=2 whitespace=true empty=false segments=Some(0) clip=Some([8.871e-6, 0.0, 595.32, 841.92])
+section gid=59 dim=1191x1684 result=Ok(514) used=15816021 phases=[1159590, 1137211, 4710635, 7947569, 633078, 220397, 7541] max_edges=241508 folds=63063 passes=2 peak=28395442 us=829650
+end file=3 w=1191 peak=28395442 outcome=Ok(104630477)
+GID 59 prefix identical to independently checked witness, including ink.txt, standalone and event
+standalone 59-1191.a8 eb9b13d1eaa92004039c60aa04d6879e24c175245964293602119639053e8188
+standalone ink.txt 119943076704d30b997634eecb48f8b3ee938d146bfeaa2718ea7f53500d3b92
+event 59-1191-fa.txt 27b867ac4a56ceb7494f173a96c43b566b408a34a6bf179480d6cef555109a2e
+event 59-1191-fb.txt 63392637dc1d1be9c24ed3bdb6acb647b48d64745a52cdf9402c327579d73518
+event 59-1191-sa.txt a44c1404837be6ec081db84e064c6877d49c8b71423cb187b75167699a79621b
+event 59-1191-sb.txt cd1c86e37c18c59c0e8e4ac921e7f5f83cc517e51638070b3ab0607c4797ee13
+event 59-1191.a8 eb9b13d1eaa92004039c60aa04d6879e24c175245964293602119639053e8188
+59-1191 mask=eb9b13d1eaa92004039c60aa04d6879e24c175245964293602119639053e8188 fill=418 stroke=558 box=1989 checked=652 nodes=446165 depth=9 widest=0.000233998
+fill b53d3f2d6bf742693ea02191588b696e133e138c0c10234dae3173d15803c987 0.00024177827919907936

@@ -1,5 +1,11 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-22　[ADR-015](ADR-015.md)　限定精度與資源試驗
+
+[輸入與測試日誌摘要](scripts/p3-review/section/bounded-release.txt)。Rust 1.85.0、Edition 2024，Windows x64 MSVC 及 Ubuntu 24.04.5 x86_64 離線 QEMU 快照。兩邊執行 cargo test --workspace --all-features --release --locked --offline，各 52+118+38=208 通過、0 失敗、5 忽略。客體核對 101 份建置輸入，P3_PROBE_EXIT=0，正常關機。Windows 首次全量測試找到開放自交曲線被誤套文字弦數上限，修正範圍後保留原像素斷言重跑。兩項實檔整頁診斷另跑，測試函式成功僅表示盤點完整，正式整頁結果仍各 6/10。
+
+Windows 穩定版 fmt、Clippy 全工作區全目標全功能 locked offline -D warnings 通過，vendor/jpeg-decoder 既有警告保留。cargo audit --no-fetch 使用本機 1,673 筆通報核對 22 個套件，未報告漏洞，未更新資料庫。Ruff E4/E7/E9/F/S 排除測試 assert，zhtw-guard default 檢查本次新增文字。未更動依賴、MSRV 或工具鏈。未執行正式 T09。
+
 ## 2026-12-22　[ADR-014](ADR-014.md)　活動集合與幾何展開，P3-3 NO-GO
 
 [回歸與輸入雜湊](scripts/p3-review/section/scheduled-release.txt)｜[診斷重現](scripts/p3-review/section/README.md)

@@ -13,3 +13,5 @@ mod stroke;
 
 #[cfg(test)]
 mod runs_probe;
+
+pub(crate) mod decimal;

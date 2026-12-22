@@ -65,8 +65,8 @@ for name, file in reversed(list(zip(layers, files[:-1], strict=True))):
             "counts: [0; 7],", f"counts: [0; 7], probes: [0;{len(marks)}],"
         )
         outer = outer.replace(
-            "let used = CAP - t.meter.left;",
-            'println!("probes={:?}",t.meter.probes);let used = CAP - t.meter.left;',
+            "let used = t.meter.initial - t.meter.left;",
+            'println!("probes={:?}",t.meter.probes);let used = t.meter.initial - t.meter.left;',
         )
     entry = f"mod {name};"
     if outer.count(entry) != 1:
@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory(dir=root / "target") as work:
     ).decode()
     costs = {
         (r["gid"], r["w"]): r["S"]
-        for r in csv.DictReader((folder / "scheduled.csv").read_text().splitlines())
+        for r in csv.DictReader((folder / "bounded-cost.csv").read_text().splitlines())
     }
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["gid", "w", *marks, "reused"])

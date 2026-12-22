@@ -106,6 +106,7 @@ struct Replay<'a> {
     #[cfg(test)]
     green_event: Option<usize>,
     scene: &'a Scene,
+    numeric: Option<&'a super::decimal::Source>,
     pool: &'a Rc<BufferPool>,
     cancel: &'a AtomicBool,
     canvas: Canvas,
@@ -299,19 +300,22 @@ impl Replay<'_> {
         }) {
             if std::env::var_os("P3_SECTION").is_some() {
                 let before = self.canvas.cost.blended + self.canvas.cost.runs;
+                let dims = [self.settings.width, self.settings.height];
+                let cap = stroke::scene::offset_probe::green::section::ceiling(dims)?;
+                let extra = self.reserve(
+                    cap.checked_sub(self.settings.per_paint)
+                        .ok_or(Error::Limit)?,
+                )?;
+                let available = budget.checked_add(extra).ok_or(Error::Limit)?;
                 if let Ok((mask, used)) = stroke::scene::offset_probe::green::section::diagnose(
                     text,
                     self.map,
-                    [self.settings.width, self.settings.height],
+                    dims,
                     self.pool,
                     self.cancel,
+                    available,
                 ) {
-                    if used > budget {
-                        self.pay(used - budget)?;
-                        self.canvas.cost.geometry += used - budget;
-                    } else {
-                        self.settle(budget - used)?;
-                    }
+                    self.settle(available.checked_sub(used).ok_or(Error::Limit)?)?;
                     self.record_section(text, &mask, "sb")?;
                     self.color(&mask, text.stroke, text.stroke_alpha, text.blend_mode)?;
                     self.record_section(text, &mask, "sa")?;
@@ -338,12 +342,41 @@ impl Replay<'_> {
         Ok(())
     }
 
+    fn numeric_path(
+        &mut self,
+        source: &super::decimal::Source,
+        path: &crate::content::Path,
+    ) -> Result<()> {
+        let (color, alpha) = match (path.fill, path.stroke) {
+            (Some((color, _)), None) => (color, path.fill_alpha),
+            (None, Some(color)) => (color, path.stroke_alpha),
+            _ => return Err(Error::Unsupported),
+        };
+        let budget = self.reserve(self.settings.per_paint)?;
+        let mask = source.mask(
+            self.scene,
+            [self.settings.width, self.settings.height],
+            self.pool,
+            self.cancel,
+            budget,
+        )?;
+        self.settle(mask.left)?;
+        self.color(&mask, color, alpha, path.blend_mode)
+    }
+
     fn event(&mut self, event: &Event) -> Result<()> {
         self.pay(1)?;
         #[cfg(test)]
         {
             self.canvas.cost.events += 1;
         }
+        if let (Some(source), Event::Path(path)) = (self.numeric, event) {
+            return self.numeric_path(source, path);
+        }
+        self.dispatch(event)
+    }
+
+    fn dispatch(&mut self, event: &Event) -> Result<()> {
         match event {
             // TextClip 僅往後影響裁切，後續事件的 clip_id 已保存生效時間。
             Event::TextClip(_) => Ok(()),
@@ -656,6 +689,7 @@ pub(crate) fn page_with_failure(
 ) -> std::result::Result<Canvas, Failure> {
     run_page(
         scene,
+        None,
         settings,
         pool,
         cancel,
@@ -681,6 +715,7 @@ pub(crate) fn green_event(
                 [settings.width, settings.height],
                 pool,
                 cancel,
+                settings.work,
             );
             println!("standalone={:?}", result.map(|(_, used)| used));
             return;
@@ -696,15 +731,39 @@ pub(crate) fn green_event(
             cancel,
         );
     }
-    let failure = run_page(scene, settings, pool, cancel, Some(index))
+    let failure = run_page(scene, None, settings, pool, cancel, Some(index))
         .err()
         .expect("原型不可交付");
     assert_eq!(failure.event, Some(index));
     assert_eq!(failure.code, Error::Unsupported);
 }
 
+pub(crate) fn render_scene(
+    input: &super::decimal::RenderScene,
+    settings: Settings,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> Result<Canvas> {
+    let (scene, source) = input.parts();
+    let source = source.ok_or(Error::Limit)?;
+    if !matches!(scene.events.as_slice(), [Event::Path(_)]) || !scene.clips.is_empty() {
+        return Err(Error::Unsupported);
+    }
+    run_page(
+        scene,
+        Some(source),
+        settings,
+        pool,
+        cancel,
+        #[cfg(test)]
+        None,
+    )
+    .map_err(|failure| failure.code)
+}
+
 fn run_page(
     scene: &Scene,
+    numeric: Option<&super::decimal::Source>,
     settings: Settings,
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
@@ -733,8 +792,14 @@ fn run_page(
     let remaining = settings.work.checked_sub(base).ok_or(Error::Limit)?;
     let mut pixels = ManagedVec::new(pool);
     let map = device(scene.geometry, settings.width, settings.height)?;
-    pixels.resize(count, Premul::rgba8(settings.background)?.encode()?)?;
+    let background = Premul::rgba8(settings.background)?.encode()?;
+    pixels.reserve_total(count)?;
+    while pixels.len() < count {
+        cancelled(cancel)?;
+        pixels.resize(count.min(pixels.len() + 4096), background)?;
+    }
     let mut replay = Replay {
+        numeric,
         #[cfg(test)]
         green_event,
         scene,

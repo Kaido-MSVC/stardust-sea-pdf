@@ -45,7 +45,7 @@ impl Trial<'_> {
         }
         self.meter.pay(SORT, n)?;
         let mut scratch = ManagedVec::new(self.pool);
-        scratch.resize(n, self.edges[0])?;
+        self.meter.initialize(&mut scratch, n, self.edges[0])?;
         for k in 0..8 {
             self.meter.pay(SORT, 256)?;
             let mut bins = [0_usize; 256];

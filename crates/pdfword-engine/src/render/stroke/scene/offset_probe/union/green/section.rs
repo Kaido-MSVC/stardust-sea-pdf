@@ -15,7 +15,19 @@ use std::time::{Duration, Instant};
 mod affine;
 use affine::{Affine, linear, transform};
 mod sweep;
-const CAP: usize = 800_000_000;
+const CAP: usize = 1 << 24;
+const BATCH: usize = 4096;
+
+pub(crate) fn ceiling(dims: [usize; 2]) -> Result<usize> {
+    if dims.contains(&0) {
+        return Err(Error::InvalidGeometry);
+    }
+    match dims[0].max(dims[1]) {
+        1..=2048 => Ok(CAP),
+        2049..=4096 => Ok(2 * CAP),
+        _ => Err(Error::Limit),
+    }
+}
 const MAX_EDGES: usize = 1_500_000;
 #[cfg(test)]
 const ID: Matrix = Matrix([1., 0., 0., 1., 0., 0.]);
@@ -33,7 +45,8 @@ struct Ledger {
     max_lines: usize,
     largest_path: usize,
     paths: usize,
-    start_line: usize,
+    current: usize,
+    path_lines: [[usize; 32]; 2],
     moved: usize,
     sort_us: u128,
     build_us: u128,
@@ -43,8 +56,7 @@ struct Ledger {
 impl Ledger {
     fn close_path(&mut self) {
         self.paths += 1;
-        self.largest_path = self.largest_path.max(self.lines - self.start_line);
-        self.start_line = self.lines;
+        self.current += 1;
     }
 }
 
@@ -52,18 +64,57 @@ struct Meter<'a> {
     ledger: Ledger,
     start: Instant,
     cancel: &'a AtomicBool,
+    initial: usize,
+    line_limit: usize,
     left: usize,
     counts: [usize; 7],
 }
 impl<'a> Meter<'a> {
+    #[cfg(test)]
     fn new(cancel: &'a AtomicBool) -> Self {
+        Self::limited(cancel, CAP, CAP)
+    }
+    fn limited(cancel: &'a AtomicBool, tier: usize, available: usize) -> Self {
+        let initial = tier.min(available);
         Self {
             ledger: Ledger::default(),
             start: Instant::now(),
             cancel,
-            left: CAP,
+            initial,
+            line_limit: tier / 64,
+            left: initial,
             counts: [0; 7],
         }
+    }
+    fn chord(&mut self) -> Result<()> {
+        self.pay(BUILD, 1)?;
+        let l = &mut self.ledger;
+        if l.lines >= self.line_limit || l.current >= 64 {
+            return Err(Error::Limit);
+        }
+        let count = &mut l.path_lines[l.current / 32][l.current % 32];
+        if *count >= self.line_limit / 4 {
+            return Err(Error::Limit);
+        }
+        *count += 1;
+        l.lines += 1;
+        l.largest_path = l.largest_path.max(*count);
+        Ok(())
+    }
+    fn initialize<T: Copy>(&self, items: &mut ManagedVec<T>, n: usize, value: T) -> Result<()> {
+        items.reserve_total(n)?;
+        while items.len() < n {
+            self.poll()?;
+            items.resize(n.min(items.len().saturating_add(BATCH)), value)?;
+        }
+        Ok(())
+    }
+    fn poll(&self) -> Result<()> {
+        crate::syntax::object::cancelled(self.cancel)?;
+        if self.start.elapsed() >= Duration::from_secs(90) {
+            return Err(Error::Limit);
+        }
+        Ok(())
     }
     fn pay(&mut self, k: usize, n: usize) -> Result<()> {
         crate::syntax::object::cancelled(self.cancel)?;
@@ -84,13 +135,23 @@ impl<'a> Meter<'a> {
     ) -> Result<()> {
         self.pay(
             k,
-            1 + if items.len() == items.capacity() {
-                items.len()
+            if items.len() == items.capacity() {
+                items.len().checked_add(1).ok_or(Error::Limit)?
             } else {
-                0
+                1
             },
         )?;
-        crate::render::storage::push(items, item, pool)
+        if items.len() == items.capacity() {
+            let next = items.len().checked_mul(2).ok_or(Error::Limit)?.max(4);
+            let mut replacement = ManagedVec::new(pool);
+            replacement.reserve_total(next)?;
+            for batch in items.chunks(BATCH) {
+                self.poll()?;
+                replacement.extend_from_slice(batch)?;
+            }
+            *items = replacement;
+        }
+        items.push(item)
     }
 }
 
@@ -152,6 +213,8 @@ impl Source {
         };
         let normal = mul([I::ZERO.sub(d[1]), d[0]], I::ONE.div_positive(speed));
         Some(Frame {
+            acc,
+            sq,
             p: sub([I::ZERO; 2], neg),
             d,
             l,
@@ -163,6 +226,8 @@ impl Source {
 }
 #[derive(Clone, Copy)]
 struct Frame {
+    acc: Vector,
+    sq: I,
     p: Vector,
     d: Vector,
     l: I,
@@ -230,10 +295,10 @@ impl Grid {
             bytes: ManagedVec::new(pool),
             pending: ManagedVec::new(pool),
         };
-        g.area.resize(size, I::ZERO)?;
-        g.err.resize(size, 0.)?;
-        g.bytes.resize(size, 0)?;
-        g.pending.resize(size, true)?;
+        meter.initialize(&mut g.area, size, I::ZERO)?;
+        meter.initialize(&mut g.err, size, 0.)?;
+        meter.initialize(&mut g.bytes, size, 0)?;
+        meter.initialize(&mut g.pending, size, true)?;
         Ok(g)
     }
 }
@@ -280,8 +345,7 @@ impl Trial<'_> {
         deviation: f64,
         error: f64,
     ) -> Result<()> {
-        self.meter.pay(BUILD, 1)?;
-        self.meter.ledger.lines += 1;
+        self.meter.chord()?;
         let mut start = a.map(center);
         let mut end = b.map(center);
         let delta = extent(sub(b, a));
@@ -379,7 +443,6 @@ impl Trial<'_> {
     fn chord_bounds(
         &self,
         src: Source,
-        t: I,
         f: Frame,
         h: I,
         tracks: [([f64; 2], i32); 4],
@@ -391,13 +454,9 @@ impl Trial<'_> {
         let (acc, jerk, dl) = if let Some(([_, w], start)) = src.direction {
             (w, [I::ZERO; 2], I::at(if start { 1. } else { -1. }))
         } else {
-            (
-                src.poly.evaluate(t, [I::ZERO; 2]).2,
-                scale(src.poly.0[3], 6.),
-                I::ZERO,
-            )
+            (f.acc, scale(src.poly.0[3], 6.), I::ZERO)
         };
-        let sq = dot(f.d, f.d);
+        let sq = f.sq;
         let dk = cross(f.d, jerk)
             .div_positive(sq.mul(f.speed))
             .sub(I::at(3.).mul(f.k).mul(dot(f.d, acc)).div_positive(sq));
@@ -459,7 +518,7 @@ impl Trial<'_> {
                 ([left[1], q[1]], -2),
                 ([self.r; 2], 1),
             ];
-            let (dev, area) = self.chord_bounds(src, t, f, h, tracks)?;
+            let (dev, area) = self.chord_bounds(src, f, h, tracks)?;
             let step = extent(linear(self.map, f.d));
             let goal = self.tol;
             if dev <= goal && wrong <= goal * (h.hi * step + 1e-6) {
@@ -766,7 +825,7 @@ impl Trial<'_> {
             "pass={} edges={} pending={n} widest={widest:.4e} work={}",
             self.passes,
             self.edges.len(),
-            CAP - self.meter.left
+            self.meter.initial - self.meter.left
         );
         Ok(n)
     }
@@ -849,6 +908,7 @@ fn check_clip(text: &Text, map: Matrix, ink: Option<Vector>) -> Result<()> {
 fn run(t: &mut Trial<'_>, segments: &[PathSegment], to_user: Affine, miter: f64) -> Result<Mask> {
     for _ in 0..7 {
         t.passes += 1;
+        t.meter.ledger.current = 0;
         t.edges.truncate(0);
         let start = Instant::now();
         let prior = t.meter.ledger.lines;
@@ -882,12 +942,37 @@ fn report(t: &Trial<'_>, segments: &[PathSegment]) {
         ledger.scan_us - ledger.sort_us
     );
 }
+fn check_paths(segments: &[PathSegment], meter: &mut Meter<'_>) -> Result<()> {
+    let mut paths = 0;
+    let mut open = false;
+    for segment in segments {
+        meter.pay(BUILD, 1)?;
+        match segment {
+            PathSegment::Move(_) if !open => {
+                paths += 1;
+                if paths > 64 {
+                    return Err(Error::Limit);
+                }
+                open = true;
+            }
+            PathSegment::Line(_) | PathSegment::Cubic(_) if open => (),
+            PathSegment::Close if open => open = false,
+            _ => return Err(Error::Unsupported),
+        }
+    }
+    if open || paths == 0 {
+        return Err(Error::Unsupported);
+    }
+    Ok(())
+}
+
 pub(crate) fn diagnose(
     text: &Text,
     map: Matrix,
     dims: [usize; 2],
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
+    available: usize,
 ) -> Result<(Mask, usize)> {
     let style = &text.stroke_style;
     let glyph = text.outline.as_ref().ok_or(Error::Unsupported)?;
@@ -899,8 +984,12 @@ pub(crate) fn diagnose(
     {
         return Err(Error::Unsupported);
     }
-    let mut meter = Meter::new(cancel);
-    meter.pay(BUILD, 32 + glyph.segments().len())?;
+    let mut meter = Meter::limited(cancel, ceiling(dims)?, available);
+    meter.pay(
+        BUILD,
+        glyph.segments().len().checked_add(32).ok_or(Error::Limit)?,
+    )?;
+    check_paths(glyph.segments(), &mut meter)?;
     let r = style.width * 0.5;
     let ctm = Affine::new(style.ctm)?;
     let to_user = ctm.inverse()?.compose(Affine::new(text.glyph_transform)?)?;
@@ -956,7 +1045,7 @@ pub(crate) fn diagnose(
     );
     let result = run(&mut t, glyph.segments(), to_user, style.miter);
     report(&t, glyph.segments());
-    let used = CAP - t.meter.left;
+    let used = t.meter.initial - t.meter.left;
     if used != t.meter.counts.iter().sum::<usize>() {
         return Err(Error::InvalidGeometry);
     }
@@ -1006,7 +1095,8 @@ mod tests {
     fn render(curves: &[Cubic], r: f64, map: Matrix, dims: [usize; 2]) -> Vec<u8> {
         let pool = BufferPool::new(256 << 20);
         let cancel = AtomicBool::new(false);
-        let mut meter = Meter::new(&cancel);
+        // ADR-014 的開放曲線數學反例不走文字候選入口，維持原診斷工作上限。
+        let mut meter = Meter::limited(&cancel, 800_000_000, 800_000_000);
         let grid = Grid::new(&pool, &mut meter, [0, 0], dims).expect("格網");
         let [a, b, c, d, ..] = map.0.map(I::at);
         let det = I::at(abs(a.mul(d).sub(b.mul(c))));
@@ -1125,6 +1215,92 @@ mod tests {
             None
         );
         assert_eq!(quantize(threshold).expect("正好半階"), Some(128));
+    }
+
+    #[test]
+    fn tier_limits_and_retries() {
+        let flag = AtomicBool::new(false);
+        assert_eq!(ceiling([4097, 1]), Err(Error::Limit));
+        assert_eq!(ceiling([0, 1]), Err(Error::InvalidGeometry));
+        for (side, cap) in [(2048, CAP), (2049, CAP * 2), (4096, CAP * 2)] {
+            assert_eq!(ceiling([1, side]), Ok(cap));
+            let mut single = Meter::limited(&flag, cap, cap);
+            for _ in 0..2 {
+                single.ledger.current = 0;
+                for _ in 0..cap / 512 {
+                    single.chord().unwrap();
+                }
+                single.ledger.close_path();
+            }
+            single.ledger.current = 0;
+            assert_eq!(single.chord(), Err(Error::Limit));
+            let mut m = Meter::limited(&flag, cap, cap - 196_608);
+            for _ in 0..2 {
+                m.ledger.current = 0;
+                for _ in 0..4 {
+                    for _ in 0..cap / 512 {
+                        m.chord().unwrap();
+                    }
+                    m.ledger.close_path();
+                }
+            }
+            assert_eq!(m.ledger.lines, cap / 64);
+            assert_eq!(m.ledger.largest_path, cap / 256);
+            assert_eq!(m.chord(), Err(Error::Limit));
+            m.pay(AREA, m.left).unwrap();
+            assert_eq!(m.pay(BUILD, 1), Err(Error::Limit));
+            assert_eq!(m.pay(CUT, usize::MAX), Err(Error::Limit));
+            assert_eq!(m.counts.iter().sum::<usize>(), cap - 196_608);
+        }
+        let mut page = Meter::limited(&flag, CAP, 3);
+        page.pay(AREA, 3).unwrap();
+        assert_eq!(page.chord(), Err(Error::Limit));
+    }
+
+    #[test]
+    fn only_closed_contours() {
+        let flag = AtomicBool::new(false);
+        let mut meter = Meter::new(&flag);
+        let mut paths = Vec::new();
+        for _ in 0..64 {
+            paths.extend([
+                PathSegment::Move([0., 0.]),
+                PathSegment::Line([1., 0.]),
+                PathSegment::Close,
+            ]);
+        }
+        check_paths(&paths, &mut meter).unwrap();
+        assert_eq!(
+            check_paths(&paths[..2], &mut meter),
+            Err(Error::Unsupported)
+        );
+        paths.push(PathSegment::Move([1., 2.]));
+        assert_eq!(check_paths(&paths, &mut meter), Err(Error::Limit));
+    }
+
+    #[test]
+    fn precharge_and_reclaim() {
+        let flag = AtomicBool::new(false);
+        let pool = BufferPool::new(4096);
+        let mut meter = Meter::limited(&flag, CAP, 100);
+        assert!(matches!(
+            Grid::new(&pool, &mut meter, [0, 0], [16, 16]),
+            Err(Error::Limit)
+        ));
+        assert_eq!(pool.usage().peak, 0);
+        let mut meter = Meter::new(&flag);
+        assert!(matches!(
+            Grid::new(&pool, &mut meter, [0, 0], [16, 16]),
+            Err(Error::Limit)
+        ));
+        assert_eq!(pool.usage().live, 0);
+        assert_eq!(pool.usage().peak, 4096);
+        let mut items = ManagedVec::new(&pool);
+        items.resize(512, 1_u64).unwrap();
+        assert_eq!(meter.push(BUILD, &mut items, 2, &pool), Err(Error::Limit));
+        assert_eq!(items.len(), 512);
+        drop(items);
+        assert_eq!(pool.usage().live, 0);
     }
 
     #[test]

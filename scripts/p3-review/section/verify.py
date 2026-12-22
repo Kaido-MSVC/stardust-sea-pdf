@@ -8,21 +8,30 @@ import subprocess
 import sys
 from pathlib import Path
 
-BANDS, SOLO, EVENT, REF = map(Path, sys.argv[1:])
+WITNESS = sys.argv[1:2] == ["--witness"]
+BANDS, SOLO, EVENT, REF = map(Path, sys.argv[2:] if WITNESS else sys.argv[1:])
 BOUNDS = (Path(__file__).parent.parent / "adr010/bounds.txt").read_text(encoding="utf8")
 if not __debug__:
     raise RuntimeError("驗證需要啟用 assert")
 
 
 def source(file, w):
-    path = BANDS / f"{file}-{4096 if w == 1191 else w}/ink.txt"
-    doc = path.read_bytes()
-    header, *lines = doc.decode().splitlines()
-    proof, formal = BOUNDS.split(f"file={file} ink_sha256=")[1].splitlines()[:2]
-    if w in (1191, 4096):
-        assert hashlib.sha256(doc).hexdigest().upper() == proof
-    if w == 1191:
-        header = formal
+    if WITNESS:
+        assert (file, w) == (3, 1191)
+        doc = (SOLO / "ink.txt").read_bytes()
+        assert hashlib.sha256(doc).hexdigest() == (
+            "119943076704d30b997634eecb48f8b3ee938d146bfeaa2718ea7f53500d3b92"
+        )
+        header, *lines = doc.decode().splitlines()
+    else:
+        path = BANDS / f"{file}-{4096 if w == 1191 else w}/ink.txt"
+        doc = path.read_bytes()
+        header, *lines = doc.decode().splitlines()
+        proof, formal = BOUNDS.split(f"file={file} ink_sha256=")[1].splitlines()[:2]
+        if w in (1191, 4096):
+            assert hashlib.sha256(doc).hexdigest().upper() == proof
+        if w == 1191:
+            header = formal
     _, radius, matrix = header.split(" ", 2)
     a, b, c, d, e, f = json.loads(matrix)
     assert b == c == 0
@@ -165,6 +174,28 @@ def check(file, gid, w):
     )
 
 
-for size in [1191, 128, 512, 2048, 4096]:
-    for index, glyph in [(1, 41), (3, 1), (5, 5290)]:
-        check(index, glyph, size)
+if WITNESS:
+    check(3, 59, 1191)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "oracle"))
+    from indexed import raster
+
+    first, *items = (SOLO / "ink.txt").read_text().splitlines()
+    a, b, c, d, e, f = map(F, json.loads(first.split(" ", 2)[2]))
+    assert b == c == 0
+    curves = []
+    for item in items:
+        kind, _, control = item.split(" ", 2)
+        pts = [(F(x) * a + e, F(y) * d + f) for x, y in json.loads(control)]
+        curves.append(pts if kind == "C" else [pts[0], pts[-1]])
+    expected, bound = raster(1191, 1684, curves)
+    fill = bytearray(1191 * 1684)
+    for row in (EVENT / "59-1191-fb.txt").read_text().splitlines()[1:]:
+        x, y, k, *_ = map(int, row.split())
+        assert 0 <= x < 1191 and 0 <= y < 1684 and not fill[y * 1191 + x] and k
+        fill[y * 1191 + x] = k
+    assert fill == expected
+    print("fill", hashlib.sha256(fill).hexdigest(), bound)
+else:
+    for size in [1191, 128, 512, 2048, 4096]:
+        for index, glyph in [(1, 41), (3, 1), (5, 5290)]:
+            check(index, glyph, size)

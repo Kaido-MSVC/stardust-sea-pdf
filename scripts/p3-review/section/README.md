@@ -1,4 +1,25 @@
-# ADR-014 重現與資料字典
+# ADR-014 與 ADR-015 重現及資料字典
+
+## ADR-015 重現
+
+本輪 bounded 檔案對應受限測試入口，pending 檔案對應局部封口試算。先依下方流程建立 $run、$dir 與 $run/ref.exe 並完成兩種模式。bounded-ledger 與 pending-ledger 的 path_lines 改為同一子路徑跨輪最大值，paths 是各輪走訪子路徑數之和。B_left 仍為舊 196,608 扣除填色，tier_preview 才檢查新檔位。profile_sweep.py 對照 bounded-cost.csv。decimals.py 仍重現舊 Scene 的資訊遺失。另執行以下命令，任一失敗均應停止。
+
+~~~powershell
+python -B "$dir/source_check.py"
+python -B "$dir/affine_source.py"
+python -B "$dir/arc_bounds.py"
+python -B "$dir/page_budget.py"
+python -B "$dir/page_budget.py" --pending
+python -B "$dir/page_budget.py" --empty
+python -B "$dir/page_budget.py" --matrix "$run/pruned" $run
+python -B "$dir/cost.py" "$run/pruned/standalone.log" "$run/pruned/event.log" > "$run/pruned/cost.csv"
+python -B "$dir/ledger.py" "$run/pruned/cost.csv" "$run/pruned/standalone.log" "$run/pruned/event.log" > "$run/pruned/ledger.csv"
+python -B "$dir/page_budget.py" --timing "$run/timing" $run
+python -B "$dir/page_budget.py" --witness "$run/prefix"
+python -B "$dir/verify.py" --witness "$run/prefix" "$run/prefix/standalone" "$run/prefix/event" "$run/ref.exe"
+~~~
+
+page_budget.py 用 Rust 測試執行檔讀取實檔，未修改專案程式。無參數時試算原先失敗的四頁各兩尺寸，--pending 只試算正式尺寸三個阻擋案例，--empty 只試算檔案 2 已知零段輪廓。--matrix 核對新增封口的兩種重放共 90 個輸出。--timing 單獨執行 event，使用 pruned 的 standalone.log 與 timing 的 event.log 對帳。--witness 僅截取事件 0 至 13，避開稍後相同 GID 的輸出檔名衝突，保留事件 13 的前景及背景。填色與獨立描邊以 ink.txt 的固定雜湊驗證輸入。各模式使用新的空目錄，禁止把診斷畫布列入正式整頁通過數。
 
 [ADR-014](../../../ADR-014.md) 的檔名以 scheduled 開頭。[數學範圍](BOUNDS.md) 列出探針前提。下方舊資料說明保留 ADR-013 的歷史基準。
 

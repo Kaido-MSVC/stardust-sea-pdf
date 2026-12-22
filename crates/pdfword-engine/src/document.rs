@@ -198,6 +198,14 @@ impl<'a> PdfDocument<'a> {
     ///
     /// 取消、內容錯誤、不支援、資源超限或頁面索引錯誤。
     pub fn read_scene(&mut self, index: usize) -> std::result::Result<Scene, ReadError> {
+        self.read_scene_inner(index, None)
+    }
+
+    pub(crate) fn read_scene_inner(
+        &mut self,
+        index: usize,
+        source: Option<&mut Option<crate::render::decimal::Source>>,
+    ) -> std::result::Result<Scene, ReadError> {
         let error = |code, object, offset| ReadError {
             stage: Stage::Contents,
             code,
@@ -228,6 +236,9 @@ impl<'a> PdfDocument<'a> {
             .unwrap_or(&empty);
         let page_number =
             u32::try_from(index).map_err(|_| error(Error::Limit, Some(page.object), None))?;
+        if let Some(slot) = source {
+            *slot = crate::render::decimal::Source::capture(&data);
+        }
         let mut interpreter = Interpreter::new(&mut self.resolver, self.limits, page_number);
         interpreter
             .read(&data, &spans, resources, page.geometry)
@@ -1121,6 +1132,84 @@ mod replay_tests {
             [[0; 4], [0; 4], [0, 0, 255, 153], [0; 4]].as_flattened()
         );
         assert_eq!(pool.usage().live, baseline);
+    }
+
+    #[test]
+    fn source_decimal_pixels() {
+        let cancel = AtomicBool::new(false);
+        for (raw, alpha) in [
+            ("0.49999999999999999", 127),
+            ("0.5", 128),
+            ("0.50000000000000001", 128),
+            ("0.25", 64),
+        ] {
+            for (name, ops) in [
+                ("fill", format!("1 1 {raw} 1 re f")),
+                ("stroke", format!("{raw} w 1 1.5 m 2 1.5 l S")),
+                ("matrix", format!("{raw} 0 0 1 1 1 cm 0 0 1 1 re f")),
+                (
+                    "compound",
+                    format!("2 0 0 1 3 0 cm {raw} 0 0 1 -1 1 cm 0 0 .5 1 re f"),
+                ),
+            ] {
+                let data = pdf(&ops, 0);
+                let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).unwrap();
+                let input = crate::render::decimal::RenderScene::read(&mut doc, 0).unwrap();
+                let pool = doc.resolver.pool();
+                let mut out = Vec::new();
+                replay::render_scene(&input, settings(2, 2), &pool, &cancel)
+                    .unwrap()
+                    .rows(&pool, &cancel, |row| {
+                        out.extend_from_slice(row);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(out, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, alpha, 0, 0, 0, 0]);
+                let source = input.parts().1.unwrap();
+                let mut left = 16384;
+                for origin in [[1, 1], [1, 2], [2, 1], [2, 2]] {
+                    let (actual, exact) = source.pixel(origin, &cancel, &mut left).unwrap();
+                    if origin == [1, 1] {
+                        assert_eq!(actual, alpha);
+                        assert_eq!(exact, alpha != 64);
+                        println!(
+                            "source {name} {raw} {actual} exact={exact} work={}",
+                            16384 - left
+                        );
+                    } else {
+                        assert_eq!(actual, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_page_limits() {
+        let cancel = AtomicBool::new(false);
+        let data = pdf("1 1 .49999999999999999 1 re f", 0);
+        let mut doc = PdfDocument::open(&data, Limits::default(), &cancel).unwrap();
+        let pool = doc.resolver.pool();
+        let input = crate::render::decimal::RenderScene::read(&mut doc, 0).unwrap();
+        let base = pool.usage().live;
+        let mut limits = settings(2, 2);
+        let used = replay::render_scene(&input, limits, &pool, &cancel)
+            .unwrap()
+            .cost
+            .total();
+        limits.work = used - 1;
+        assert!(matches!(
+            replay::render_scene(&input, limits, &pool, &cancel),
+            Err(Error::Limit)
+        ));
+        limits.work = used;
+        assert!(replay::render_scene(&input, limits, &pool, &cancel).is_ok());
+        limits.per_paint = 320;
+        assert!(matches!(
+            replay::render_scene(&input, limits, &pool, &cancel),
+            Err(Error::Limit)
+        ));
+        assert_eq!(pool.usage().live, base);
     }
 
     fn ordered_real_inputs() -> Vec<std::path::PathBuf> {
