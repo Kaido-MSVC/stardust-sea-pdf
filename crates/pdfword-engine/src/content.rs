@@ -75,6 +75,10 @@ pub struct GlyphOutline {
     pub units_per_em: f64,
     pub advance: Option<f64>,
     pub(crate) segments: crate::buffers::ManagedVec<PathSegment>,
+    /// 座標與字型輪廓在任一軸的最大差距，單位為字型單位。
+    pub(crate) error: f64,
+    /// 座標的真值是否為 1/384 的整數倍。
+    pub(crate) lattice: bool,
 }
 
 impl GlyphOutline {

@@ -23,11 +23,13 @@ use crate::{Error, Result};
 
 mod affine;
 pub(super) mod algebra;
+pub(in crate::render) mod fill;
 mod sweep;
 use affine::{Affine, linear, transform};
 use algebra::{
     Cubic, Polynomial, UNIT, Vector, abs, add, coord, cross, dot, hull, mul, path, scale, span, sub,
 };
+use fill::Rules;
 
 const CAP: usize = 1 << 24;
 const BATCH: usize = 4096;
@@ -190,6 +192,8 @@ struct Edge {
     start: [f64; 2],
     end: [f64; 2],
     weight: i32,
+    /// 所屬輪廓層。描邊只使用第 0 層。
+    layer: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -343,6 +347,10 @@ struct Trial<'a> {
     grid: Grid,
     tol: f64,
     passes: usize,
+    rules: Rules,
+    max_edges: usize,
+    /// 各列之前仍有未決像素的列數。空白表示每列都要計算。
+    wanted: ManagedVec<u32>,
 }
 impl Trial<'_> {
     fn charge(&mut self, bounds: Vector, amount: f64) -> Result<()> {
@@ -393,7 +401,7 @@ impl Trial<'_> {
             w = -w;
         }
         if start[1] < end[1] {
-            if self.edges.len() >= MAX_EDGES {
+            if self.edges.len() >= self.max_edges {
                 return Err(Error::Limit);
             }
             #[cfg(test)]
@@ -407,6 +415,7 @@ impl Trial<'_> {
                     start,
                     end,
                     weight: w,
+                    layer: 0,
                 },
                 self.pool,
             )?;
@@ -1232,6 +1241,9 @@ impl Job {
             grid,
             tol: 1e-5,
             passes: 0,
+            rules: Rules::STROKE,
+            max_edges: MAX_EDGES,
+            wanted: ManagedVec::new(pool),
         };
         let result = run(&mut trial, segments, self.pen.to_user, self.pen.miter);
         #[cfg(test)]
@@ -1293,6 +1305,9 @@ mod tests {
             edges: ManagedVec::new(&pool),
             tol: 1e-5,
             passes: 1,
+            rules: Rules::STROKE,
+            max_edges: MAX_EDGES,
+            wanted: ManagedVec::new(&pool),
         };
         for &points in curves {
             if let Some(curve) = Source::from(points, "C") {

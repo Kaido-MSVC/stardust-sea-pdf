@@ -7,11 +7,19 @@ use std::cell::Cell;
 use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crate::{Error, Result};
 
 /// 同時存活的受管緩衝區上限。涵蓋解碼、暫存及快取，不代表整個程序的記憶體上限。
 pub const MAX_MANAGED_BYTES: usize = 256 << 20;
+
+/// 單一文件可執行的字型指令量，以程式數乘以其點數計。
+///
+/// 上游將每個程式限制在 1,000,000 道指令，單一指令的成本至多與點數成正比。
+pub(crate) const MAX_INTERPRETED: usize = 1 << 22;
+/// 單一文件執行字型指令的累計時間。
+const MAX_INTERPRETING: Duration = Duration::from_secs(30);
 
 /// 受管緩衝區目前用量、峰值及上限，單位為位元組。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +34,9 @@ pub(crate) struct BufferPool {
     limit: usize,
     live: Cell<usize>,
     peak: Cell<usize>,
+    /// 本文件還能執行的字型指令量。
+    interpreted: Cell<usize>,
+    interpreting: Cell<Duration>,
 }
 
 impl BufferPool {
@@ -34,7 +45,25 @@ impl BufferPool {
             limit: limit.min(MAX_MANAGED_BYTES),
             live: Cell::new(0),
             peak: Cell::new(0),
+            interpreted: Cell::new(MAX_INTERPRETED),
+            interpreting: Cell::new(Duration::ZERO),
         })
+    }
+
+    /// 扣除指令量後執行 `run`，並累計時間。跨字形、字型與頁面累計，不歸還。
+    ///
+    /// 執行中無法中斷，因此逾時在下一次執行前才會拒絕。
+    pub(crate) fn interpret<T>(&self, amount: usize, run: impl FnOnce() -> T) -> Result<T> {
+        let left = self.interpreted.get().checked_sub(amount);
+        self.interpreted.set(left.ok_or(Error::Limit)?);
+        let spent = self.interpreting.get();
+        if spent >= MAX_INTERPRETING {
+            return Err(Error::Limit);
+        }
+        let start = Instant::now();
+        let output = run();
+        self.interpreting.set(spent.saturating_add(start.elapsed()));
+        Ok(output)
     }
 
     pub(crate) fn usage(&self) -> BufferUsage {

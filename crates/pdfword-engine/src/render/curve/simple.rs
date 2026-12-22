@@ -231,6 +231,7 @@ struct Branch {
 }
 
 impl Boundary<'_> {
+    /// 加入分支對填色的貢獻。整段權重一致時回傳該權重，由上一層合併。
     fn emit(
         &mut self,
         branch: Branch,
@@ -238,7 +239,7 @@ impl Boundary<'_> {
         depth: u8,
         pieces: &mut ManagedVec<Piece>,
         work: &mut Work<'_>,
-    ) -> Result<()> {
+    ) -> Result<Option<i32>> {
         work.pay(1)?;
 
         let Branch {
@@ -298,8 +299,10 @@ impl Boundary<'_> {
             let children = split(points, |a, b| {
                 std::array::from_fn(|i| a[i].add(b[i]).mul(I::at(0.5)))
             });
-            for (points, hull) in children.into_iter().zip(halves) {
-                self.emit(
+            let first = pieces.len();
+            let mut uniform = [None; 2];
+            for ((points, hull), weight) in children.into_iter().zip(halves).zip(&mut uniform) {
+                *weight = self.emit(
                     Branch {
                         points,
                         start: base,
@@ -312,7 +315,7 @@ impl Boundary<'_> {
                 )?;
             }
             self.candidates.truncate(base);
-            return Ok(());
+            return merge(pieces, first, points, uniform);
         }
         self.candidates.truncate(base);
         outside += variable;
@@ -329,8 +332,26 @@ impl Boundary<'_> {
             }
             super::push_charged(pieces, Piece { points, weight }, self.pool, &mut work.left)?;
         }
-        Ok(())
+        Ok(weight)
     }
+}
+
+/// 兩半的權重相同時，切分只反映候選較多，以未切分的曲段代替。
+fn merge(
+    pieces: &mut ManagedVec<Piece>,
+    first: usize,
+    points: [Control; 4],
+    halves: [Option<i32>; 2],
+) -> Result<Option<i32>> {
+    let [weight, other] = halves;
+    if weight.is_none() || weight != other {
+        return Ok(None);
+    }
+    if pieces.len() > first {
+        pieces.truncate(first);
+        pieces.push(Piece { points, weight })?;
+    }
+    Ok(weight)
 }
 
 type Window = [[super::Q; 2]; 2];

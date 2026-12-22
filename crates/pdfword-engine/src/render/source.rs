@@ -8,7 +8,7 @@ use super::interval::Interval as I;
 use super::numeric::{Id, Trace};
 use super::scan::{Point, Work};
 use crate::buffers::{BufferPool, ManagedVec};
-use crate::content::{Event, Scene};
+use crate::content::{Event, GlyphOutline, Scene};
 use crate::{Error, Result, Rotation};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -139,6 +139,11 @@ pub(super) struct Meter<'a> {
     pub(super) left: &'a mut usize,
 }
 
+/// 描邊可接受的字形座標偏差，單位為像素。
+///
+/// ADR-014 的幾何容許為 2⁻¹⁶ 像素，截面核心最多使用 1.07e-5，其餘才可分配。
+const MAX_STROKE_DRIFT: f64 = 1. / 262_144.;
+
 /// 依序提供同一條路徑的裝置座標。
 pub(super) struct Track<'a> {
     source: Source<'a>,
@@ -154,6 +159,7 @@ enum Kind<'a> {
     Glyph {
         device: Frame<I>,
         exact: Option<Frame<Q>>,
+        outline: &'a GlyphOutline,
     },
 }
 
@@ -176,15 +182,36 @@ fn row(ids: &[Id]) -> Result<[Id; 11]> {
     ids.try_into().map_err(|_| Error::Unsupported)
 }
 
-fn units(scene: &Scene, event: usize) -> Result<f64> {
-    match scene.events.get(event) {
-        Some(Event::Text(text)) => Ok(text
-            .outline
-            .as_ref()
-            .ok_or(Error::Unsupported)?
-            .units_per_em),
-        _ => Err(Error::InvalidGeometry),
+fn glyph(scene: &Scene, event: usize) -> Result<&GlyphOutline> {
+    let Some(Event::Text(text)) = scene.events.get(event) else {
+        return Err(Error::InvalidGeometry);
+    };
+    let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
+    // 沒有精度證明的字型格式不得當成零誤差。
+    if outline.error.is_finite() {
+        Ok(outline)
+    } else {
+        Err(Error::Unsupported)
     }
+}
+
+/// 字形座標的真值。二次控制點換算後可能是 1/384 的整數倍，
+/// binary64 無法精確表示，因此由格點還原。
+fn local<T: Scalar>(
+    outline: &GlyphOutline,
+    value: f64,
+    plain: impl Fn(f64) -> Result<T>,
+) -> Result<T> {
+    if !outline.lattice {
+        return plain(value);
+    }
+    plain((value * 384.).round())?.over(T::integer(384)?)
+}
+
+/// 線性部分在最大範數下的放大倍率。
+fn stretch(map: Frame<I>) -> f64 {
+    let [a, b, c, d, ..] = map.0.map(|v| I::at(v.hi.abs().max(v.lo.abs())));
+    a.add(c).hi.max(b.add(d).hi)
 }
 
 fn drift(used: [f64; 2], truth: [I; 2]) -> Result<f64> {
@@ -235,7 +262,7 @@ impl<'a> Source<'a> {
 
     pub(super) fn track(
         self,
-        scene: &Scene,
+        scene: &'a Scene,
         owner: Owner,
         meter: &mut Meter<'_>,
     ) -> Result<Track<'a>> {
@@ -253,7 +280,8 @@ impl<'a> Source<'a> {
                 if matches!(scene.events.get(id), Some(Event::Path(_))) {
                     Kind::Points { ids, device, exact }
                 } else {
-                    let (ids, units) = (row(ids)?, units(scene, id)?);
+                    let (ids, outline) = (row(ids)?, glyph(scene, id)?);
+                    let units = outline.units_per_em;
                     let ctm = record.state.ctm;
                     let inner = Frame::glyph(enclose(self.trace, ids)?, I::at(units))?;
                     let whole = device
@@ -278,6 +306,7 @@ impl<'a> Source<'a> {
                     Kind::Glyph {
                         device: whole,
                         exact,
+                        outline,
                     }
                 }
             }
@@ -311,11 +340,21 @@ impl<'a> Source<'a> {
         let record = self.trace.event(self.event)?;
         let state = record.state;
         let ids = row(self.trace.slice(record.data)?)?;
-        let units = units(scene, self.event)?;
+        let outline = glyph(scene, self.event)?;
+        let page = self.device(scene)?;
+        let ctm = Frame(enclose(self.trace, state.ctm)?);
+        let inner = Frame::glyph(enclose(self.trace, ids)?, I::at(outline.units_per_em))?;
+        // 描邊以 binary64 讀取輪廓。TrueType 控制點另有三分之一的捨入，
+        // 座標絕對值小於 2¹⁸ 時遠小於 2⁻³² 單位。
+        let error = I::at(outline.error).add(I::at(1. / 4_294_967_296.));
+        let scale = I::at(stretch(page.compose(ctm)?.compose(inner)?));
+        if error.mul(scale).hi > MAX_STROKE_DRIFT {
+            return Err(Error::Unsupported);
+        }
         Ok(Strokes {
-            page: self.device(scene)?.0,
-            ctm: enclose(self.trace, state.ctm)?,
-            glyph: Frame::glyph(enclose(self.trace, ids)?, I::at(units))?.0,
+            page: page.0,
+            ctm: ctm.0,
+            glyph: inner.0,
             clip: enclose(self.trace, state.clip)?,
             width: self.trace.bounds(state.width)?,
             miter: self.trace.bounds(state.miter)?,
@@ -331,6 +370,7 @@ impl Track<'_> {
         local: [f64; 2],
         meter: &mut Meter<'_>,
     ) -> Result<Placed> {
+        let mut blur = 0.;
         let (truth, exact) = match &mut self.kind {
             Kind::Points { ids, device, exact } => {
                 let &[x, y, ref rest @ ..] = *ids else {
@@ -352,21 +392,41 @@ impl Track<'_> {
                 };
                 (truth, exact)
             }
-            Kind::Glyph { device, exact } => {
+            Kind::Glyph {
+                device,
+                exact,
+                outline,
+            } => {
                 let exact = match exact {
                     Some(device) => {
-                        Some(device.point([Q::from_f64(local[0])?, Q::from_f64(local[1])?])?)
+                        let [x, y] = local;
+                        let x = self::local(outline, x, Q::from_f64)?;
+                        let y = self::local(outline, y, Q::from_f64)?;
+                        Some(device.point([x, y])?)
                     }
                     None => None,
                 };
-                (device.point(local.map(I::at))?, exact)
+                let spread = I {
+                    lo: -outline.error,
+                    hi: outline.error,
+                };
+                let enclosed = |v| self::local(outline, v, |v| Ok(I::at(v)));
+                let bounds = [
+                    enclosed(local[0])?.add(spread),
+                    enclosed(local[1])?.add(spread),
+                ];
+                // 解碼誤差無法以精確算術消除，精確模式仍須計入。
+                if outline.error > 0. {
+                    blur = I::at(outline.error).mul(I::at(stretch(*device))).hi;
+                }
+                (device.point(bounds)?, exact)
             }
         };
         // 每點的映射與比較都是固定成本。
         let cost = if exact.is_some() { 32 } else { 1 };
         *meter.left = meter.left.checked_sub(cost).ok_or(Error::Limit)?;
         Ok(match exact {
-            Some(point) => Placed { point, drift: 0. },
+            Some(point) => Placed { point, drift: blur },
             None => Placed {
                 point: [Q::from_f64(used[0])?, Q::from_f64(used[1])?],
                 drift: drift(used, truth)?,
@@ -475,7 +535,7 @@ pub(super) fn local_slack(
 }
 
 /// 逐一提供各輪廓的邊，含閉合邊。直線的控制點以終點代替。
-fn for_edges(
+pub(super) fn for_edges(
     shape: &Shape<'_>,
     mut visit: impl FnMut([Point; 2], [Point; 2]) -> Result<()>,
 ) -> Result<()> {

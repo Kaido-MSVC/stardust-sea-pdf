@@ -1,4 +1,5 @@
 //! 以線段端點高度切帶，只有左右次序可能反轉時再隔離。
+use super::fill::Winding;
 use super::{
     AREA, CUT, Edge, Error, I, ManagedVec, Result, SORT, Trial, UNION, center, coord, hull, span,
     up,
@@ -26,15 +27,19 @@ impl Edge {
     }
 }
 
-// 依 binary64 的有序鍵穩定分桶，略過整批相同的位元組。
-fn digit(e: Edge, k: usize) -> usize {
+/// 起點高度的 binary64 有序鍵。
+fn key(e: Edge) -> u64 {
     let bits = e.start[1].to_bits();
-    let key = if e.start[1].is_sign_negative() {
+    if e.start[1].is_sign_negative() {
         !bits
     } else {
         bits ^ (1 << 63)
-    };
-    usize::from(key.to_le_bytes()[k])
+    }
+}
+
+// 依有序鍵穩定分桶，略過整批相同的位元組。
+fn digit(e: Edge, k: usize) -> usize {
+    usize::from(key(e).to_le_bytes()[k])
 }
 
 impl Trial<'_> {
@@ -46,6 +51,9 @@ impl Trial<'_> {
         self.meter.pay(SORT, n)?;
         let mut scratch = ManagedVec::new(self.pool);
         self.meter.initialize(&mut scratch, n, self.edges[0])?;
+        if self.merge(&mut scratch)? {
+            return Ok(());
+        }
         for k in 0..8 {
             self.meter.pay(SORT, 256)?;
             let mut bins = [0_usize; 256];
@@ -274,7 +282,10 @@ impl Trial<'_> {
         let i = row.expiry[0];
         let old = self.edges[row.hits[i].id];
         let edge = self.edges[next];
-        if old.end[1] != y || old.end != edge.start || old.weight != edge.weight {
+        if old.end[1] != y
+            || old.end != edge.start
+            || (old.weight, old.layer) != (edge.weight, edge.layer)
+        {
             return Ok(None);
         }
         let mut later = self
@@ -355,21 +366,22 @@ impl Trial<'_> {
         }
         row.watch.truncate(0);
         row.valid = true;
-        let mut count = 0_i32;
+        let mut winding = Winding::default();
+        let mut inside = false;
         for i in 0..row.hits.len() {
             self.meter.pay(UNION, 1)?;
             if i > 0 && row.hits[i].certified != Some(row.hits[i - 1].id) {
                 self.meter.push(CUT, &mut row.watch, i, self.pool)?;
             }
-            let old = count;
-            count += self.edges[row.hits[i].id].weight;
-            let side = ((old == 0) != (count == 0)).then_some(count == 0);
+            let old = inside;
+            inside = winding.cross(self.edges[row.hits[i].id], &self.rules);
+            let side = (old != inside).then_some(old);
             if row.hits[i].open.map(|(_, right)| right) != side {
                 self.flush(row, i, y)?;
                 row.hits[i].open = side.map(|right| (y, right));
             }
         }
-        if count != 0 {
+        if !winding.is_closed() {
             return Err(Error::InvalidGeometry);
         }
         Ok(())
@@ -432,21 +444,84 @@ impl Trial<'_> {
             return self.slab(row, y, y1, depth + 1);
         }
         row.error = up(row.error + I::at(correction).mul(h).mul(I::at(2.)).hi);
-        let mut count = 0_i32;
+        let mut winding = Winding::default();
+        let mut inside = false;
         for hit in row.hits.iter() {
             self.meter.pay(UNION, 1)?;
-            let old = count;
-            count += self.edges[hit.id].weight;
-            if (old == 0) == (count == 0) {
+            let old = inside;
+            inside = winding.cross(self.edges[hit.id], &self.rules);
+            if old == inside {
                 continue;
             }
-            let signed = if count == 0 { h } else { I::ZERO.sub(h) };
+            let signed = if old { h } else { I::ZERO.sub(h) };
             self.integrate(&mut row.sum, &mut row.diff, hit.x, signed)?;
         }
-        if count != 0 {
+        if !winding.is_closed() {
             return Err(Error::InvalidGeometry);
         }
         Ok(())
+    }
+
+    /// 合併輸入中已排序的連續段。段數多到不划算時回傳 `false`。
+    ///
+    /// 兩種排序都穩定，結果相同。邊沿著輪廓依序加入，單調段通常很長；
+    /// 逐位元組計數則有較高的固定成本。
+    fn merge(&mut self, scratch: &mut ManagedVec<Edge>) -> Result<bool> {
+        let n = self.edges.len();
+        let mut runs = ManagedVec::new(self.pool);
+        let mut end = 0;
+        self.meter.push(SORT, &mut runs, end, self.pool)?;
+        while end < n {
+            let start = end;
+            end += 1;
+            let falls = |t: &Self, i: usize| i < n && key(t.edges[i]) < key(t.edges[i - 1]);
+            let descending = falls(self, end);
+            while end < n && falls(self, end) == descending {
+                self.meter.pay(SORT, 1)?;
+                end += 1;
+            }
+            self.meter.pay(SORT, 1)?;
+            if descending {
+                self.meter.pay(SORT, (end - start) / 2)?;
+                self.edges[start..end].reverse();
+            }
+            self.meter.push(SORT, &mut runs, end, self.pool)?;
+        }
+        let levels = usize::try_from((runs.len() - 1).next_power_of_two().trailing_zeros())
+            .map_err(|_| Error::Limit)?;
+        if n * levels > 8 * (512 + 2 * n) {
+            return Ok(false);
+        }
+        while runs.len() > 2 {
+            let mut kept = 1;
+            let mut i = 0;
+            while i + 1 < runs.len() {
+                let start = runs[i];
+                let middle = runs[i + 1];
+                let end = runs.get(i + 2).copied().unwrap_or(middle);
+                let (mut left, mut right) = (start, middle);
+                for target in start..end {
+                    self.meter.pay(SORT, 1)?;
+                    let first = right == end
+                        || (left < middle && key(self.edges[left]) <= key(self.edges[right]));
+                    let from = if first { &mut left } else { &mut right };
+                    scratch[target] = self.edges[*from];
+                    *from += 1;
+                }
+                runs[kept] = end;
+                kept += 1;
+                i += 2;
+            }
+            runs.truncate(kept);
+            std::mem::swap(&mut self.edges, scratch);
+        }
+        Ok(true)
+    }
+
+    /// 這一列是否仍有未決像素。
+    fn is_wanted(&self, y: usize) -> bool {
+        let i = y - self.grid.lo[1];
+        self.wanted.is_empty() || self.wanted[i] != self.wanted[i + 1]
     }
 
     pub(super) fn scan(&mut self) -> Result<()> {
@@ -472,6 +547,9 @@ impl Trial<'_> {
         row.diff.resize(w, I::ZERO)?;
         let mut next = 0;
         for y in self.grid.lo[1]..self.grid.hi[1] {
+            if !self.is_wanted(y) {
+                continue;
+            }
             let mut bottom = coord(y)?.lo;
             let top = bottom + 1.;
             row.valid = false;
@@ -566,7 +644,7 @@ mod tests {
     use super::*;
     #[test]
     fn continuation_stops_at_next_expiry() {
-        use super::super::{Affine, AtomicBool, BufferPool, Grid, ID, Meter};
+        use super::super::{Affine, AtomicBool, BufferPool, Grid, ID, MAX_EDGES, Meter, Rules};
         let pool = BufferPool::new(256 << 20);
         let cancel = AtomicBool::new(false);
         let mut meter = Meter::new(&cancel);
@@ -581,6 +659,9 @@ mod tests {
             edges: ManagedVec::new(&pool),
             tol: 1e-5,
             passes: 1,
+            rules: Rules::STROKE,
+            max_edges: MAX_EDGES,
+            wanted: ManagedVec::new(&pool),
         };
         for (x, lo, hi, w) in [
             (0.125, 0., 0.25, -1),
@@ -605,6 +686,7 @@ mod tests {
             start: [-1., 0.],
             end: [2., 2. * step],
             weight: 1,
+            layer: 0,
         };
         let value = e.x(step);
         assert!(value.lo <= 0.5 && value.hi >= 0.5);

@@ -13,6 +13,7 @@ use super::coverage::Rational as Q;
 use super::interval::{Interval as I, up};
 use super::scan::{Doubt, Layer, Point, Sampling, Settings, Work};
 use super::storage::{push, push_charged};
+use super::stroke::section::fill;
 
 const BITS: u32 = 27;
 const UNIT: i64 = 1 << BITS;
@@ -1082,6 +1083,7 @@ fn render_into(
         return Ok(());
     }
     let allotted = work.left;
+
     let mut simple_work = Work {
         left: allotted,
         cancel: work.cancel,
@@ -1101,6 +1103,13 @@ fn render_into(
         }
         Ok(false) | Err(Error::Limit) => {}
         Err(error) => return Err(error),
+    }
+    // 重疊、自交或反向的輪廓改用截面核心，額度沿用同一份餘額。
+    let cells = [bounds.pixels(0), bounds.pixels(1)];
+    if fill::render(shapes, cells, limits, pool, work, |x, y, v| {
+        output.put(x, y, v)
+    })? {
+        return Ok(());
     }
     refine_into(shapes, bounds, limits, pool, work, output)
 }

@@ -458,6 +458,8 @@ mod tests {
                 gid: 1,
                 units_per_em: 1.,
                 advance: Some(1.),
+                error: 0.,
+                lattice: false,
                 segments,
             })),
             synthetic_blank: None,

@@ -1,16 +1,21 @@
 //! 讀取嵌入式輪廓，保留 PDF 字寬與 Unicode 的獨立來源。
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use skrifa::instance::{LocationRef, Size};
-use skrifa::outline::{DrawSettings, Hinting, OutlinePen};
+use skrifa::outline::{
+    DrawSettings, Hinting, OutlineGlyph, OutlineGlyphCollection, OutlineGlyphFormat, OutlinePen,
+};
 use skrifa::raw::TableProvider;
 use skrifa::raw::ps::cff::{CffFontRef, index::Index};
-use skrifa::raw::ps::cs::{self, CharstringContext, CharstringKind, NopFilterSink, TransformSink};
+use skrifa::raw::ps::cs::{
+    self, CharstringContext, CharstringKind, CommandSink, NopFilterSink, TransformSink,
+};
 use skrifa::raw::ps::error::Error as PsError;
 use skrifa::raw::ps::string::Sid;
+use skrifa::raw::ps::transform::{FontMatrix, Transform};
 use skrifa::raw::tables::cmap::PlatformId;
 use skrifa::raw::types::Fixed;
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
@@ -21,6 +26,7 @@ use crate::syntax::object::{Dict, Value, cancelled, field};
 use crate::syntax::resolver::Resolver;
 use crate::{Error, Result};
 
+use super::hint::Interpreter;
 use super::with_value;
 
 #[derive(Debug)]
@@ -29,6 +35,9 @@ pub(super) struct Embedded {
     cid_map: Option<ManagedVec<u8>>,
     raw_cff: bool,
     builtin_truetype_encoding: bool,
+    /// 首次繪製字形時建立，同一文件內沿用。
+    interpreter: OnceCell<Interpreter>,
+    relies_on_programs: OnceCell<bool>,
 }
 
 impl Embedded {
@@ -75,6 +84,8 @@ impl Embedded {
             raw_cff,
             builtin_truetype_encoding: field(dict, b"Encoding").is_none()
                 && field(dict, b"Subtype").map(Value::name).transpose()? == Some(b"TrueType"),
+            interpreter: OnceCell::new(),
+            relies_on_programs: OnceCell::new(),
         }))
     }
 
@@ -130,35 +141,73 @@ impl Embedded {
                 let Some(gid) = gid else { return Ok(None) };
                 let outlines = font.outline_glyphs();
                 let outline = outlines.get(gid).ok_or(Error::Malformed)?;
-                let scratch_bytes = outline.draw_memory_size(Hinting::None);
-                if scratch_bytes > 1 << 20 {
-                    return Err(Error::Limit);
+                let relies = self
+                    .relies_on_programs
+                    .get_or_init(|| outlines.require_interpreter());
+                if *relies {
+                    self.interpreter(&font, &outlines, upem, pool, cancel)?
+                        .draw(&font, &outline, &mut pen, pool, cancel)?;
+                } else {
+                    unhinted(&outline, &mut pen, pool)?;
                 }
-                let mut scratch = ManagedVec::new(pool);
-                scratch.reserve_total(scratch_bytes)?;
-                scratch.resize(scratch_bytes, 0)?;
-                let size = Size::unscaled();
-                let location = LocationRef::default();
-                let drawn = outline.draw(
-                    DrawSettings::unhinted(size, location).with_memory(Some(&mut scratch)),
-                    &mut pen,
-                );
                 pen.check()?;
-                drawn.map_err(|_| Error::Malformed)?;
+                pen.settle(outline.format());
+                let (size, location) = (Size::unscaled(), LocationRef::default());
                 let advance = font.glyph_metrics(size, location).advance_width(gid);
                 Some((gid, f64::from(upem), advance))
             }
         };
         pen.check()?;
+        #[cfg(test)]
+        if std::env::var_os("P3_HINT_TRACE").is_some() {
+            println!(
+                "glyph error={} lattice={} raw_cff={}",
+                pen.extra, pen.lattice, self.raw_cff
+            );
+        }
         Ok(info.map(|(gid, units, advance)| {
             Rc::new(GlyphOutline {
                 gid: gid.to_u32(),
                 units_per_em: units,
                 advance: advance.map(f64::from),
+                error: pen.extra,
+                lattice: pen.lattice,
                 segments: pen.path,
             })
         }))
     }
+
+    /// 需要字型指令時共用同一個實例。建立失敗不留下部分結果。
+    fn interpreter<'a>(
+        &self,
+        font: &FontRef<'a>,
+        outlines: &OutlineGlyphCollection<'a>,
+        units: u16,
+        pool: &Rc<BufferPool>,
+        cancel: &AtomicBool,
+    ) -> Result<&Interpreter> {
+        if let Some(found) = self.interpreter.get() {
+            return Ok(found);
+        }
+        let built = Interpreter::new(font, outlines, units, pool, cancel)?;
+        Ok(self.interpreter.get_or_init(|| built))
+    }
+}
+
+/// 不依賴字型指令的輪廓，座標為原始字型單位。
+fn unhinted(outline: &OutlineGlyph<'_>, pen: &mut Pen<'_>, pool: &Rc<BufferPool>) -> Result<()> {
+    let bytes = outline.draw_memory_size(Hinting::None);
+    if bytes > 1 << 20 {
+        return Err(Error::Limit);
+    }
+    let mut scratch = ManagedVec::new(pool);
+    scratch.reserve_total(bytes)?;
+    scratch.resize(bytes, 0)?;
+    let settings = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
+    let drawn = outline.draw(settings.with_memory(Some(&mut scratch)), pen);
+    // 接收端的取消與額度錯誤優先於上游錯誤。
+    pen.check()?;
+    drawn.map(drop).map_err(|_| Error::Malformed)
 }
 
 // ISO 32000-1 §9.6.6.4：沒有 Encoding 的簡單 TrueType 字型
@@ -298,9 +347,20 @@ fn cff_outline(
         return Err(context.error.get().unwrap_or(Error::Limit));
     }
     let transform = font.transform(&subfont, None);
-    let mut filter = NopFilterSink::new(pen);
-    let mut sink = TransformSink::new(&mut filter, transform);
-    let result = cs::evaluate(&context, None, program, &mut sink);
+    let result = if transform.matrix == FontMatrix::IDENTITY && transform.scale.is_none() {
+        // 上游的轉換會把小數座標截成整數單位，因此直接取用解譯器的 16.16 座標。
+        let mut exact = Exact(pen);
+        cs::evaluate(&context, None, program, &mut NopFilterSink::new(&mut exact))
+    } else {
+        pen.extra = matrix_error(&transform);
+        let mut filter = NopFilterSink::new(pen);
+        cs::evaluate(
+            &context,
+            None,
+            program,
+            &mut TransformSink::new(&mut filter, transform),
+        )
+    };
     if let Some(error) = context.error.get() {
         return Err(error);
     }
@@ -316,6 +376,40 @@ fn cff_outline(
         f64::from(font.upem()),
         width.map(|width| metric_transform.transform_h_metric(width).to_f32()),
     )))
+}
+
+/// 上游對非單位字型矩陣的定點運算誤差，單位為字型單位。
+///
+/// 座標先截成整數單位，誤差小於 1，再乘矩陣並各捨入半單位兩次。矩陣元素
+/// 與縮放係數的捨入另以 1 單位計，適用於絕對值不超過 2¹⁴ 的座標。
+fn matrix_error(transform: &Transform) -> f64 {
+    let size = |value: Fixed| (f64::from(value.to_bits()) / 65_536.).abs();
+    let [a, b, c, d, ..] = transform.matrix.elements();
+    let linear = (size(a) + size(c)).max(size(b) + size(d));
+    let scale = transform.scale.map_or(1., |scale| size(scale) / 64.);
+    (linear + 2.) * scale.max(1.)
+}
+
+/// 保留 Type 2 解譯器的 16.16 座標，不經過 f32。
+struct Exact<'a, 'b>(&'a mut Pen<'b>);
+
+impl CommandSink for Exact<'_, '_> {
+    fn move_to(&mut self, x: Fixed, y: Fixed) {
+        self.0.start_at(exact([x, y]));
+    }
+    fn line_to(&mut self, x: Fixed, y: Fixed) {
+        self.0.line(exact([x, y]));
+    }
+    fn curve_to(&mut self, ax: Fixed, ay: Fixed, bx: Fixed, by: Fixed, x: Fixed, y: Fixed) {
+        self.0.cubic([[ax, ay], [bx, by], [x, y]].map(exact));
+    }
+    fn close(&mut self) {
+        self.0.finish();
+    }
+}
+
+fn exact(point: [Fixed; 2]) -> [f64; 2] {
+    point.map(|value| f64::from(value.to_bits()) / 65_536.)
 }
 
 struct CffContext<'a> {
@@ -372,26 +466,222 @@ fn subroutine<'a>(index: &Index<'a>, offset: i32) -> std::result::Result<&'a [u8
     index.get(number)
 }
 
-struct Pen<'a> {
+/// 由字形旗標得知的隱含中點，用於還原捨入前的座標。
+#[derive(Default)]
+struct Implied {
+    /// 每個控制點之後的端點是否為隱含中點。
+    flags: Option<ManagedVec<bool>>,
+    /// 已收到的二次曲線數。
+    quads: usize,
+    /// 前一條二次曲線的終點是隱含中點，等待下一個控制點。
+    pending: bool,
+    /// 輪廓與旗標不一致。
+    mismatch: bool,
+}
+
+impl Implied {
+    /// 依下一條二次曲線更新狀態。
+    fn advance(&mut self) {
+        let flag = self.flags.as_ref().and_then(|flags| flags.get(self.quads));
+        self.pending = flag.copied().unwrap_or(false);
+        self.quads += 1;
+    }
+
+    /// 輪廓在此中斷。仍在等待控制點表示與旗標不一致。
+    fn interrupt(&mut self) {
+        self.mismatch |= std::mem::take(&mut self.pending);
+    }
+}
+
+/// 上游的座標沒有負零，因此逐位元比較等同數值比較。
+fn same(a: [f64; 2], b: [f64; 2]) -> bool {
+    a.map(f64::to_bits) == b.map(f64::to_bits)
+}
+
+pub(super) struct Pen<'a> {
     path: ManagedVec<PathSegment>,
     current: [f64; 2],
     error: Result<()>,
     cancel: &'a AtomicBool,
+    /// 座標與字型輪廓在任一軸的最大差距，單位為字型單位。
+    extra: f64,
+    /// 真值是否為 1/384 的整數倍。隱含中點為 1/128 的整數倍，
+    /// 二次控制點換成三次後再出現三分之一。
+    lattice: bool,
+    /// 上游交付的點是否都是 1/64 的整數倍。
+    aligned: bool,
+    /// 是否有隱含中點可能在 1/64 單位捨入，且未還原。
+    rounded: bool,
+    implied: Implied,
+    /// 目前輪廓的起始段。
+    opening: usize,
+    /// 目前輪廓第一段與前一段的二次控制點。
+    first: Option<[f64; 2]>,
+    last: Option<[f64; 2]>,
+    start: [f64; 2],
+    largest: f64,
 }
 
 impl<'a> Pen<'a> {
-    fn new(pool: &Rc<BufferPool>, cancel: &'a AtomicBool) -> Self {
+    pub(super) fn new(pool: &Rc<BufferPool>, cancel: &'a AtomicBool) -> Self {
         Self {
             path: ManagedVec::new(pool),
             current: [0.; 2],
             error: Ok(()),
             cancel,
+            extra: 0.,
+            lattice: false,
+            aligned: true,
+            rounded: false,
+            implied: Implied::default(),
+            opening: 0,
+            first: None,
+            last: None,
+            start: [0.; 2],
+            largest: 0.,
+        }
+    }
+
+    /// 依來源格式決定座標誤差。
+    ///
+    /// TrueType 座標為 26.6 定點數，可由 f32 精確表示，只有隱含中點會捨入，
+    /// 至多 1/128 單位。縮放過的部件由 f32 計算，結果不在格點上。
+    fn settle(&mut self, format: OutlineGlyphFormat) {
+        // 絕對值小於 2¹⁸ 時，1/64 的整數倍不超過 f32 的 24 位元尾數。
+        self.lattice = self.aligned && self.largest < 262_144.;
+        self.extra = match format {
+            OutlineGlyphFormat::Glyf if self.lattice && self.is_restored() => 0.,
+            // 還原與捨入各偏離至多 1/128 單位。
+            OutlineGlyphFormat::Glyf if self.lattice => 1. / 64.,
+            // 部件座標與位移不超過 2¹⁷。每層五次運算，最多八層，
+            // 相對誤差各 2⁻²⁴，合計小於 5/16。
+            OutlineGlyphFormat::Glyf => 0.3125,
+            // 其他格式沒有座標精度的證明。
+            _ => f64::INFINITY,
+        };
+    }
+
+    #[cfg(test)]
+    pub(super) fn segments(&self) -> &[PathSegment] {
+        &self.path
+    }
+
+    pub(super) fn expect_implied(&mut self, implied: ManagedVec<bool>) {
+        self.implied.flags = Some(implied);
+    }
+
+    /// 所有隱含中點都是捨入前的座標。
+    fn is_restored(&self) -> bool {
+        match &self.implied.flags {
+            Some(flags) => !self.implied.mismatch && self.implied.quads == flags.len(),
+            None => !self.rounded,
+        }
+    }
+
+    /// 兩個控制點的精確中點。與上游交付的座標差距過大時視為不一致。
+    fn restore(&mut self, before: [f64; 2], joint: [f64; 2], after: [f64; 2]) -> [f64; 2] {
+        let middle = std::array::from_fn(|k| before[k].midpoint(after[k]));
+        if (0..2).all(|k| (joint[k] - middle[k]).abs() <= 1. / 128.) {
+            middle
+        } else {
+            self.implied.mismatch = true;
+            joint
+        }
+    }
+
+    /// 改寫最後一條曲線的終點。
+    fn move_end(&mut self, control: [f64; 2], end: [f64; 2]) {
+        if let Some(PathSegment::Cubic(points)) = self.path.last_mut() {
+            points[1] = third(end, control);
+            points[2] = end;
+        }
+        self.current = end;
+    }
+
+    /// 相鄰兩個二次控制點之間的端點，是否可能是捨入後的隱含中點。
+    fn note_joint(&mut self, before: Option<[f64; 2]>, joint: [f64; 2], after: [f64; 2]) {
+        let Some(before) = before else { return };
+        let near = |k: usize| (2. * joint[k] - before[k] - after[k]).abs() <= 1. / 64.;
+        let exact = |k: usize| (2. * joint[k] - before[k] - after[k]).abs() <= 0.;
+        self.rounded |= near(0) && near(1) && !(exact(0) && exact(1));
+    }
+
+    fn reach(&mut self, points: &[[f64; 2]]) {
+        for &[x, y] in points {
+            self.largest = self.largest.max(x.abs()).max(y.abs());
+            self.aligned &= [x, y].iter().all(|v| (v * 64.).fract() == 0.);
         }
     }
 
     fn check(&self) -> Result<()> {
         self.error?;
         cancelled(self.cancel)
+    }
+
+    fn start_at(&mut self, point: [f64; 2]) {
+        (self.current, self.start) = (point, point);
+        (self.first, self.last) = (None, None);
+        self.implied.interrupt();
+        self.opening = self.path.len();
+        self.reach(&[point]);
+        self.push(PathSegment::Move(point));
+    }
+
+    fn line(&mut self, point: [f64; 2]) {
+        self.current = point;
+        self.last = None;
+        self.implied.interrupt();
+        self.reach(&[point]);
+        self.push(PathSegment::Line(point));
+    }
+
+    fn quadratic(&mut self, control: [f64; 2], point: [f64; 2]) {
+        self.note_joint(self.last, self.current, control);
+        if self.path.len() == self.opening + 1 {
+            self.first = Some(control);
+        }
+        if let (true, Some(last)) = (self.implied.pending, self.last) {
+            let joint = self.restore(last, self.current, control);
+            self.move_end(last, joint);
+        }
+        self.implied.advance();
+        self.last = Some(control);
+        self.reach(&[control, point]);
+        let curve =
+            PathSegment::Cubic([third(self.current, control), third(point, control), point]);
+        self.current = point;
+        self.push(curve);
+    }
+
+    fn cubic(&mut self, points: [[f64; 2]; 3]) {
+        self.current = points[2];
+        self.last = None;
+        self.reach(&points);
+        self.push(PathSegment::Cubic(points));
+    }
+
+    fn finish(&mut self) {
+        if let (Some(first), true) = (self.first, same(self.current, self.start)) {
+            self.note_joint(self.last, self.start, first);
+        }
+        if std::mem::take(&mut self.implied.pending) {
+            if let (Some(first), Some(last), true) =
+                (self.first, self.last, same(self.current, self.start))
+            {
+                let joint = self.restore(last, self.start, first);
+                self.move_end(last, joint);
+                match self.path.get_mut(self.opening..) {
+                    Some([PathSegment::Move(start), PathSegment::Cubic(points), ..]) => {
+                        *start = joint;
+                        points[0] = third(joint, first);
+                    }
+                    _ => self.implied.mismatch = true,
+                }
+            } else {
+                self.implied.mismatch = true;
+            }
+        }
+        self.push(PathSegment::Close);
     }
 
     fn push(&mut self, segment: PathSegment) {
@@ -406,35 +696,26 @@ impl<'a> Pen<'a> {
     }
 }
 
+/// 二次曲線換成三次時，靠近 `from` 的控制點。
+fn third(from: [f64; 2], control: [f64; 2]) -> [f64; 2] {
+    std::array::from_fn(|k| from[k] + (control[k] - from[k]) * 2. / 3.)
+}
+
 impl OutlinePen for Pen<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
-        self.current = [f64::from(x), f64::from(y)];
-        self.push(PathSegment::Move(self.current));
+        self.start_at([x, y].map(f64::from));
     }
     fn line_to(&mut self, x: f32, y: f32) {
-        self.current = [f64::from(x), f64::from(y)];
-        self.push(PathSegment::Line(self.current));
+        self.line([x, y].map(f64::from));
     }
     fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        let [sx, sy] = self.current;
-        let [cx, cy, x, y] = [cx, cy, x, y].map(f64::from);
-        self.current = [x, y];
-        self.push(PathSegment::Cubic([
-            [sx + (cx - sx) * 2. / 3., sy + (cy - sy) * 2. / 3.],
-            [x + (cx - x) * 2. / 3., y + (cy - y) * 2. / 3.],
-            [x, y],
-        ]));
+        self.quadratic([cx, cy].map(f64::from), [x, y].map(f64::from));
     }
     fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
-        self.current = [f64::from(x), f64::from(y)];
-        self.push(PathSegment::Cubic([
-            [f64::from(ax), f64::from(ay)],
-            [f64::from(bx), f64::from(by)],
-            self.current,
-        ]));
+        self.cubic([[ax, ay], [bx, by], [x, y]].map(|point| point.map(f64::from)));
     }
     fn close(&mut self) {
-        self.push(PathSegment::Close);
+        self.finish();
     }
 }
 

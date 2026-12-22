@@ -1,6 +1,7 @@
 //! 字碼、度量與 `ToUnicode` 對照。
 
 mod embedded;
+mod hint;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

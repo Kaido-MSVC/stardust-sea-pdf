@@ -88,7 +88,12 @@ fn curved_edges_recheck_single_pixels_or_reject() {
     }
     // 恰在半階的曲線無法由區間證明，必須拒絕，不得交付任一側。
     let [traced, _] = both(&shape("0.2"), 0, [2, 2]);
-    assert!(traced.is_err());
+    assert!(
+        traced.is_err(),
+        "{:?} {:?}",
+        corner(&traced),
+        traced.as_ref().map(|t| t.1)
+    );
 }
 
 #[test]
@@ -295,4 +300,33 @@ fn pictures_are_refused_without_a_proof() {
     let [traced, plain] = both(content, 0, [2, 2]);
     assert_eq!(corner(&traced), Err(Error::Unsupported));
     assert!(plain.is_ok());
+}
+
+#[test]
+fn overlapping_outlines_follow_the_fill_rule() {
+    let bow = "1 1 m 2 2 l 2 1 l 1 2 l h";
+    let hump = "1 1 m 1 2 2 2 2 1 c h";
+    let twice = format!("{hump} {hump}");
+    let mirrored = format!("{hump} 2 1 m 2 2 1 2 1 1 c h");
+    for (path, nonzero, even_odd) in [
+        // 同向重疊、反向重疊、三層巢狀。
+        ("1 1 1 1 re 1 1 .5 1 re", 255, 128),
+        ("1 1 1 1 re 1 1 m 1 2 l 1.5 2 l 1.5 1 l h", 128, 128),
+        ("1 1 1 1 re 1 1 .5 1 re 1 1 .25 1 re", 255, 191),
+        // 自交、共邊、重複曲線、反向曲線及零面積輪廓。
+        (bow, 128, 128),
+        ("1 1 .5 1 re 1.5 1 .5 1 re", 255, 255),
+        (hump, 153, 153),
+        (&twice, 153, 0),
+        (&mirrored, 0, 0),
+        ("1 1 m 1.2 1.2 1.7 1.7 2 2 c 1 1 l h", 0, 0),
+    ] {
+        for (operator, alpha) in [("f", nonzero), ("f*", even_odd)] {
+            let [traced, _] = both(&format!("{path} {operator}"), 0, [2, 2]);
+            assert_eq!(corner(&traced), Ok(alpha), "{path} {operator}");
+        }
+    }
+    // 自交裁切與重疊填色在同一次掃描中逐層判定。
+    let content = format!("{bow} W n 1 1 .5 1 re 1 1 .5 .5 re f");
+    assert_eq!(corner(&both(&content, 0, [2, 2])[0]), Ok(64));
 }
