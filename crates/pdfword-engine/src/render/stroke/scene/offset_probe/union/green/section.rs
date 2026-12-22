@@ -500,6 +500,13 @@ impl Trial<'_> {
         let h = I::at(t.hi).sub(I::at(t.lo));
         let mut parts = 2_u32;
         if let Some(f) = src.frame(t) {
+            // 深度限制只決定何時嘗試，封口本身是否成立由 skip_patch 判定。
+            if self.passes > 1
+                && (3..=10).contains(&depth)
+                && self.skip_patch(f, first, end, last)?
+            {
+                return Ok(());
+            }
             let mut qs = cuts(f, self.r);
             let mut q = qs.map(center);
             let mut left = q;
@@ -575,6 +582,53 @@ impl Trial<'_> {
             return Err(Error::Limit);
         }
         self.partition(src, seg, last, parts)
+    }
+
+    /// 後續輪次中，若法向片完全避開未決像素，只保留封閉邊界，不再細分。
+    fn skip_patch(
+        &mut self,
+        f: Frame,
+        first: Frame,
+        end: Frame,
+        last: &mut [f64; 2],
+    ) -> Result<bool> {
+        self.meter.pay(REFINE, 4)?;
+        let interval = I {
+            lo: -self.r,
+            hi: self.r,
+        };
+        let bbox = transform(self.map, add(f.p, mul(f.n, interval)));
+        if bbox.iter().any(|z| !z.lo.is_finite() || !z.hi.is_finite()) {
+            return Err(Error::InvalidGeometry);
+        }
+        let [xs, ys] = [0, 1].map(|i| span(bbox[i], self.grid.hi[i]));
+        for y in ys.start.max(self.grid.lo[1])..ys.end {
+            self.meter.pay(REFINE, 1)?;
+            for x in xs.start.max(self.grid.lo[0])..xs.end {
+                self.meter.pay(REFINE, 1)?;
+                if self.grid.pending[self.grid.id(x, y)] {
+                    return Ok(false);
+                }
+            }
+        }
+        for (offset, weight) in rails(self.r, *last) {
+            self.line(
+                transform(self.map, first.point(offset)),
+                transform(self.map, first.p),
+                weight,
+                0.,
+                0.,
+            )?;
+        }
+        *last = [-self.r, self.r];
+        self.line(
+            transform(self.map, end.point(self.r)),
+            transform(self.map, end.point(-self.r)),
+            1,
+            0.,
+            0.,
+        )?;
+        Ok(true)
     }
 
     fn partition(

@@ -1,4 +1,19 @@
-# ADR-014 與 ADR-015 重現及資料字典
+# ADR-014 至 ADR-017 重現及資料字典
+
+## ADR-016、ADR-017 及受控計時
+
+~~~powershell
+$env:P3_PDF_FIXTURES = 'D:/projects/pdfword/pdf-test'
+python -B "$dir/arc_fan.py"
+python -B "$dir/source_check.py"
+python -B "$dir/source_check.py" --pages
+python -B "$dir/page_budget.py" --assume-unembedded-space
+python -B "$dir/timing.py" 8
+~~~
+
+source-results.txt 前四行是各構造的精確、拒絕及像素數，其餘是十頁的節點、參照、事件、位元組、深度、缺少來源的事件數、像素差上界，以及一般與追蹤讀取的中位微秒。controlled-timing.csv 有兩組，欄位為字形、版本、結果、總工作、建立加精化、最小、中位及最大微秒。timing.py 平行編譯，但每次只執行一個版本。
+
+後續輪次局部封口已併入測試限定候選，page_budget.py 的 --pending 等模式不再另外注入。下節與封口前後對照有關的檔案為歷史紀錄。
 
 ## ADR-015 重現
 

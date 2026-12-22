@@ -130,17 +130,6 @@ if pruned:
         """
             + mark,
         )
-    mark = "let mut qs = cuts(f, self.r);"
-    section = embed(
-        section,
-        mark,
-        """
-        if self.passes > 1 && (3..=10).contains(&depth)
-            && self.skip_patch(f, first, end, last)? {return Ok(());}
-    """
-        + mark,
-    )
-    section += "\n" + Path(__file__).with_name("pending.rs").read_text(encoding="utf8")
     for name, file in reversed(list(zip(layers, files[:-1], strict=True))):
         outer = render if name == "stroke" else file.read_text(encoding="utf8")
         section = embed(outer, f"mod {name};", f"mod {name} {{\n" + section + "\n}")
