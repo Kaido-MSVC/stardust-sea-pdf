@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod buffers;
+pub mod candidate;
 pub mod content;
 pub mod document;
 mod filters;

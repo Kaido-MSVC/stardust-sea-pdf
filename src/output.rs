@@ -55,6 +55,21 @@ pub fn commit_docx(
             "輸出副檔名須為 .docx",
         ));
     }
+    commit(target, cancel, |file| {
+        crate::writer::write_docx(pages, size, file, cancel).map(drop)
+    })
+}
+
+/// 將 `write` 的輸出寫入同目錄暫存檔，完成後才提交。不覆寫既有目標。
+///
+/// # Errors
+///
+/// 取消、目標已存在、檔案系統不支援或寫入失敗。
+pub fn commit(
+    target: &Path,
+    cancel: &AtomicBool,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消"));
     }
@@ -63,7 +78,8 @@ pub fn commit_docx(
         .filter(|part| !part.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let (temp, file) = TempFile::create(parent)?;
-    let out = crate::writer::write_docx(pages, size, BufWriter::new(file), cancel)?;
+    let mut out = BufWriter::new(file);
+    write(&mut out)?;
     let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
     file.sync_all()?;
     drop(file);

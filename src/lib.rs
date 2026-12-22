@@ -7,5 +7,7 @@ pub mod fonts;
 pub mod layout;
 pub mod model;
 pub mod output;
+pub mod pages;
+pub mod png;
 pub mod raw_page;
 pub mod writer;

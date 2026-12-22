@@ -6,7 +6,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
-use crate::buffers::ManagedVec;
+use crate::buffers::{BufferPool, ManagedVec};
 use crate::content::{Interpreter, Scene};
 use crate::filters::Decoded;
 use crate::render::numeric::Trace;
@@ -195,6 +195,10 @@ impl<'a> PdfDocument<'a> {
 
     pub fn pages(&self) -> &[PageSpec] {
         &self.pages
+    }
+
+    pub(crate) fn pool(&self) -> Rc<BufferPool> {
+        self.resolver.pool()
     }
 
     /// 解譯頁面內容並保留繪製順序與來源證據。

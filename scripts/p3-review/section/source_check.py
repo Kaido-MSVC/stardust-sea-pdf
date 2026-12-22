@@ -80,7 +80,8 @@ EXTRA = r"""
 """
 
 
-def run(test, env, extra=EXTRA):
+def compile_test(exe, extra=EXTRA):
+    """把測試片段注入文件模組後編譯，不修改原始碼。"""
     doc = (src / "document.rs").read_text(encoding="utf8")
     marker = "    fn ordered_real_inputs()"
     assert doc.count(marker) == 1
@@ -92,15 +93,23 @@ def run(test, env, extra=EXTRA):
         .read_text(encoding="utf8")
         .replace("pub mod document;", "pub mod document {\n" + doc + "\n}")
     )
+    build(source, exe)
+
+
+def execute(exe, test, env):
+    return subprocess.check_output(  # noqa: S603
+        [exe, test, "--nocapture", "--test-threads=1"],
+        cwd=root,
+        timeout=120,
+        env={**os.environ, **env},
+    ).decode()
+
+
+def run(test, env, extra=EXTRA):
     with tempfile.TemporaryDirectory(dir=root / "target") as tmp:
         exe = Path(tmp) / "source.exe"
-        build(source, exe)
-        return subprocess.check_output(  # noqa: S603
-            [exe, test, "--nocapture", "--test-threads=1"],
-            cwd=root,
-            timeout=120,
-            env={**os.environ, **env},
-        ).decode()
+        compile_test(exe, extra)
+        return execute(exe, test, env)
 
 
 def times(m, n):

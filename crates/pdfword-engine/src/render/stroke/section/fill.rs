@@ -200,7 +200,7 @@ impl Trial<'_> {
     }
 
     /// 依未決像素更新需要計算的列。
-    fn choose_rows(&mut self) -> Result<()> {
+    pub(super) fn choose_rows(&mut self) -> Result<()> {
         self.wanted.truncate(0);
         let mut total = 0;
         self.meter.push(BUILD, &mut self.wanted, total, self.pool)?;

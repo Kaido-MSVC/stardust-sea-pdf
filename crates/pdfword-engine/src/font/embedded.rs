@@ -159,11 +159,8 @@ impl Embedded {
         };
         pen.check()?;
         #[cfg(test)]
-        if std::env::var_os("P3_HINT_TRACE").is_some() {
-            println!(
-                "glyph error={} lattice={} raw_cff={}",
-                pen.extra, pen.lattice, self.raw_cff
-            );
+        if let (Some(dir), Some((gid, ..))) = (std::env::var_os("P3_OUTLINE_DIR"), &info) {
+            self.export(std::path::Path::new(&dir), gid.to_u32(), &pen);
         }
         Ok(info.map(|(gid, units, advance)| {
             Rc::new(GlyphOutline {
@@ -175,6 +172,32 @@ impl Embedded {
                 segments: pen.path,
             })
         }))
+    }
+
+    /// 匯出字型程式與輪廓，供獨立核對字形。
+    #[cfg(test)]
+    fn export(&self, dir: &std::path::Path, gid: u32, pen: &Pen<'_>) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use std::io::Write;
+        let hash = |bytes: &[u8]| {
+            let mut state = DefaultHasher::new();
+            bytes.hash(&mut state);
+            state.finish()
+        };
+        let name = format!("{:016x}", hash(&self.data));
+        let program = dir.join(format!("{name}.ttf"));
+        if !program.exists() {
+            std::fs::write(program, &*self.data).expect("匯出字型");
+        }
+        let mut list = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join(format!("{name}.txt")))
+            .expect("匯出輪廓");
+        let path = format!("{:?}", &*pen.path);
+        let relies = self.relies_on_programs.get().copied().unwrap_or(false);
+        let id = hash(path.as_bytes());
+        writeln!(list, "{gid} {relies} {} {id:016x} {path}", pen.extra).expect("匯出輪廓");
     }
 
     /// 需要字型指令時共用同一個實例。建立失敗不留下部分結果。

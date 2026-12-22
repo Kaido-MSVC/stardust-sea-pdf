@@ -27,6 +27,22 @@ pub(crate) struct Settings {
     pub(crate) stroke_tolerance: f64,
 }
 
+impl Settings {
+    /// 正式限制，背景透明。
+    pub(crate) fn product([width, height]: [usize; 2]) -> Self {
+        Self {
+            width,
+            height,
+            background: [0; 4],
+            work: 1_000_000_000,
+            per_paint: 196_608,
+            edges: 4096,
+            levels: 128,
+            stroke_tolerance: 1. / 65536.,
+        }
+    }
+}
+
 pub(crate) struct Canvas {
     pixels: ManagedVec<[u8; 4]>,
     width: usize,
@@ -784,6 +800,14 @@ pub(crate) fn green_event(
         canvas.cost,
         started.elapsed().as_micros()
     );
+    if let Some(path) = std::env::var_os("P3_EVENT_OUTPUT") {
+        let name = format!("event-{index}-{}x{}.rgba", settings.width, settings.height);
+        std::fs::write(
+            std::path::Path::new(&path).join(name),
+            canvas.pixels.as_flattened(),
+        )
+        .expect("寫入");
+    }
 }
 
 pub(crate) fn render_scene(
@@ -813,7 +837,11 @@ fn run_page(
     #[cfg(test)] green_event: Option<usize>,
 ) -> std::result::Result<Canvas, Failure> {
     cancelled(cancel)?;
-    if settings.per_paint > 196_608
+    let cap = 196_608;
+    // 單事件診斷可用較大但仍有界的填色額度，正式整頁輸出不受影響。
+    #[cfg(test)]
+    let cap = if green_event.is_some() { 1 << 24 } else { cap };
+    if settings.per_paint > cap
         || settings.edges > 4096
         || settings.work > 1_000_000_000
         || !(settings.stroke_tolerance > 0. && settings.stroke_tolerance <= 1. / 65536.)
@@ -865,13 +893,26 @@ fn run_page(
         remaining,
     };
     for (index, event) in scene.events.iter().enumerate() {
+        #[cfg(test)]
+        let before = replay.canvas.cost.geometry;
+        #[cfg(test)]
+        if green_event == Some(index) {
+            println!("target event={index}");
+        }
         replay.event(index, event).map_err(|code| Failure {
             code,
             event: Some(index),
         })?;
         #[cfg(test)]
         if green_event == Some(index) {
+            println!("target geometry={}", replay.canvas.cost.geometry - before);
             break;
+        }
+        #[cfg(test)]
+        if green_event.is_some() && std::env::var_os("P3_EVENT_COSTS").is_some() {
+            let stroked = matches!(event, Event::Text(text) if text.mode == 2);
+            let spent = replay.canvas.cost.geometry - before;
+            println!("spent event={index} stroked={stroked} geometry={spent}");
         }
     }
     cancelled(cancel)?;

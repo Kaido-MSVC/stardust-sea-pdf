@@ -11,8 +11,22 @@ use std::sync::atomic::AtomicBool;
 use pdfword_engine::document::PdfDocument;
 use pdfword_engine::{Limits, MAX_INPUT_BYTES};
 
-const USAGE: &str =
-    "用法：pdfword-cli --inspect <PDF 路徑>\n      pdfword-cli --convert <PDF 路徑> <DOCX 路徑>";
+const USAGE: &str = "用法：pdfword-cli --inspect <PDF 路徑>\n      pdfword-cli --convert <PDF 路徑> <DOCX 路徑>\n      pdfword-cli --render-candidate <PDF 路徑> <既有資料夾>（驗收用，逐頁輸出 PNG）";
+
+/// 任何一頁未能輸出都以失敗結束。
+fn render_pages(input: &[u8], folder: &Path, cancel: &AtomicBool) -> ExitCode {
+    match pdfword::pages::render(input, folder, cancel, io::stdout().lock()) {
+        Ok(outcome) if outcome.failed == 0 => ExitCode::SUCCESS,
+        Ok(outcome) => {
+            eprintln!("{} 頁中有 {} 頁未輸出", outcome.pages, outcome.failed);
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -23,7 +37,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     if !((command == "--inspect" && output.is_none())
-        || (command == "--convert" && output.is_some()))
+        || ((command == "--convert" || command == "--render-candidate") && output.is_some()))
     {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -43,6 +57,9 @@ fn main() -> ExitCode {
 
     let cancel = AtomicBool::new(false);
     if let Some(output) = output {
+        if command == "--render-candidate" {
+            return render_pages(&input, Path::new(&output), &cancel);
+        }
         let result = pdfword::convert::prepare(&input, &cancel).and_then(|(pages, size)| {
             pdfword::output::commit_docx(Path::new(&output), &pages, size, &cancel)
                 .map_err(|error| format!("無法提交 DOCX（{}）", error.kind()))

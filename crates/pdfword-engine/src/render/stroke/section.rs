@@ -1008,6 +1008,10 @@ fn run(t: &mut Trial<'_>, segments: &[PathSegment], to_user: Affine, miter: I) -
         t.passes += 1;
         t.meter.ledger.current = 0;
         t.edges.truncate(0);
+        if t.passes > 1 {
+            // 已定案的列不再讀取面積，後續各輪略過。
+            t.choose_rows()?;
+        }
         #[cfg(test)]
         let (start, prior) = (Instant::now(), t.meter.ledger.lines);
         t.geometry(segments, to_user, miter)?;
