@@ -1,5 +1,13 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-22　ADR-013 單調列帶診斷
+
+[摘要及本機日誌雜湊](scripts/p3-review/section/release.txt)｜[獨立診斷](scripts/p3-review/section/README.md)
+
+- Windows x64 MSVC、Ubuntu 24.04.5 x86_64 均用 Rust 1.85.0，cargo test --workspace --all-features --release --locked --offline 各 52+110+38=200 通過，0 失敗，5 忽略。Windows 另執行忽略的實檔測試。Ubuntu 只跑工作區回歸。
+- 客體以既有無網路 QEMU 快照及唯讀離線 ISO 重建。輸入 tar SHA-256 為 79dde246df2c3c96cd290a023692ec111b63da23cb0094f63542f7c5aaa1f64b。核對 99 個工作區輸入檔，Cargo.lock 與本機相同。客體測試及退出狀態皆 0，正常關機。保留上次中斷的 sec13 紀錄，本輪為 target/sec14-win.log、target/sec14-ubuntu.log。
+- MSRV 工具鏈缺 rustfmt，改用已安裝的穩定版執行 cargo fmt --all -- --check 及全工作區 Clippy，所有目標與功能，locked、offline、-D warnings 通過。保留 vendor/jpeg-decoder 的既有 9 項相依警告。cargo audit --no-fetch 使用本機 1,673 筆通報檢查 22 個套件，未報告漏洞，未更新資料庫。Ruff E4、E7、E9、F、S 規則保留測試用 assert，未將掃描結果視為完整安全證明。
+
 ## 2026-12-21　ADR-012 外露邊界最小原型
 
 Windows MSVC 與 Ubuntu 24.04.5 x64 均使用 Rust 1.85.0、Edition 2024，執行 cargo test --workspace --all-features --release --locked --offline。兩端 Cargo.lock SHA-256 相同，為 7968aa697823a20587928db85fabb39dffe1b61407a4314d6ae3b254c544e4fe。[執行摘要](scripts/p3-review/exposed/regression.txt)｜[實檔與合成案例](scripts/p3-review/exposed/README.md)

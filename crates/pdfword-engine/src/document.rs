@@ -1250,6 +1250,11 @@ mod replay_tests {
                 (2048, 2048),
                 (4096, 4096),
             ] {
+                if let Ok(filter) = std::env::var("P3_SECTION_CASES") {
+                    if !filter.split(',').any(|key| key == format!("{file}-{w}")) {
+                        continue;
+                    }
+                }
                 let priority = file != 1 && w == 4096;
                 if (selection == "priority" && !priority) || (selection == "rest" && priority) {
                     continue;

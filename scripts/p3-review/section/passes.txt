@@ -1,0 +1,42 @@
+pass=1 edges=3175 pending=0 widest=5.1457e-5 work=196052
+section gid=41 dim=128x128 result=Ok(4) used=196072 phases=[16764, 9465, 100065, 42312, 14876, 12558, 32] max_edges=3175 folds=0 passes=1 peak=4484207 us=4356
+pass=1 edges=6247 pending=0 widest=5.1257e-5 work=397644
+section gid=41 dim=512x512 result=Ok(21) used=397792 phases=[33380, 18773, 208228, 83196, 29167, 24830, 218] max_edges=6247 folds=0 passes=1 peak=4942481 us=8780
+pass=1 edges=9831 pending=0 widest=4.1941e-5 work=650999
+section gid=41 dim=1191x1684 result=Ok(82) used=651761 phases=[57428, 29727, 344603, 132918, 46855, 39018, 1212] max_edges=9831 folds=0 passes=1 peak=11917022 us=12807
+pass=1 edges=12391 pending=0 widest=2.5583e-5 work=817347
+section gid=41 dim=2048x2048 result=Ok(145) used=818853 phases=[69612, 37512, 436462, 164976, 57745, 50104, 2442] max_edges=12391 folds=0 passes=1 peak=20672373 us=16575
+pass=1 edges=18535 pending=0 widest=3.4123e-5 work=1269403
+section gid=41 dim=4096x4096 result=Ok(425) used=1274342 phases=[120828, 56385, 672149, 250400, 88137, 78004, 8439] max_edges=18535 folds=0 passes=1 peak=72015224 us=29533
+pass=1 edges=142784 pending=1 widest=1.6389e-4 work=40358837
+pass=2 edges=44558 pending=0 widest=1.0624e-5 work=46349387
+section gid=1 dim=128x128 result=Ok(14) used=46349447 phases=[885487, 561786, 22398306, 13764798, 6516232, 2222738, 100] max_edges=142784 folds=31434 passes=2 peak=17158856 us=919662
+pass=1 edges=284653 pending=1 widest=9.0710e-5 work=81163114
+pass=2 edges=38006 pending=0 widest=3.6597e-6 work=86865785
+section gid=1 dim=512x512 result=Ok(96) used=86866356 phases=[1597981, 969580, 41994028, 25887625, 12306770, 4109325, 1047] max_edges=284653 folds=54415 passes=2 peak=33876204 us=1727690
+pass=1 edges=460394 pending=3 widest=7.6197e-5 work=131632596
+pass=2 edges=36540 pending=0 widest=6.1756e-6 work=135580233
+section gid=1 dim=1191x1684 result=Ok(506) used=135583617 phases=[2186046, 1498815, 65832111, 40393365, 19211314, 6454982, 6984] max_edges=460394 folds=83370 passes=2 peak=40890816 us=2656362
+pass=1 edges=568472 pending=1 widest=6.0190e-5 work=163088798
+pass=2 edges=8684 pending=0 widest=1.3321e-6 work=163920424
+section gid=1 dim=2048x2048 result=Ok(869) used=163927007 phases=[2983948, 1744535, 79627248, 48803442, 23255271, 7498500, 14063] max_edges=568472 folds=97164 passes=2 peak=81153176 us=3185911
+pass=1 edges=793347 pending=4 widest=1.0342e-4 work=228598379
+pass=2 edges=17394 pending=1 widest=1.8561e-6 work=229805274
+pass=3 edges=20529 pending=0 widest=1.1551e-7 work=231315015
+section gid=1 dim=4096x4096 result=Ok(1798) used=231335692 phases=[3890015, 2549712, 112738030, 68674436, 32682306, 10736044, 65149] max_edges=793347 folds=136100 passes=3 peak=131773008 us=4502261
+pass=1 edges=64885 pending=2 widest=1.1565e-4 work=11460500
+pass=2 edges=67075 pending=0 widest=1.2469e-5 work=20144097
+section gid=5290 dim=128x128 result=Ok(12) used=20144153 phases=[622846, 395424, 9788564, 5325689, 2402019, 1609515, 96] max_edges=67075 folds=8928 passes=2 peak=9185672 us=388552
+pass=1 edges=128448 pending=1 widest=8.9349e-5 work=22982590
+pass=2 edges=13514 pending=0 widest=3.4458e-6 work=23835144
+section gid=5290 dim=512x512 result=Ok(100) used=23835696 phases=[666602, 426424, 11520070, 6350752, 2894063, 1976817, 968] max_edges=128448 folds=8274 passes=2 peak=10173600 us=450073
+pass=1 edges=205954 pending=3 widest=7.8257e-5 work=37299783
+pass=2 edges=10588 pending=0 widest=3.0793e-6 work=37884580
+section gid=5290 dim=1191x1684 result=Ok(467) used=37887594 phases=[1082526, 653004, 18340771, 10045489, 4592007, 3167831, 5966] max_edges=205954 folds=12865 passes=2 peak=25044888 us=677742
+pass=1 edges=255547 pending=3 widest=6.1022e-5 work=46270499
+pass=2 edges=22222 pending=0 widest=1.7992e-6 work=47749789
+section gid=5290 dim=2048x2048 result=Ok(821) used=47755543 phases=[1324109, 838749, 23315154, 12608752, 5751268, 3905877, 11634] max_edges=255547 folds=15210 passes=2 peak=33837592 us=928057
+pass=1 edges=362623 pending=10 widest=5.4823e-5 work=66139725
+pass=2 edges=82255 pending=1 widest=2.5316e-6 work=73185968
+pass=3 edges=20988 pending=0 widest=1.1627e-7 work=74736809
+section gid=5290 dim=4096x4096 result=Ok(2417) used=74757782 phases=[2339364, 1420660, 36908137, 19285259, 8713286, 6035117, 55959] max_edges=362623 folds=23838 passes=3 peak=100124652 us=1417381

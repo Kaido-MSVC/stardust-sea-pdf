@@ -1,5 +1,6 @@
 //! 限測試的平端法向帶。只在已證明單射的參數片內使用 Green 公式。
 mod exposed;
+pub(crate) mod section;
 use super::super::{Text, abs, composition, inverse};
 use super::{
     AtomicBool, BufferPool, EDGES, Error, I, ManagedVec, Matrix, Polynomial, Rc, Result, Vector,

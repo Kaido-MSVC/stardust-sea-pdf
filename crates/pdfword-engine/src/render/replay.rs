@@ -237,13 +237,94 @@ impl Replay<'_> {
     }
 
     #[cfg(test)]
-    fn check_green(&self, event: &Event, text: &crate::content::Text, budget: usize) -> Result<()> {
+    fn record_section(
+        &self,
+        text: &crate::content::Text,
+        mask: &clip::Mask,
+        tag: &str,
+    ) -> Result<()> {
+        use std::io::Write;
+        let Some(folder) = std::env::var_os("P3_SECTION_OUT") else {
+            return Ok(());
+        };
+        let gid = text.outline.as_ref().ok_or(Error::Unsupported)?.gid;
+        let path = std::path::PathBuf::from(folder)
+            .join(format!("{gid}-{}-{tag}.txt", self.settings.width));
+        let mut file = std::io::BufWriter::new(
+            std::fs::File::create_new(path).map_err(|_| Error::Unsupported)?,
+        );
+        writeln!(
+            file,
+            "{:?} {:?} {} {:?} {}",
+            text.blend_mode, text.fill, text.fill_alpha, text.stroke, text.stroke_alpha
+        )
+        .map_err(|_| Error::Unsupported)?;
+        let mut reads = 0;
+        for run in mask.runs.iter() {
+            cancelled(self.cancel)?;
+            let row = run.y * self.settings.width;
+            for x in run.start..run.end {
+                let [r, g, b, a] = self.canvas.pixels[row + x];
+                writeln!(file, "{x} {} {} {r} {g} {b} {a}", run.y, run.alpha)
+                    .map_err(|_| Error::Unsupported)?;
+                reads += 1;
+            }
+        }
+        println!("audit tag={tag} reads={reads} runs={}", mask.runs.len());
+        file.flush().map_err(|_| Error::Unsupported)
+    }
+
+    #[cfg(test)]
+    fn section_event(&self, event: &Event) -> bool {
+        self.green_event.is_some_and(|id| {
+            self.scene
+                .events
+                .get(id)
+                .is_some_and(|e| std::ptr::eq(e, event))
+        }) && std::env::var_os("P3_SECTION").is_some()
+    }
+
+    #[cfg(test)]
+    fn check_green(
+        &mut self,
+        event: &Event,
+        text: &crate::content::Text,
+        budget: usize,
+    ) -> Result<()> {
         if self.green_event.is_some_and(|id| {
             self.scene
                 .events
                 .get(id)
                 .is_some_and(|e| std::ptr::eq(e, event))
         }) {
+            if std::env::var_os("P3_SECTION").is_some() {
+                let before = self.canvas.cost.blended + self.canvas.cost.runs;
+                if let Ok((mask, used)) = stroke::scene::offset_probe::green::section::diagnose(
+                    text,
+                    self.map,
+                    [self.settings.width, self.settings.height],
+                    self.pool,
+                    self.cancel,
+                ) {
+                    if used > budget {
+                        self.pay(used - budget)?;
+                        self.canvas.cost.geometry += used - budget;
+                    } else {
+                        self.settle(budget - used)?;
+                    }
+                    self.record_section(text, &mask, "sb")?;
+                    self.color(&mask, text.stroke, text.stroke_alpha, text.blend_mode)?;
+                    self.record_section(text, &mask, "sa")?;
+                    println!(
+                        "diag_event fill={} stroke={used} geometry={} stroke_apply={} g_left={}",
+                        self.settings.per_paint - budget,
+                        self.settings.per_paint - budget + used,
+                        self.canvas.cost.blended + self.canvas.cost.runs - before,
+                        self.remaining
+                    );
+                }
+                return Err(Error::Unsupported);
+            }
             stroke::scene::offset_probe::green::measure(
                 text,
                 self.map,
@@ -320,7 +401,18 @@ impl Replay<'_> {
                     )?;
                     budget = mask.left;
                     self.settle(budget)?;
+                    #[cfg(test)]
+                    let before = self.remaining;
+                    #[cfg(test)]
+                    if self.section_event(event) {
+                        self.record_section(text, &mask, "fb")?;
+                    }
                     self.color(&mask, text.fill, text.fill_alpha, text.blend_mode)?;
+                    #[cfg(test)]
+                    if self.section_event(event) {
+                        self.record_section(text, &mask, "fa")?;
+                        println!("fill_apply={}", before - self.remaining);
+                    }
                 }
                 if matches!(text.mode, 1 | 2 | 5 | 6) {
                     budget = self.reserve(budget)?;
@@ -581,14 +673,29 @@ pub(crate) fn green_event(
     cancel: &AtomicBool,
 ) {
     let (target, text) = glyph_target(scene, index, settings, pool, cancel).expect("字形");
-    stroke::scene::offset_probe::green::measure(
-        text,
-        target.map,
-        [settings.width, settings.height],
-        settings.per_paint,
-        pool,
-        cancel,
-    );
+    if let Ok(mode) = std::env::var("P3_SECTION") {
+        if mode == "standalone" {
+            let result = stroke::scene::offset_probe::green::section::diagnose(
+                text,
+                target.map,
+                [settings.width, settings.height],
+                pool,
+                cancel,
+            );
+            println!("standalone={:?}", result.map(|(_, used)| used));
+            return;
+        }
+        assert_eq!(mode, "event");
+    } else {
+        stroke::scene::offset_probe::green::measure(
+            text,
+            target.map,
+            [settings.width, settings.height],
+            settings.per_paint,
+            pool,
+            cancel,
+        );
+    }
     let failure = run_page(scene, settings, pool, cancel, Some(index))
         .err()
         .expect("原型不可交付");

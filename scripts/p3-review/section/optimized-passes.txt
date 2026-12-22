@@ -1,0 +1,36 @@
+pass=1 edges=4967 pending=0 widest=2.7605e-5 work=258770
+section gid=41 dim=1191x1684 result=Ok(82) used=259532 phases=[29780, 15135, 100527, 79002, 23906, 9970, 1212] max_edges=4967 folds=0 passes=1 peak=11917022 us=7597
+pass=1 edges=314755 pending=2 widest=4.3498e-5 work=62459872
+pass=2 edges=15914 pending=0 widest=2.5200e-6 work=63609786
+section gid=1 dim=1191x1684 result=Ok(506) used=63613170 phases=[1597889, 999817, 16408241, 31056185, 13334316, 209738, 6984] max_edges=314755 folds=64099 passes=2 peak=42995256 us=1017446
+pass=1 edges=118497 pending=0 widest=3.6648e-5 work=14049044
+section gid=5290 dim=1191x1684 result=Ok(467) used=14052058 phases=[569107, 356784, 3882930, 6415652, 2641633, 181462, 4490] max_edges=118497 folds=10294 passes=1 peak=19299008 us=250128
+pass=1 edges=1639 pending=0 widest=2.9203e-5 work=87276
+section gid=41 dim=128x128 result=Ok(4) used=87296 phases=[8572, 4857, 36518, 26098, 7933, 3286, 32] max_edges=1639 folds=0 passes=1 peak=4484207 us=3041
+pass=1 edges=3175 pending=0 widest=2.7221e-5 work=163930
+section gid=41 dim=512x512 result=Ok(21) used=164078 phases=[16996, 9557, 65835, 50133, 15064, 6275, 218] max_edges=3175 folds=0 passes=1 peak=4942481 us=4768
+pass=1 edges=6247 pending=0 widest=1.5849e-5 work=322326
+section gid=41 dim=2048x2048 result=Ok(145) used=323832 phases=[36844, 19080, 124600, 98291, 29424, 13151, 2442] max_edges=6247 folds=0 passes=1 peak=20672373 us=9372
+pass=1 edges=9319 pending=0 widest=2.1459e-5 work=499224
+section gid=41 dim=4096x4096 result=Ok(425) used=504163 phases=[67580, 28737, 184469, 148636, 44671, 21631, 8439] max_edges=9319 folds=0 passes=1 peak=71077264 us=14872
+pass=1 edges=96266 pending=0 widest=7.3392e-5 work=19479103
+section gid=1 dim=128x128 result=Ok(14) used=19479163 phases=[441352, 288199, 5216109, 9429448, 4015182, 88793, 80] max_edges=96266 folds=18554 passes=1 peak=10523736 us=319641
+pass=1 edges=190401 pending=0 widest=5.0099e-5 work=38266094
+section gid=1 dim=512x512 result=Ok(96) used=38266665 phases=[875762, 571615, 10109581, 18656509, 7917744, 134645, 809] max_edges=190401 folds=37073 passes=1 peak=20520724 us=612545
+pass=1 edges=378567 pending=0 widest=3.8712e-5 work=75744850
+section gid=1 dim=2048x2048 result=Ok(869) used=75751433 phases=[1756517, 1141576, 19829633, 37059755, 15722017, 231612, 10323] max_edges=378567 folds=74117 passes=1 peak=54352816 us=1226035
+pass=1 edges=540575 pending=2 widest=4.7216e-5 work=109245273
+pass=2 edges=3555 pending=1 widest=9.3447e-7 work=109478359
+pass=3 edges=8675 pending=0 widest=5.8100e-8 work=109974414
+section gid=1 dim=4096x4096 result=Ok(1798) used=109995091 phases=[2906009, 1714109, 28874010, 53428861, 22628584, 378369, 65149] max_edges=540575 folds=106240 passes=3 peak=132424488 us=1780902
+pass=1 edges=37190 pending=1 widest=5.6897e-5 work=4452085
+pass=2 edges=20515 pending=0 widest=5.3050e-6 work=6336891
+section gid=5290 dim=128x128 result=Ok(12) used=6336947 phases=[277631, 172671, 1823655, 2815557, 1146976, 100361, 96] max_edges=37190 folds=4624 passes=2 peak=5430392 us=120343
+pass=1 edges=72668 pending=1 widest=4.3942e-5 work=8635584
+pass=2 edges=7666 pending=0 widest=1.3322e-6 work=9004128
+section gid=5290 dim=512x512 result=Ok(100) used=9004680 phases=[426546, 241538, 2527577, 4021840, 1653085, 133126, 968] max_edges=72668 folds=6659 passes=2 peak=10458880 us=164909
+pass=1 edges=143588 pending=0 widest=3.3338e-5 work=17019605
+section gid=5290 dim=2048x2048 result=Ok(821) used=17025359 phases=[798934, 433157, 4648694, 7725556, 3192211, 218113, 8694] max_edges=143588 folds=12215 passes=1 peak=34338232 us=311688
+pass=1 edges=198971 pending=7 widest=3.1528e-5 work=23488037
+pass=2 edges=20369 pending=0 widest=1.7060e-6 work=24721371
+section gid=5290 dim=4096x4096 result=Ok(2417) used=24742344 phases=[1119645, 672483, 6856279, 11130988, 4561683, 356969, 44297] max_edges=198971 folds=16605 passes=2 peak=87111972 us=456415
