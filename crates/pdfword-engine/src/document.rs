@@ -1460,6 +1460,8 @@ mod replay_tests {
 
     #[test]
     fn blank_report_is_structured_and_bounded() {
+        use std::fmt::Write as _;
+
         use crate::content::{BlankEncoding, BlankReport};
         let win = external_font(SPACE_ENCODING, SPACE_WIDTHS, SPACE_DESCRIPTOR);
         let mac = external_font(
@@ -1492,7 +1494,6 @@ mod replay_tests {
         );
 
         // 種類超過上限時停止列出，次數仍完整。
-        use std::fmt::Write as _;
         let kinds = BlankReport::MAX_RECORDS + 3;
         let (mut content, mut names) = (String::from("BT "), String::from("/Font << "));
         let mut fonts = Vec::new();
@@ -2046,13 +2047,7 @@ mod replay_tests {
                 let result = replay::page_with_failure(&scene, settings(w, h), &pool, &cancel).map(
                     |canvas| {
                         assert_eq!(canvas.substitutions, scene.blank_substitutions().total);
-                        println!(
-                            "charges file={file} page={page} events={} substitutions={} total={} {:?}",
-                            scene.events.len(),
-                            canvas.substitutions,
-                            canvas.cost.total(),
-                            canvas.cost
-                        );
+                        print_charges(file, page, &scene, &canvas);
                         let mut bytes = 0;
                         let mut artifact = std::env::var_os("P3_PRODUCT_OUTPUT").map(|dir| {
                             std::fs::File::create_new(
@@ -2132,13 +2127,7 @@ mod replay_tests {
                         match result {
                             Ok(canvas) => {
                                 assert_eq!(canvas.substitutions, scene.blank_substitutions().total);
-                                println!(
-                                    "charges file={file} page={page} events={} substitutions={} total={} {:?}",
-                                    scene.events.len(),
-                                    canvas.substitutions,
-                                    canvas.cost.total(),
-                                    canvas.cost
-                                );
+                                print_charges(file, page, &scene, &canvas);
                                 let mut artifact = output.as_ref().map(|dir| {
                                     std::fs::OpenOptions::new()
                                         .create_new(true)
@@ -2196,6 +2185,21 @@ mod replay_tests {
         println!(
             "real_files={} pages={pages} scenes={scenes} complete={complete}",
             inputs.len()
+        );
+    }
+
+    fn print_charges(
+        file: usize,
+        page: usize,
+        scene: &crate::content::Scene,
+        canvas: &replay::Canvas,
+    ) {
+        println!(
+            "charges file={file} page={page} events={} substitutions={} total={} {:?}",
+            scene.events.len(),
+            canvas.substitutions,
+            canvas.cost.total(),
+            canvas.cost
         );
     }
 

@@ -532,24 +532,31 @@ impl Trial<'_> {
                 }
                 bottom = boundary;
             }
-            for i in 0..row.hits.len() {
-                self.meter.pay(AREA, 1)?;
-                self.flush(&mut row, i, top)?;
-            }
-            self.meter.pay(AREA, w)?;
-            let mut sum = I::ZERO;
-            for i in (0..w).rev() {
-                let index = self.grid.id(self.grid.lo[0] + i, y);
-                sum = sum.add(row.diff[i]);
-                self.grid.area[index] = sum.add(row.sum[i]).add(I {
-                    lo: -row.error,
-                    hi: row.error,
-                });
-                row.diff[i] = I::ZERO;
-                row.sum[i] = I::ZERO;
-            }
-            row.error = 0.;
+            self.settle(&mut row, y, top)?;
         }
+        Ok(())
+    }
+
+    /// 結算一列：交付未積分的邊，再由右至左累加差分。
+    fn settle(&mut self, row: &mut Row, y: usize, top: f64) -> Result<()> {
+        let w = self.grid.width();
+        for i in 0..row.hits.len() {
+            self.meter.pay(AREA, 1)?;
+            self.flush(row, i, top)?;
+        }
+        self.meter.pay(AREA, w)?;
+        let mut sum = I::ZERO;
+        for i in (0..w).rev() {
+            let index = self.grid.id(self.grid.lo[0] + i, y);
+            sum = sum.add(row.diff[i]);
+            self.grid.area[index] = sum.add(row.sum[i]).add(I {
+                lo: -row.error,
+                hi: row.error,
+            });
+            row.diff[i] = I::ZERO;
+            row.sum[i] = I::ZERO;
+        }
+        row.error = 0.;
         Ok(())
     }
 }

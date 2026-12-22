@@ -9,7 +9,7 @@ use super::{
     Result, Vector, Work, dot, path, push,
 };
 use crate::render::coverage::Rational as Q;
-use crate::render::stroke::section::algebra::{Polynomial, add, mul, scale, sub};
+use crate::render::stroke::section::algebra::{Polynomial, add, mul, sub};
 
 pub(crate) mod green;
 pub(crate) mod tree;
