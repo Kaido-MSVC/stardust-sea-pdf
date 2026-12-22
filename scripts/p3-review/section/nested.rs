@@ -10,7 +10,7 @@ fn adr012_nested_and_unsupported() {
             meter,
             grid,
             pool: &pool,
-            map: ID,
+            map: Affine::new(ID).unwrap(),
             r: 0.25,
             det: I::ONE,
             edges: ManagedVec::new(&pool),
@@ -19,7 +19,7 @@ fn adr012_nested_and_unsupported() {
             folds: 0,
             passes: 1,
         };
-        trial.geometry(paths, ID, limit)?;
+        trial.geometry(paths, Affine::new(ID).unwrap(), limit)?;
         trial.scan()?;
         assert_eq!(trial.finish()?, 0);
         let mask = trial.grid.bytes.to_vec();

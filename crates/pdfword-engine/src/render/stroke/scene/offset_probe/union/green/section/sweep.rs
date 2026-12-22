@@ -89,6 +89,10 @@ struct Row {
     sum: ManagedVec<I>,
     diff: ManagedVec<I>,
     error: f64,
+    // 退場最小堆只存活動槽號。整批重排後重新建立。
+    expiry: ManagedVec<usize>,
+    valid: bool,
+    watch: ManagedVec<usize>,
 }
 
 fn ramp(a: I, b: I) -> I {
@@ -219,17 +223,144 @@ impl Trial<'_> {
         Ok(true)
     }
 
+    fn expiry_down(&mut self, row: &mut Row, mut i: usize) -> Result<()> {
+        let ends = |slot: usize| self.edges[row.hits[slot].id].end[1];
+        let heap = &mut row.expiry;
+        let root = heap[i];
+        while i < heap.len() / 2 {
+            self.meter.pay(CUT, 2)?;
+            let mut child = i * 2 + 1;
+            if child + 1 < heap.len() && ends(heap[child + 1]) < ends(heap[child]) {
+                child += 1;
+            }
+            if ends(root) <= ends(heap[child]) {
+                break;
+            }
+            self.meter.pay(CUT, 1)?;
+            heap[i] = heap[child];
+            i = child;
+        }
+        self.meter.pay(CUT, 1)?;
+        heap[i] = root;
+        Ok(())
+    }
+
+    fn schedule(&mut self, row: &mut Row) -> Result<()> {
+        row.expiry.truncate(0);
+        if row.valid {
+            for i in 0..row.hits.len() {
+                self.meter.push(CUT, &mut row.expiry, i, self.pool)?;
+            }
+            for i in (0..row.hits.len() / 2).rev() {
+                self.expiry_down(row, i)?;
+            }
+        }
+        Ok(())
+    }
+
+    // 只有單一退場、單一進場且權重相等時，才可保留整列的覆蓋轉換。
+    #[expect(clippy::float_cmp, reason = "只接受完全相同的弦端點")]
+    fn continue_edge(
+        &mut self,
+        row: &mut Row,
+        next: usize,
+        y: f64,
+        top: f64,
+    ) -> Result<Option<f64>> {
+        if !row.valid || row.expiry.is_empty() || next >= self.edges.len() {
+            return Ok(None);
+        }
+        self.meter.pay(CUT, 2)?;
+        let i = row.expiry[0];
+        let old = self.edges[row.hits[i].id];
+        let edge = self.edges[next];
+        if old.end[1] != y || old.end != edge.start || old.weight != edge.weight {
+            return Ok(None);
+        }
+        let mut later = self
+            .edges
+            .get(next + 1)
+            .map_or(top, |e| e.start[1].min(top));
+        if later <= y {
+            return Ok(None);
+        }
+        for &child in row.expiry.iter().skip(1).take(2) {
+            self.meter.pay(CUT, 1)?;
+            later = later.min(self.edges[row.hits[child].id].end[1]);
+            if later <= y {
+                return Ok(None);
+            }
+        }
+        later = later.min(edge.end[1]);
+        let mut gap = 0.;
+        for &j in row.watch.iter() {
+            self.meter.pay(CUT, 2)?;
+            if j == i || j == i + 1 {
+                return Ok(None);
+            }
+            let a = self.edges[row.hits[j - 1].id];
+            let b = self.edges[row.hits[j].id];
+            let d = (a.x(y).hi - b.x(y).lo).max(a.x(later).hi - b.x(later).lo);
+            if d > 0. {
+                gap = up(gap + up(d));
+                if gap > 1e-8 {
+                    return Ok(None);
+                }
+            }
+        }
+        // 舊證明已包含共同頂點，只須檢查新共同區間的另一端。
+        for (l, r) in [
+            (i.checked_sub(1), false),
+            ((i + 1 < row.hits.len()).then_some(i + 1), true),
+        ] {
+            if let Some(j) = l {
+                self.meter.pay(CUT, 1)?;
+                let other = self.edges[row.hits[j].id];
+                let end = edge.end[1].min(other.end[1]);
+                let (a, b) = if r { (edge, other) } else { (other, edge) };
+                if a.start[0].max(a.end[0]) > b.start[0].min(b.end[0]) {
+                    self.meter.pay(CUT, 1)?;
+                    if a.x(end).hi > b.x(end).lo {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        self.meter.pay(UNION, 1)?;
+        if gap > 0. {
+            let count = f64::from(u32::try_from(row.hits.len()).map_err(|_| Error::Limit)?);
+            let h = I::at(later).sub(I::at(y));
+            row.error = up(row.error + I::at(gap).mul(h).mul(I::at(2. * count)).hi);
+        }
+        let role = row.hits[i].open.map(|(_, right)| (y, right));
+        self.flush(row, i, y)?;
+        row.hits[i].open = role;
+        row.hits[i].id = next;
+        row.hits[i].certified = i.checked_sub(1).map(|j| row.hits[j].id);
+        if i + 1 < row.hits.len() {
+            row.hits[i + 1].certified = Some(next);
+        }
+        self.expiry_down(row, 0)?;
+        Ok(Some(later))
+    }
+
     fn advance(&mut self, row: &mut Row, old_len: usize, y: f64, top: f64) -> Result<()> {
         if !self.stable(row, old_len, y, top)? {
+            row.valid = false;
             for i in 0..row.hits.len() {
                 self.meter.pay(UNION, 1)?;
                 self.flush(row, i, y)?;
             }
             return self.slab(row, y, top, 0);
         }
+        row.watch.truncate(0);
+        row.valid = true;
         let mut count = 0_i32;
         for i in 0..row.hits.len() {
             self.meter.pay(UNION, 1)?;
+            if i > 0 && row.hits[i].certified != Some(row.hits[i - 1].id) {
+                self.meter.push(CUT, &mut row.watch, i, self.pool)?;
+            }
             let old = count;
             count += self.edges[row.hits[i].id].weight;
             let side = ((old == 0) != (count == 0)).then_some(count == 0);
@@ -319,12 +450,17 @@ impl Trial<'_> {
     }
 
     pub(super) fn scan(&mut self) -> Result<()> {
+        let start = std::time::Instant::now();
         self.sort()?;
+        self.meter.ledger.sort_us += start.elapsed().as_micros();
         let mut row = Row {
             hits: ManagedVec::new(self.pool),
             sum: ManagedVec::new(self.pool),
             diff: ManagedVec::new(self.pool),
             error: 0.,
+            expiry: ManagedVec::new(self.pool),
+            valid: false,
+            watch: ManagedVec::new(self.pool),
         };
         let w = self.grid.width();
         self.meter.pay(AREA, w * 2)?;
@@ -334,7 +470,13 @@ impl Trial<'_> {
         for y in self.grid.lo[1]..self.grid.hi[1] {
             let mut bottom = coord(y)?.lo;
             let top = bottom + 1.;
+            row.valid = false;
             while bottom < top {
+                if let Some(boundary) = self.continue_edge(&mut row, next, bottom, top)? {
+                    bottom = boundary;
+                    next += 1;
+                    continue;
+                }
                 self.meter.pay(CUT, 1)?;
                 let mut boundary = top;
                 let mut n = 0;
@@ -381,6 +523,9 @@ impl Trial<'_> {
                     return Err(Error::InvalidGeometry);
                 }
                 self.advance(&mut row, n, bottom, boundary)?;
+                if boundary < top {
+                    self.schedule(&mut row)?;
+                }
                 bottom = boundary;
             }
             for i in 0..row.hits.len() {
@@ -408,6 +553,42 @@ impl Trial<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn continuation_stops_at_next_expiry() {
+        use super::super::{Affine, AtomicBool, BufferPool, Grid, ID, Meter};
+        let pool = BufferPool::new(256 << 20);
+        let cancel = AtomicBool::new(false);
+        let mut meter = Meter::new(&cancel);
+        let grid = Grid::new(&pool, &mut meter, [0, 0], [1, 1]).unwrap();
+        let mut t = Trial {
+            meter,
+            grid,
+            pool: &pool,
+            map: Affine::new(ID).unwrap(),
+            r: 0.25,
+            det: I::ONE,
+            edges: ManagedVec::new(&pool),
+            tol: 1e-5,
+            max_edges: 0,
+            folds: 0,
+            passes: 1,
+        };
+        for (x, lo, hi, w) in [
+            (0.125, 0., 0.25, -1),
+            (0.875, 0., 0.75, 1),
+            (0.125, 0.25, 1., -1),
+            (0.875, 0.75, 1., 1),
+        ] {
+            t.line([I::at(x), I::at(lo)], [I::at(x), I::at(hi)], w, 0., 0.)
+                .unwrap();
+        }
+        t.scan().unwrap();
+        assert_eq!(t.finish().unwrap(), 0);
+        assert_eq!(t.grid.bytes[0], 191);
+        drop(t);
+        assert_eq!(pool.usage().live, 0);
+    }
+
     #[test]
     fn tiny_height_and_clipped_ramp() {
         let step = f64::from_bits(1);

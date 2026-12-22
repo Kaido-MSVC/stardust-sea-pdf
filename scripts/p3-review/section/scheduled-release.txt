@@ -1,0 +1,26 @@
+Rust 1.85.0 • cargo test --workspace --all-features --release --locked --offline
+win log sha256 d7ea284f16ed44eee6b5ba145dfbbd47a343b7985c345b7817b429f2926a993a
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 112 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.75s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+ubuntu log sha256 6dc61fcdb7e09879faee933e1848dce1c2f53b41afb3b851f49adbbc072c685e
+Ubuntu 24.04.5 LTS
+rustc 1.85.0 (4d91de4e4 2025-02-17)
+P3_PROBE_START=ren
+7968aa697823a20587928db85fabb39dffe1b61407a4314d6ae3b254c544e4fe  /opt/ren/Cargo.lock
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 112 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 5.77s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+P3_PROBE_RESULT=ren:0
+P3_PROBE_EXIT=0
+[ 1103.153347] reboot: Power down
+Ubuntu input.tar (100 workspace files verified) sha256 d6e71a2b96727fbe7cb2b9aa97385df6d4164447b7935b5412ca75896ef2a74d
+event 75/75 SHA-256 match ADR-013
+standalone 15/15 SHA-256 match ADR-013
+timed 75/75 SHA-256 match ADR-013

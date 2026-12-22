@@ -1,4 +1,4 @@
-//! ADR-013。只有測試可用的法向截面診斷。每片按 Jacobian 定向後才求聯集。
+//! ADR-014。只有測試可用的法向截面診斷。每片按 Jacobian 定向後才求聯集。
 #![expect(
     clippy::many_single_char_names,
     reason = "沿用參數曲線與區間運算的數學記號"
@@ -6,13 +6,14 @@
 use super::super::{Cubic, path, scale};
 use super::{
     AtomicBool, BufferPool, Error, I, ManagedVec, Matrix, Polynomial, Rc, Result, Text, UNIT,
-    Vector, abs, add, composition, coord, cross, dot, halves, hull, inverse, linear, mul, quantize,
-    span, sub, up,
+    Vector, abs, add, coord, cross, dot, hull, mul, quantize, span, sub, up,
 };
 use crate::content::PathSegment;
 use crate::render::{clip::Mask, scan::Run};
 use std::time::{Duration, Instant};
 
+mod affine;
+use affine::{Affine, linear, transform};
 mod sweep;
 const CAP: usize = 800_000_000;
 const MAX_EDGES: usize = 1_500_000;
@@ -26,7 +27,29 @@ const UNION: usize = 4;
 const AREA: usize = 5;
 const OUTPUT: usize = 6;
 
+#[derive(Default)]
+struct Ledger {
+    lines: usize,
+    max_lines: usize,
+    largest_path: usize,
+    paths: usize,
+    start_line: usize,
+    moved: usize,
+    sort_us: u128,
+    build_us: u128,
+    scan_us: u128,
+}
+
+impl Ledger {
+    fn close_path(&mut self) {
+        self.paths += 1;
+        self.largest_path = self.largest_path.max(self.lines - self.start_line);
+        self.start_line = self.lines;
+    }
+}
+
 struct Meter<'a> {
+    ledger: Ledger,
     start: Instant,
     cancel: &'a AtomicBool,
     left: usize,
@@ -35,6 +58,7 @@ struct Meter<'a> {
 impl<'a> Meter<'a> {
     fn new(cancel: &'a AtomicBool) -> Self {
         Self {
+            ledger: Ledger::default(),
             start: Instant::now(),
             cancel,
             left: CAP,
@@ -119,7 +143,7 @@ impl Source {
             (v, a, I::ONE)
         };
         let sq = dot(d, d);
-        if sq.lo < 1e-60 || sq.hi > 1e30 {
+        if sq.lo < 1e-24 || sq.hi > 1e30 {
             return None;
         }
         let speed = I {
@@ -153,10 +177,6 @@ impl Frame {
     fn jac(self, s: I) -> I {
         self.l.sub(self.k.mul(s))
     }
-}
-fn transform(map: Matrix, p: Vector) -> Vector {
-    let [.., x, y] = map.0;
-    add(linear(map, p), [I::at(x), I::at(y)])
 }
 fn center(i: I) -> f64 {
     i.lo + (i.hi - i.lo) * 0.5
@@ -221,7 +241,7 @@ impl Grid {
 struct Trial<'a> {
     meter: Meter<'a>,
     pool: &'a Rc<BufferPool>,
-    map: Matrix,
+    map: Affine,
     r: f64,
     det: I,
     edges: ManagedVec<Edge>,
@@ -261,6 +281,7 @@ impl Trial<'_> {
         error: f64,
     ) -> Result<()> {
         self.meter.pay(BUILD, 1)?;
+        self.meter.ledger.lines += 1;
         let mut start = a.map(center);
         let mut end = b.map(center);
         let delta = extent(sub(b, a));
@@ -282,6 +303,9 @@ impl Trial<'_> {
         if start[1] < end[1] {
             if self.edges.len() >= MAX_EDGES {
                 return Err(Error::Limit);
+            }
+            if self.edges.len() == self.edges.capacity() {
+                self.meter.ledger.moved += self.edges.len();
             }
             self.meter.push(
                 BUILD,
@@ -319,11 +343,18 @@ fn cuts(f: Frame, r: f64) -> [I; 2] {
         if k.hi <= 0. || f.l.lo >= I::at(r).mul(k).hi {
             return I::at(r * sign);
         }
+        if k.hi < 1e-100 {
+            return if sign > 0. {
+                I { lo: 0., hi: r }
+            } else {
+                I { lo: -r, hi: 0. }
+            };
+        }
         let lo = I::at(f.l.lo.max(0.))
             .div_positive(I::at(k.hi))
             .lo
             .clamp(0., r);
-        let hi = if k.lo <= 0. {
+        let hi = if k.lo < 1e-100 {
             r
         } else {
             f.l.div_positive(I::at(k.lo)).hi.clamp(0., r)
@@ -351,7 +382,7 @@ impl Trial<'_> {
         t: I,
         f: Frame,
         h: I,
-        tracks: [(f64, i32); 4],
+        tracks: [([f64; 2], i32); 4],
     ) -> Result<(f64, f64)> {
         let mut dev = 0_f64;
         let mut area = 0_f64;
@@ -371,20 +402,31 @@ impl Trial<'_> {
             .div_positive(sq.mul(f.speed))
             .sub(I::at(3.).mul(f.k).mul(dot(f.d, acc)).div_positive(sq));
         let h2 = h.mul(h);
-        for (s, _) in tracks {
-            let jac = f.jac(I::at(s));
-            let velocity = linear(self.map, mul(f.d, jac));
-            let second = linear(
-                self.map,
-                add(mul(acc, jac), mul(f.d, dl.sub(I::at(s).mul(dk)))),
-            );
+        let mut prior = None;
+        for (ends, _) in tracks {
+            if prior == Some(ends.map(f64::to_bits)) {
+                continue;
+            }
+            prior = Some(ends.map(f64::to_bits));
+            let s = hull(I::at(ends[0]), I::at(ends[1]));
+            let jac = f.jac(s);
+            let mut velocity = mul(f.d, jac.mul(h));
+            let mut second = mul(add(mul(acc, jac), mul(f.d, dl.sub(s.mul(dk)))), h2);
+            // 以單位區間為參數，線性移動的截點另有 Δs N 與 2h Δs N′。
+            if ends[0].to_bits() != ends[1].to_bits() {
+                let ds = I::at(ends[1]).sub(I::at(ends[0]));
+                velocity = add(velocity, mul(f.n, ds));
+                second = sub(second, mul(f.d, h.mul(ds).mul(f.k).mul(I::at(2.))));
+            }
+            let velocity = linear(self.map, velocity);
+            let second = linear(self.map, second);
             let curvature = extent(second);
             let swept = abs(cross(second, velocity));
             if !curvature.is_finite() || !swept.is_finite() {
                 return Err(Error::Unsupported);
             }
-            dev = dev.max(h2.mul(I::at(curvature)).mul(I::at(0.125)).hi);
-            area = area.max(h2.mul(h).mul(I::at(swept)).div_positive(I::at(12.)).hi);
+            dev = dev.max(I::at(curvature).mul(I::at(0.125)).hi);
+            area = area.max(I::at(swept).div_positive(I::at(12.)).hi);
         }
         Ok((dev, area))
     }
@@ -397,21 +439,36 @@ impl Trial<'_> {
             depth,
         } = *seg;
         let h = I::at(t.hi).sub(I::at(t.lo));
+        let mut parts = 2_u32;
         if let Some(f) = src.frame(t) {
-            let qs = cuts(f, self.r);
-            let q = qs.map(center);
+            let mut qs = cuts(f, self.r);
+            let mut q = qs.map(center);
+            let mut left = q;
+            if qs.iter().any(|&x| width(x) > 0.) {
+                self.meter.pay(REFINE, 2)?;
+                left = cuts(first, self.r).map(center);
+                q = cuts(end, self.r).map(center);
+                for i in 0..2 {
+                    qs[i] = hull(qs[i], hull(I::at(left[i]), I::at(q[i])));
+                }
+            }
             let wrong = fold_error(f, qs, h, self.det);
-            let tracks = rails(self.r, q);
+            let tracks = [
+                ([-self.r; 2], -1),
+                ([left[0], q[0]], 2),
+                ([left[1], q[1]], -2),
+                ([self.r; 2], 1),
+            ];
             let (dev, area) = self.chord_bounds(src, t, f, h, tracks)?;
             let step = extent(linear(self.map, f.d));
             let goal = self.tol;
             if dev <= goal && wrong <= goal * (h.hi * step + 1e-6) {
                 self.meter.pay(BUILD, 4)?;
                 for i in 0..2 {
-                    if last[i].to_bits() != q[i].to_bits() {
+                    if last[i].to_bits() != left[i].to_bits() {
                         self.line(
                             transform(self.map, first.point(last[i])),
-                            transform(self.map, first.point(q[i])),
+                            transform(self.map, first.point(left[i])),
                             if i == 0 { 2 } else { -2 },
                             0.,
                             0.,
@@ -427,14 +484,14 @@ impl Trial<'_> {
                 while i < 4 {
                     let (s, mut w) = tracks[i];
                     i += 1;
-                    while i < 4 && tracks[i].0.to_bits() == s.to_bits() {
+                    while i < 4 && tracks[i].0.map(f64::to_bits) == s.map(f64::to_bits) {
                         w += tracks[i].1;
                         i += 1;
                     }
                     if w != 0 {
                         self.line(
-                            transform(self.map, first.point(s)),
-                            transform(self.map, end.point(s)),
+                            transform(self.map, first.point(s[0])),
+                            transform(self.map, end.point(s[1])),
                             w,
                             dev,
                             area,
@@ -443,30 +500,65 @@ impl Trial<'_> {
                 }
                 return Ok(());
             }
+            // 估計值只選擇分割數，每一子段仍須獨立通過所有區間檢查。
+            let ratio = (dev / goal).max(wrong / (goal * (h.hi * step + 1e-6)));
+            if ratio > 4. && ratio <= 64. && depth <= 21 {
+                for n in 3..=8 {
+                    self.meter.pay(REFINE, 1)?;
+                    if ratio <= f64::from(n * n) {
+                        parts = n;
+                        break;
+                    }
+                }
+            }
         }
         if depth == 24 {
             return Err(Error::Limit);
         }
-        let [l, r] = halves(t);
-        let mid = src.frame(I::at(l.hi)).ok_or(Error::Unsupported)?;
-        self.branch(
-            src,
-            &Segment {
-                t: l,
-                ends: [first, mid],
-                depth: depth + 1,
-            },
-            last,
-        )?;
-        self.branch(
-            src,
-            &Segment {
-                t: r,
-                ends: [mid, end],
-                depth: depth + 1,
-            },
-            last,
-        )
+        self.partition(src, seg, last, parts)
+    }
+
+    fn partition(
+        &mut self,
+        src: Source,
+        seg: &Segment,
+        last: &mut [f64; 2],
+        parts: u32,
+    ) -> Result<()> {
+        let depth = seg.depth
+            + if parts == 2 {
+                1
+            } else if parts <= 4 {
+                2
+            } else {
+                3
+            };
+        let mut first = seg.ends[0];
+        let mut lo = seg.t.lo;
+        for i in 1..=parts {
+            self.meter.pay(REFINE, 1)?;
+            let (hi, end) = if i == parts {
+                (seg.t.hi, seg.ends[1])
+            } else {
+                let split = seg.t.lo + (seg.t.hi - seg.t.lo) * f64::from(i) / f64::from(parts);
+                if split <= lo || split >= seg.t.hi {
+                    return Err(Error::Limit);
+                }
+                (split, src.frame(I::at(split)).ok_or(Error::Unsupported)?)
+            };
+            self.branch(
+                src,
+                &Segment {
+                    t: I { lo, hi },
+                    ends: [first, end],
+                    depth,
+                },
+                last,
+            )?;
+            first = end;
+            lo = hi;
+        }
+        Ok(())
     }
 
     fn band(&mut self, src: Source) -> Result<[Frame; 2]> {
@@ -502,11 +594,11 @@ impl Trial<'_> {
         Ok([a, b])
     }
 
-    fn join(&mut self, p: [f64; 2], before: Frame, after: Frame, limit: f64) -> Result<()> {
+    fn join(&mut self, p: Vector, before: Frame, after: Frame, limit: f64) -> Result<()> {
         self.meter.pay(BUILD, 1)?;
         let turn = cross(before.n, after.n);
         let cosine = dot(before.n, after.n);
-        let p = p.map(I::at);
+
         if turn.lo <= 0. && turn.hi >= 0. {
             if cosine.lo <= 0. {
                 return Err(Error::Unsupported);
@@ -555,14 +647,14 @@ impl Trial<'_> {
     }
 
     #[expect(clippy::float_cmp, reason = "來源路徑與常值曲段只比較精確端點")]
-    fn geometry(&mut self, segments: &[PathSegment], user: Matrix, miter: f64) -> Result<()> {
+    fn geometry(&mut self, segments: &[PathSegment], user: Affine, miter: f64) -> Result<()> {
         let mut start = None;
         let mut prev = None;
         let mut prior = 0;
-        let mut previous = None;
+        let mut previous: Option<[f64; 2]> = None;
         self.meter.pay(BUILD, segments.len())?;
-        path(segments, user, |index, kind, points| {
-            self.meter.pay(BUILD, 1 + index - prior)?;
+        path(segments, ID, |index, kind, points| {
+            self.meter.pay(BUILD, 9 + index - prior)?;
             if points
                 .iter()
                 .flatten()
@@ -579,16 +671,24 @@ impl Trial<'_> {
                     if previous != Some(p) {
                         return Err(Error::Unsupported);
                     }
-                    self.join(p, prev.take().ok_or(Error::Unsupported)?, first, miter)?;
+                    self.join(
+                        transform(user, p.map(I::at)),
+                        prev.take().ok_or(Error::Unsupported)?,
+                        first,
+                        miter,
+                    )?;
+                    self.meter.ledger.close_path();
                 }
             }
             if points.iter().all(|p| *p == points[0]) {
                 return Ok(());
             }
-            let src = Source::from(points, kind).ok_or(Error::Unsupported)?;
+            let src = Source::from(points, kind)
+                .ok_or(Error::Unsupported)?
+                .mapped(user);
             let mut needed = self.passes <= 1;
             if !needed {
-                let bbox = bounds(points, self.map, self.r);
+                let bbox = bounds(points, user, self.map, self.r);
                 let [xs, ys] = [0, 1].map(|k| span(bbox[k], self.grid.hi[k]));
                 'check: for y in ys.start.max(self.grid.lo[1])..ys.end {
                     self.meter.pay(REFINE, 1)?;
@@ -611,7 +711,7 @@ impl Trial<'_> {
                 ]
             };
             if let Some(last) = prev {
-                self.join(points[0], last, a, miter)?;
+                self.join(transform(user, points[0].map(I::at)), last, a, miter)?;
             } else {
                 start = Some((points[0], a));
             }
@@ -623,7 +723,13 @@ impl Trial<'_> {
             if previous != Some(p) {
                 return Err(Error::Unsupported);
             }
-            self.join(p, prev.ok_or(Error::Unsupported)?, first, miter)?;
+            self.join(
+                transform(user, p.map(I::at)),
+                prev.ok_or(Error::Unsupported)?,
+                first,
+                miter,
+            )?;
+            self.meter.ledger.close_path();
         }
         Ok(())
     }
@@ -706,11 +812,12 @@ impl Trial<'_> {
     }
 }
 
-fn bounds(points: Cubic, map: Matrix, r: f64) -> Vector {
+fn bounds(points: Cubic, user: Affine, map: Affine, r: f64) -> Vector {
+    let points = points.map(|p| transform(user, p.map(I::at)));
     let p = std::array::from_fn(|k| {
         points
             .iter()
-            .fold(I::at(points[0][k]), |a, b| hull(a, I::at(b[k])))
+            .fold(points[0][k], |a, b| hull(a, b[k]))
             .add(I { lo: -r, hi: r })
     });
     transform(map, p)
@@ -721,6 +828,7 @@ fn check_clip(text: &Text, map: Matrix, ink: Option<Vector>) -> Result<()> {
         if map.0[1] != 0. || map.0[2] != 0. {
             return Err(Error::Unsupported);
         }
+        let map = Affine::new(map)?;
         let first = transform(map, [x, y].map(I::at));
         let last = transform(map, [u, v].map(I::at));
         for (k, z) in ink.ok_or(Error::Unsupported)?.into_iter().enumerate() {
@@ -738,6 +846,42 @@ fn check_clip(text: &Text, map: Matrix, ink: Option<Vector>) -> Result<()> {
     Ok(())
 }
 
+fn run(t: &mut Trial<'_>, segments: &[PathSegment], to_user: Affine, miter: f64) -> Result<Mask> {
+    for _ in 0..7 {
+        t.passes += 1;
+        t.edges.truncate(0);
+        let start = Instant::now();
+        let prior = t.meter.ledger.lines;
+        t.geometry(segments, to_user, miter)?;
+        t.meter.ledger.build_us += start.elapsed().as_micros();
+        t.meter.ledger.max_lines = t.meter.ledger.max_lines.max(t.meter.ledger.lines - prior);
+        t.max_edges = t.max_edges.max(t.edges.len());
+        let start = Instant::now();
+        let scanned = t.scan();
+        t.meter.ledger.scan_us += start.elapsed().as_micros();
+        scanned?;
+        if t.finish()? == 0 {
+            return t.mask();
+        }
+        t.tol /= 8.;
+    }
+    Err(Error::Unsupported)
+}
+fn report(t: &Trial<'_>, segments: &[PathSegment]) {
+    let ledger = &t.meter.ledger;
+    println!(
+        "ledger segments={} paths={} lines={} peak_lines={} path_lines={} edge_moves={} build_us={} sort_us={} sweep_us={}",
+        segments.len(),
+        ledger.paths,
+        ledger.lines,
+        ledger.max_lines,
+        ledger.largest_path,
+        ledger.moved,
+        ledger.build_us,
+        ledger.sort_us,
+        ledger.scan_us - ledger.sort_us
+    );
+}
 pub(crate) fn diagnose(
     text: &Text,
     map: Matrix,
@@ -756,12 +900,12 @@ pub(crate) fn diagnose(
         return Err(Error::Unsupported);
     }
     let mut meter = Meter::new(cancel);
-    meter.pay(BUILD, 4 + glyph.segments().len())?;
+    meter.pay(BUILD, 32 + glyph.segments().len())?;
     let r = style.width * 0.5;
-    let to_user = composition(inverse(style.ctm)?, text.glyph_transform)?;
-    let device = composition(map, style.ctm)?;
-    let [a, b, c, d, ..] = device.0.map(I::at);
-    let det = I::at(abs(a.mul(d).sub(b.mul(c))));
+    let ctm = Affine::new(style.ctm)?;
+    let to_user = ctm.inverse()?.compose(Affine::new(text.glyph_transform)?)?;
+    let device = Affine::new(map)?.compose(ctm)?;
+    let det = I::at(abs(device.determinant()?));
     let mut lo = dims;
     let mut hi = [0, 0];
     if r < f64::MIN_POSITIVE
@@ -769,14 +913,16 @@ pub(crate) fn diagnose(
         || r > 1e7
         || !style.miter.is_finite()
         || !(1.0..=1e4).contains(&style.miter)
-        || device.0.iter().any(|x| !x.is_finite() || x.abs() > 1e7)
     {
         return Err(Error::InvalidGeometry);
     }
     let mut ink = None;
-    path(glyph.segments(), to_user, |_, _, p| {
-        meter.pay(BUILD, 1)?;
-        let bbox = bounds(p, device, up(r * style.miter.max(2.)));
+    path(glyph.segments(), ID, |_, _, p| {
+        meter.pay(BUILD, 5)?;
+        if p.iter().flatten().any(|x| x.abs() > 1e7) {
+            return Err(Error::Unsupported);
+        }
+        let bbox = bounds(p, to_user, device, up(r * style.miter.max(2.)));
         for k in 0..2 {
             let range = span(bbox[k], dims[k]);
             lo[k] = lo[k].min(range.start);
@@ -804,22 +950,12 @@ pub(crate) fn diagnose(
     };
     println!(
         "pen miter={} join={} radius={r:?} device={:?}",
-        style.miter, style.join, device.0
+        style.miter,
+        style.join,
+        device.0.map(center)
     );
-    let result = (|| {
-        for _ in 0..7 {
-            t.passes += 1;
-            t.edges.truncate(0);
-            t.geometry(glyph.segments(), to_user, style.miter)?;
-            t.max_edges = t.max_edges.max(t.edges.len());
-            t.scan()?;
-            if t.finish()? == 0 {
-                return t.mask();
-            }
-            t.tol /= 8.;
-        }
-        Err(Error::Unsupported)
-    })();
+    let result = run(&mut t, glyph.segments(), to_user, style.miter);
+    report(&t, glyph.segments());
     let used = CAP - t.meter.left;
     if used != t.meter.counts.iter().sum::<usize>() {
         return Err(Error::InvalidGeometry);
@@ -878,7 +1014,7 @@ mod tests {
             meter,
             grid,
             pool: &pool,
-            map,
+            map: Affine::new(map).unwrap(),
             r,
             det,
             edges: ManagedVec::new(&pool),

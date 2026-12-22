@@ -1,0 +1,15 @@
+41-1191.a8 finite ordered positive-divisor identical
+41-128.a8 finite ordered positive-divisor identical
+41-512.a8 finite ordered positive-divisor identical
+41-2048.a8 finite ordered positive-divisor identical
+41-4096.a8 finite ordered positive-divisor identical
+1-1191.a8 finite ordered positive-divisor identical
+1-128.a8 finite ordered positive-divisor identical
+1-512.a8 finite ordered positive-divisor identical
+1-2048.a8 finite ordered positive-divisor identical
+1-4096.a8 finite ordered positive-divisor identical
+5290-1191.a8 finite ordered positive-divisor identical
+5290-128.a8 finite ordered positive-divisor identical
+5290-512.a8 finite ordered positive-divisor identical
+5290-2048.a8 finite ordered positive-divisor identical
+5290-4096.a8 finite ordered positive-divisor identical

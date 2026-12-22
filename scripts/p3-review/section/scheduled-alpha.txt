@@ -1,0 +1,6 @@
+Normal gid=41 distinct=83 overlap=60 exact=143
+Normal gid=1 distinct=547 overlap=396 exact=943
+Normal gid=5290 distinct=528 overlap=436 exact=964
+Multiply gid=41 distinct=83 overlap=60 exact=143
+Multiply gid=1 distinct=547 overlap=396 exact=943
+Multiply gid=5290 distinct=528 overlap=436 exact=964

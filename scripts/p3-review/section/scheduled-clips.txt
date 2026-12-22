@@ -1,0 +1,7 @@
+running 1 test
+pass=1 edges=9 pending=0 widest=4.6213e-14 work=4639
+pass=1 edges=15 pending=0 widest=1.2448e-13 work=4971
+pass=1 edges=27 pending=0 widest=1.0140e-13 work=6329
+test render::stroke::scene::offset_probe::union::green::section::clip_layers::layered_intersection ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 117 filtered out; finished in 0.00s

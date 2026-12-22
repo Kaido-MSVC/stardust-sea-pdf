@@ -1,10 +1,12 @@
 """將 ADR-012 反例加入暫時的測試模組，保留工作區原始碼。"""
+
 from pathlib import Path
 import subprocess
 import tempfile
 from probe_build import build, root, src
 
 case = Path(__file__).with_name("nested.rs").read_text(encoding="utf8")
+case += "\n" + Path(__file__).with_name("special.rs").read_text(encoding="utf8")
 layers = ["render", "stroke", "scene", "offset_probe", "union", "green", "section"]
 files = [src / "lib.rs", src / "render/mod.rs"]
 path = src / "render"
@@ -20,8 +22,16 @@ with tempfile.TemporaryDirectory(dir=root / "target") as work:
     exe = Path(work) / "nested.exe"
     build(source, exe)
     log = subprocess.check_output(  # noqa: S603
-        [exe, "adr012_nested_and_unsupported", "--nocapture"], cwd=root, timeout=30
+        [
+            exe,
+            "adr012_nested_and_unsupported",
+            "section::special::",
+            "--nocapture",
+            "--test-threads=1",
+        ],
+        cwd=root,
+        timeout=30,
     )
-    if b"1 passed; 0 failed" not in log:
+    if b"4 passed; 0 failed" not in log:
         raise RuntimeError("反例未執行")
     print(log.decode().replace("\r", ""), end="")

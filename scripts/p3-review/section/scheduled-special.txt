@@ -1,0 +1,18 @@
+running 4 tests
+test render::stroke::scene::offset_probe::union::green::section::adr012_nested_and_unsupported ... pass=1 edges=28 pending=0 widest=3.6075e-12 work=5663
+pass=1 edges=26 pending=0 widest=3.5831e-12 work=5581
+pass=1 edges=52 pending=0 widest=3.6075e-12 work=7413
+pass=1 edges=52 pending=0 widest=3.6075e-12 work=7399
+ok
+test render::stroke::scene::offset_probe::union::green::section::special::line_dash_union ... pass=1 edges=33 pending=0 widest=2.7434e-13 work=4036
+pass=1 edges=36 pending=0 widest=3.5649e-13 work=5588
+ok
+test render::stroke::scene::offset_probe::union::green::section::special::non_dyadic_cusp ... pass=1 edges=9798 pending=0 widest=3.3307e-15 work=247103
+ok
+test render::stroke::scene::offset_probe::union::green::section::special::open_caps_and_device_hairline ... pass=1 edges=5 pending=0 widest=9.6534e-14 work=2557
+pass=1 edges=521 pending=0 widest=7.4501e-6 work=30115
+pass=1 edges=11 pending=0 widest=1.4157e-13 work=3112
+pass=1 edges=5 pending=0 widest=4.1056e-13 work=3052
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 117 filtered out; finished in 0.02s

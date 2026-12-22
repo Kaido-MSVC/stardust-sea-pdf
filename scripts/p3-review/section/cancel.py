@@ -11,7 +11,7 @@ case = """
     #[test]
     fn section_cancel_latency() {
         let data=std::fs::read(&ordered_real_inputs()[3]).unwrap();
-        for delay in [5,50,250,700,1100] {
+        for delay in [5,50,150,275,400] {
             let cancel=AtomicBool::new(false);
             let mut doc=PdfDocument::open(&data, Limits::default(), &cancel).unwrap();
             let pool=doc.resolver.pool();

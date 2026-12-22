@@ -1,5 +1,13 @@
 # P3-0 建置與執行矩陣
 
+## 2026-12-22　[ADR-014](ADR-014.md)　活動集合與幾何展開，P3-3 NO-GO
+
+[回歸與輸入雜湊](scripts/p3-review/section/scheduled-release.txt)｜[診斷重現](scripts/p3-review/section/README.md)
+
+Windows x64 MSVC 及 Ubuntu 24.04.5 x86_64 均以 Rust 1.85.0 執行 cargo test --workspace --all-features --release --locked --offline。各 52+112+38=202 通過、0 失敗、5 忽略。Ubuntu 離線 QEMU 客體核對 100 份工作區輸入，退出 0，正常關機。Windows 另跑忽略的實檔診斷。原始紀錄保留於 target/sec15-win.log 與 target/sec15-ubuntu.log。
+
+穩定版 fmt、全工作區全目標全功能 Clippy（locked、offline、-D warnings）通過，保留 vendor/jpeg-decoder 既有警告。本機 cargo audit --no-fetch 檢查 22 個套件、1,673 筆通報，未報告漏洞。Ruff E4、E7、E9、F、S 排除測試 assert。一般防禦性檢視涵蓋扣款、退場失效、容量與取消。未驗證配置器最壞延遲。
+
 ## 2026-12-22　ADR-013 單調列帶診斷
 
 [摘要及本機日誌雜湊](scripts/p3-review/section/release.txt)｜[獨立診斷](scripts/p3-review/section/README.md)

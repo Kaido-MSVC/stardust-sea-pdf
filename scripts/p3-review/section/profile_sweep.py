@@ -29,6 +29,13 @@ for name in layers[1:]:
     files.append(path.with_suffix(".rs"))
 source = files[-1].read_text(encoding="utf8")
 marks = {
+    "continuations": "let role = row.hits[i].open.map(|(_, right)| (y, right));",
+    "heap_shifts": "heap[i] = heap[child];",
+    "heap_writes": "heap[i] = root;",
+    "heap_rebuild_slots": "self.meter.push(CUT, &mut row.expiry, i, self.pool)?;",
+    "heap_children": "later = later.min(self.edges[row.hits[child].id].end[1]);",
+    "watch_checks": "if j == i || j == i + 1 {",
+    "continuation_pairs": "let other = self.edges[row.hits[j].id];",
     "radix_moves": "scratch[*index] = e;",
     "active_visits": "let end = self.edges[hit.id].end[1];",
     "active_moves": "row.hits[n] = hit;",
@@ -79,7 +86,7 @@ with tempfile.TemporaryDirectory(dir=root / "target") as work:
     ).decode()
     costs = {
         (r["gid"], r["w"]): r["S"]
-        for r in csv.DictReader((folder / "optimized.csv").read_text().splitlines())
+        for r in csv.DictReader((folder / "scheduled.csv").read_text().splitlines())
     }
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["gid", "w", *marks, "reused"])

@@ -1,5 +1,17 @@
 # Stardust Sea PDF P3 圖形與渲染驗收
 
+## 2026-12-22　[ADR-014](ADR-014.md)　活動集合與幾何展開，P3-3 NO-GO
+
+| 驗收項目 | 證據與結論 |
+|---|---|
+| 五尺寸三字形 | [成本](scripts/p3-review/section/scheduled.csv)與[參考](scripts/p3-review/section/scheduled-check.txt)均完成。遮罩與事件各 15/15，44,326 格相符，9,959 格非零 |
+| 退場、折返、尖點、端帽、髮絲、虛線、分層裁切及異色合成 | [限定條件](scripts/p3-review/section/BOUNDS.md)下通過。Normal、Multiply 共 4,100 次更新。未證一般曲線虛線、任意裁切來源及所有半階 |
+| 原始 PDF 十進位 | [九次合成 PDF 測試](scripts/p3-review/section/scheduled-decimals.txt)重現三種 127 被捨入成 128 的案例。一般證明不成立 |
+| 正式配額 | [必要條件](scripts/p3-review/section/scheduled-ledger.csv)已排除全部 15 筆。取消五點均釋放記憶體，最長觀測 451 μs。未達 ADR-010 全面驗收 |
+| 回歸 | [兩平台](P3-BUILD-MATRIX.md)各 202 通過。正式渲染未變，沿用六份 PDF 的 Scene 10/10、128² 與 1191×1684 各 6/10，未重跑整頁 |
+
+未完成獨立整頁像素真值、可見內容及 T09 五輪交錯量測。
+
 ## 2026-12-22　單調列帶截面聯集
 
 **P3-3 NO-GO。** [決策與成本](ADR-013.md)｜[推導](scripts/p3-review/section/PROOF.md)｜[重現](scripts/p3-review/section/README.md)

@@ -1,0 +1,29 @@
+running 1 test
+pen miter=10 join=0 radius=0.3 device=[6.8805189170886045, 0.0, 0.0, -4.865245043022818, 0.0, 4096.0]
+ledger segments=285 paths=0 lines=1974 peak_lines=0 path_lines=0 edge_moves=2044 build_us=0 sort_us=0 sweep_us=0
+section gid=1 dim=4096x4096 result=Err(Cancelled) used=78562 phases=[70462, 8100, 0, 0, 0, 0, 0] max_edges=1969 folds=219 passes=1 peak=1872464 us=5223
+standalone=Err(Cancelled)
+delay_ms=5 return_us=116 live=0
+pen miter=10 join=0 radius=0.3 device=[6.8805189170886045, 0.0, 0.0, -4.865245043022818, 0.0, 4096.0]
+ledger segments=285 paths=1 lines=21772 peak_lines=0 path_lines=18749 edge_moves=32764 build_us=0 sort_us=0 sweep_us=0
+section gid=1 dim=4096x4096 result=Err(Cancelled) used=266440 phases=[171401, 95039, 0, 0, 0, 0, 0] max_edges=21754 folds=4686 passes=1 peak=3715664 us=50581
+standalone=Err(Cancelled)
+delay_ms=50 return_us=141 live=0
+pen miter=10 join=0 radius=0.3 device=[6.8805189170886045, 0.0, 0.0, -4.865245043022818, 0.0, 4096.0]
+ledger segments=285 paths=2 lines=64253 peak_lines=0 path_lines=31942 edge_moves=65532 build_us=0 sort_us=0 sweep_us=0
+section gid=1 dim=4096x4096 result=Err(Cancelled) used=636851 phases=[353023, 283828, 0, 0, 0, 0, 0] max_edges=64210 folds=15196 passes=1 peak=5681744 us=150296
+standalone=Err(Cancelled)
+delay_ms=150 return_us=304 live=0
+pen miter=10 join=0 radius=0.3 device=[6.8805189170886045, 0.0, 0.0, -4.865245043022818, 0.0, 4096.0]
+ledger segments=285 paths=6 lines=119496 peak_lines=0 path_lines=31942 edge_moves=131068 build_us=0 sort_us=0 sweep_us=0
+section gid=1 dim=4096x4096 result=Err(Cancelled) used=1141480 phases=[614040, 527440, 0, 0, 0, 0, 0] max_edges=119405 folds=27888 passes=1 peak=9613904 us=275682
+standalone=Err(Cancelled)
+delay_ms=275 return_us=315 live=0
+pen miter=10 join=0 radius=0.3 device=[6.8805189170886045, 0.0, 0.0, -4.865245043022818, 0.0, 4096.0]
+ledger segments=285 paths=8 lines=173769 peak_lines=0 path_lines=31942 edge_moves=262140 build_us=0 sort_us=0 sweep_us=0
+section gid=1 dim=4096x4096 result=Err(Cancelled) used=1704003 phases=[936791, 767212, 0, 0, 0, 0, 0] max_edges=173639 folds=40545 passes=1 peak=17478224 us=400253
+standalone=Err(Cancelled)
+delay_ms=400 return_us=451 live=0
+test document::replay_tests::section_cancel_latency ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 117 filtered out; finished in 0.91s

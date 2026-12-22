@@ -1,4 +1,6 @@
-# ADR-013 重現與資料字典
+# ADR-014 重現與資料字典
+
+[ADR-014](../../../ADR-014.md) 的檔名以 scheduled 開頭。[數學範圍](BOUNDS.md) 列出探針前提。下方舊資料說明保留 ADR-013 的歷史基準。
 
 在專案根目錄使用 PowerShell 7、Rust 1.85.0、Python 3。使用 [既有 ADR-010 中心線匯出](../adr010/README.md) 的本機目錄。原始 PDF、ink.txt、逐格資料、編譯產物和完整主控台紀錄留在本機。請在可信工作樹內執行，勿開啟 Python 最佳化或關閉 assert。
 
@@ -45,7 +47,21 @@ foreach ($probe in 'interval_check','profile_sweep','cancel') {
     python -B "$dir/$probe.py" "$run/standalone"
     if ($LASTEXITCODE) { throw $probe }
 }
+python -B "$dir/ledger.py" "$run/cost.csv" "$run/standalone.log" "$run/event.log" > "$run/ledger.csv"
+if ($LASTEXITCODE) { throw '子配額未對帳' }
+rustc +1.85.0 --edition 2024 --test -O "$dir/reference.rs" -o "$run/reference-tests.exe"
+if ($LASTEXITCODE) { throw '參考器測試編譯失敗' }
+& "$run/reference-tests.exe"
+if ($LASTEXITCODE) { throw '半階測試失敗' }
+python -B "$dir/alpha.py" "$run/event"
+if ($LASTEXITCODE) { throw '異色合成失敗' }
+foreach ($probe in 'clip_layers','decimals') {
+    python -B "$dir/$probe.py"
+    if ($LASTEXITCODE) { throw $probe }
+}
 ~~~
+
+scheduled-ledger.csv 中 lines 累計所有輪次，peak_lines 是單輪最大值，path_lines 是單一子路徑單輪最大值。outline_floor 和 scratch_floor 是必要條件，tier_preview 只試算有列出資料的候選限制。scheduled-timing.csv 在 Ubuntu 關機後單獨重放 event，沿用相同參數和獨立遮罩。build_us、sort_us、sweep_us 為事件內部分階段耗時，並未涵蓋所有操作。scheduled-decimals.txt 成功重現資訊遺失即通過反例測試。
 
 - cost.csv、passes.txt、stroke.txt、fill.txt 保留暫停時的證據。optimized.csv、optimized-passes.txt、check.txt 是改版結果。兩次重放皆需成功，實際費用加總與各輪進度需相同。時間為微秒，峰值為位元組，時間與峰值不參與正確性比較。G_left 是重放到目標事件後的餘額。
 - roots.txt 是已匯出中心線的有理數根表。資料列的上下界分子共用分母 16,777,216。正式尺寸沿用 ADR-010 以同一批使用者座標及獨立裝置矩陣產生的參考。
