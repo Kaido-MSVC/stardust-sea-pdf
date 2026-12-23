@@ -35,4 +35,4 @@ python -B scripts/p3-review/green/check.py $run
 
 ## 實檔重疊及工作見證
 
-沿用 [ADR-010 的 bands 輸出](../adr010/README.md)。本輪重讀三個 4096² 的 ink.txt 並以 [bounds.txt](../adr010/bounds.txt) 逐檔驗 SHA-256。重現命令為 python -B scripts/p3-review/oracle/green_pairs.py "$run/bands"。見 [pairs.txt](pairs.txt) 與 [數學限制](../../../ADR-011.md)。舊來源檔與新探針分開使用，未把實檔見證當成實檔完整真值。
+沿用 [ADR-010 的 bands 輸出](../adr010/README.md)。本輪重讀三個 4096² 的 ink.txt 並以 [bounds.txt](../adr010/bounds.txt) 逐檔驗 SHA-256。重現命令為 python -B scripts/p3-review/oracle/green_pairs.py "$run/bands"。見 [pairs.txt](pairs.txt) 與 [數學限制](../../../docs/adr/ADR-011.md)。舊來源檔與新探針分開使用，未把實檔見證當成實檔完整真值。

@@ -58,7 +58,7 @@ python -B "$dir/verify.py" --witness "$run/prefix" "$run/prefix/standalone" "$ru
 
 page_budget.py 用 Rust 測試執行檔讀取實檔，未修改專案程式。無參數時試算原先失敗的四頁各兩尺寸，--pending 只試算正式尺寸三個阻擋案例，--empty 只試算檔案 2 已知零段輪廓。--matrix 核對新增封口的兩種重放共 90 個輸出。--timing 單獨執行 event，使用 pruned 的 standalone.log 與 timing 的 event.log 對帳。--witness 僅截取事件 0 至 13，避開稍後相同 GID 的輸出檔名衝突，保留事件 13 的前景及背景。填色與獨立描邊以 ink.txt 的固定雜湊驗證輸入。各模式使用新的空目錄，禁止把診斷畫布列入正式整頁通過數。
 
-[ADR-014](../../../ADR-014.md) 的檔名以 scheduled 開頭。[數學範圍](BOUNDS.md) 列出探針前提。下方舊資料說明保留 ADR-013 的歷史基準。
+[ADR-014](../../../docs/adr/ADR-014.md) 的檔名以 scheduled 開頭。[數學範圍](BOUNDS.md) 列出探針前提。下方舊資料說明保留 ADR-013 的歷史基準。
 
 在專案根目錄使用 PowerShell 7、Rust 1.85.0、Python 3。使用 [既有 ADR-010 中心線匯出](../adr010/README.md) 的本機目錄。原始 PDF、ink.txt、逐格資料、編譯產物和完整主控台紀錄留在本機。請在可信工作樹內執行，勿開啟 Python 最佳化或關閉 assert。
 

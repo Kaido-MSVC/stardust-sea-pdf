@@ -40,6 +40,6 @@ foreach ($i in 1,2,3,5) {
 }
 ~~~
 
-fill_region.py 只用於外框內沒有其他可見墨色的黑色不透明填色。該程式檢查每格 RGBA，包括透明格。band_bound.py 使用同一事件不隨解析度變動的使用者空間曲段。傳第二參數時以正式尺寸矩陣替換第一行，並檢查半徑。未傳時使用 4096² 映射。見 [bounds.txt](bounds.txt) 和[證明限制](../../../P3-ARCHITECTURE-REVIEW.md)。檔 2 與檔 1 的 4096² 曲段檔 SHA-256 和正式尺寸矩陣相同，保留一份證明。輸出的 work_min 是理論下界，不是實際允許扣款。
+fill_region.py 只用於外框內沒有其他可見墨色的黑色不透明填色。該程式檢查每格 RGBA，包括透明格。band_bound.py 使用同一事件不隨解析度變動的使用者空間曲段。傳第二參數時以正式尺寸矩陣替換第一行，並檢查半徑。未傳時使用 4096² 映射。見 [bounds.txt](bounds.txt) 和[證明限制](../../../docs/history/P3-ARCHITECTURE-REVIEW.md)。檔 2 與檔 1 的 4096² 曲段檔 SHA-256 和正式尺寸矩陣相同，保留一份證明。輸出的 work_min 是理論下界，不是實際允許扣款。
 
-Rust 版本微型原型與命令另見 [版本評估](../../../RUST-EVALUATION.md)。
+Rust 版本微型原型與命令另見 [版本評估](../../../docs/history/RUST-EVALUATION.md)。
