@@ -110,6 +110,34 @@ pub(crate) fn with_value<'a, T>(
     apply(resolver, direct.as_deref().unwrap_or(value))
 }
 
+/// 讀取字典的欄位，先解開間接的純量與陣列元素。
+pub(crate) fn lookup<T>(
+    resolver: &mut Resolver<'_>,
+    dict: &Dict,
+    key: &[u8],
+    parse: impl FnOnce(&Value) -> Result<T>,
+) -> Result<Option<T>> {
+    let Some(value) = field(dict, key) else {
+        return Ok(None);
+    };
+    let direct = resolver.settled(value)?;
+    match direct.as_deref().unwrap_or(value) {
+        Value::Null => Ok(None),
+        value => parse(value).map(Some),
+    }
+}
+
+/// 名稱欄位，可為間接參照。
+pub(crate) fn name(
+    resolver: &mut Resolver<'_>,
+    dict: &Dict,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    lookup(resolver, dict, key, |value| {
+        value.name().map(<[u8]>::to_vec)
+    })
+}
+
 impl Font {
     pub(crate) fn size(&self) -> usize {
         let mapping = self
@@ -155,16 +183,19 @@ impl Font {
             return Err(Error::Malformed);
         };
         let mut font = Self::from_dict(resolver, dict)?;
-        if required(dict, b"Subtype")?.name()? == b"Type3" {
-            let matrix = required(dict, b"FontMatrix")?;
+        if name(resolver, dict, b"Subtype")?.as_deref() == Some(b"Type3") {
             let mut source = [None; 6];
-            for (number, value) in source.iter_mut().zip(matrix.array()?) {
-                *number = value.decimal();
-            }
+            let matrix = lookup(resolver, dict, b"FontMatrix", |matrix| {
+                for (number, value) in source.iter_mut().zip(matrix.array()?) {
+                    *number = value.decimal();
+                }
+                array_numbers(matrix)
+            })?;
+            let bbox = lookup(resolver, dict, b"FontBBox", array_numbers)?;
             font.type3 = Some(Type3 {
-                matrix: Matrix(array_numbers(matrix)?),
+                matrix: Matrix(matrix.ok_or(Error::Malformed)?),
                 source,
-                bbox: array_numbers(required(dict, b"FontBBox")?)?,
+                bbox: bbox.ok_or(Error::Malformed)?,
                 dictionary: Rc::clone(dict),
             });
         }
@@ -174,14 +205,20 @@ impl Font {
     }
 
     fn from_dict(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Self> {
-        let subtype = required(dict, b"Subtype")?.name()?;
+        let subtype = name(resolver, dict, b"Subtype")?.ok_or(Error::Malformed)?;
+        let subtype = subtype.as_slice();
         let composite = match subtype {
             b"Type0" => true,
             b"Type1" | b"TrueType" | b"MMType1" | b"Type3" => false,
             other => return Err(resolver.unsupported_name("字型類型", other)),
         };
-        let name = match (field(dict, b"BaseFont"), subtype) {
-            (Some(name), _) => name.name()?.to_vec(),
+        let encoding_name = if composite {
+            name(resolver, dict, b"Encoding")?
+        } else {
+            None
+        };
+        let name = match (name(resolver, dict, b"BaseFont")?, subtype) {
+            (Some(name), _) => name,
             (None, b"Type3") => b"Type3".to_vec(),
             (None, _) => return Err(Error::Malformed),
         };
@@ -191,7 +228,7 @@ impl Font {
             None => Cmap::default(),
         };
         let vertical = if composite {
-            match required(dict, b"Encoding")?.name()? {
+            match encoding_name.as_deref().ok_or(Error::Malformed)? {
                 b"Identity-H" => false,
                 b"Identity-V" => true,
                 other => return Err(resolver.unsupported_name("預先定義的 CMap", other)),
@@ -370,13 +407,13 @@ fn standard_encoding(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Option<
     let Some(encoding) = field(dict, b"Encoding") else {
         return Ok(None);
     };
-    with_value(resolver, encoding, |_, value| {
+    with_value(resolver, encoding, |resolver, value| {
         let base = match value {
-            Value::Name(name) => Some(name.as_slice()),
-            Value::Dict(dict) => field(dict, b"BaseEncoding").map(Value::name).transpose()?,
+            Value::Name(name) => Some(name.clone()),
+            Value::Dict(dict) => name(resolver, dict, b"BaseEncoding")?,
             _ => return Err(Error::Malformed),
         };
-        Ok(match base {
+        Ok(match base.as_deref() {
             Some(b"WinAnsiEncoding") => Some(BlankEncoding::WinAnsi),
             Some(b"MacRomanEncoding") => Some(BlankEncoding::MacRoman),
             _ => None,
@@ -392,13 +429,15 @@ fn unembedded_text_font(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<bool
     let Some(descriptor) = field(dict, b"FontDescriptor") else {
         return Ok(false);
     };
-    with_value(resolver, descriptor, |_, value| {
+    with_value(resolver, descriptor, |resolver, value| {
         let descriptor = value.dict()?;
         let programs: [&[u8]; 3] = [b"FontFile", b"FontFile2", b"FontFile3"];
         if programs.iter().any(|key| field(descriptor, key).is_some()) {
             return Ok(false);
         }
-        let Some(&Value::Int(flags)) = field(descriptor, b"Flags") else {
+        let Some(flags) =
+            lookup(resolver, descriptor, b"Flags", |value| Ok(value.int().ok()))?.flatten()
+        else {
             return Ok(false);
         };
         Ok(flags & NONSYMBOLIC != 0 && flags & SYMBOLIC == 0)
@@ -427,46 +466,43 @@ fn metrics(
         descent: 0.0,
     };
     if let Some(descriptor) = field(dict, b"FontDescriptor") {
-        with_value(resolver, descriptor, |_, v| {
+        with_value(resolver, descriptor, |resolver, v| {
             let dict = v.dict()?;
-            result.ascent = optional_number(dict, b"Ascent", 0.0)?;
-            result.descent = optional_number(dict, b"Descent", 0.0)?;
+            result.ascent = lookup(resolver, dict, b"Ascent", Value::number)?.unwrap_or(0.);
+            result.descent = lookup(resolver, dict, b"Descent", Value::number)?.unwrap_or(0.);
             if !composite {
-                result.default_width = optional_compact(dict, b"MissingWidth", 0.0)?;
+                result.default_width = lookup(resolver, dict, b"MissingWidth", Value::compact)?
+                    .unwrap_or(Number::whole(0.));
             }
             Ok(())
         })?;
     }
     if composite {
-        result.default_width = optional_compact(dict, b"DW", 1000.0)?;
-        if let Some(w) = field(dict, b"W") {
-            with_value(resolver, w, |_, value| {
-                cid_widths::<_, 1>(value.array()?, &mut result.widths, |[width]| width)
-            })?;
+        if let Some(width) = lookup(resolver, dict, b"DW", Value::compact)? {
+            result.default_width = width;
         }
+        lookup(resolver, dict, b"W", |value| {
+            cid_widths::<_, 1>(value.array()?, &mut result.widths, |[width]| width)
+        })?;
         if writing_mode == Some(true) {
-            let default = if let Some(value) = field(dict, b"DW2") {
-                with_value(resolver, value, |_, value| {
-                    let [origin, advance] = value.array()? else {
-                        return Err(Error::Malformed);
-                    };
-                    Ok([origin.compact()?, advance.compact()?])
-                })?
-            } else {
-                [Number::whole(880.), Number::whole(-1000.)]
-            };
+            let default = lookup(resolver, dict, b"DW2", |value| {
+                let [origin, advance] = value.array()? else {
+                    return Err(Error::Malformed);
+                };
+                Ok([origin.compact()?, advance.compact()?])
+            })?
+            .unwrap_or([Number::whole(880.), Number::whole(-1000.)]);
             let mut widths = Vec::new();
-            if let Some(value) = field(dict, b"W2") {
-                with_value(resolver, value, |_, value| {
-                    cid_widths::<_, 3>(value.array()?, &mut widths, |triplet| triplet)
-                })?;
-            }
+            lookup(resolver, dict, b"W2", |value| {
+                cid_widths::<_, 3>(value.array()?, &mut widths, |triplet| triplet)
+            })?;
             result.vertical = Some(VerticalMetrics { widths, default });
         }
-    } else if let Some(w) = field(dict, b"Widths") {
-        let first = unsigned(required(dict, b"FirstChar")?)?;
-        let last = unsigned(required(dict, b"LastChar")?)?;
-        with_value(resolver, w, |_, value| {
+    } else if field(dict, b"Widths").is_some() {
+        let first = lookup(resolver, dict, b"FirstChar", unsigned)?;
+        let last = lookup(resolver, dict, b"LastChar", unsigned)?;
+        lookup(resolver, dict, b"Widths", |value| {
+            let (first, last) = first.zip(last).ok_or(Error::Malformed)?;
             if last > 255
                 || last
                     .checked_sub(first)
@@ -486,14 +522,6 @@ fn metrics(
 
 fn unsigned(value: &Value) -> Result<u32> {
     u32::try_from(value.int()?).map_err(|_| Error::Malformed)
-}
-
-fn optional_number(dict: &Dict, key: &[u8], default: f64) -> Result<f64> {
-    field(dict, key).map_or(Ok(default), Value::number)
-}
-
-fn optional_compact(dict: &Dict, key: &[u8], default: f64) -> Result<Number> {
-    field(dict, key).map_or(Ok(Number::whole(default)), Value::compact)
 }
 
 fn width_values(values: &[Value]) -> Result<Vec<Number>> {
@@ -569,17 +597,16 @@ fn encoding(
     let Some(value) = value else {
         return Ok((None, HashMap::new()));
     };
-    with_value(resolver, value, |_, value| {
+    with_value(resolver, value, |resolver, value| {
         if let Value::Name(name) = value {
             return Ok((names::Base::from_name(name), HashMap::new()));
         }
         let dict = value.dict()?;
-        let base = field(dict, b"BaseEncoding")
-            .map(Value::name)
-            .transpose()?
+        let base = name(resolver, dict, b"BaseEncoding")?
+            .as_deref()
             .and_then(names::Base::from_name);
         let mut differences = HashMap::new();
-        if let Some(values) = field(dict, b"Differences") {
+        lookup(resolver, dict, b"Differences", |values| {
             let mut code = None;
             for value in values.array()? {
                 if let Value::Int(_) = value {
@@ -595,7 +622,8 @@ fn encoding(
                     code = Some(at + 1);
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok((base, differences))
     })
 }
@@ -786,23 +814,28 @@ fn increment(bytes: &mut [u8]) -> Result<()> {
     Err(Error::Malformed)
 }
 
-fn put_mapping(map: &mut Cmap, length: usize, code: u32, data: &[u8]) -> Result<()> {
+fn put_mapping(map: &mut Cmap, length: usize, raw: u32, data: &[u8]) -> Result<()> {
     if data.is_empty() || data.len() % 2 != 0 || data.len() > 256 {
         return Err(Error::Malformed);
     }
     if map.assignments >= 65_536 {
         return Err(Error::Limit);
     }
+    map.assignments += 1;
     let mut text = String::new();
     text.try_reserve(data.len() * 2).map_err(|_| Error::Limit)?;
     for code in char::decode_utf16(
         data.chunks_exact(2)
             .map(|p| u16::from_be_bytes([p[0], p[1]])),
     ) {
-        text.push(code.map_err(|_| Error::Malformed)?);
+        let Ok(code) = code else {
+            // 不成對的代理碼不是文字，視同沒有這一項對照，不影響其他字碼。
+            map.values.remove(&(length, raw));
+            return Ok(());
+        };
+        text.push(code);
     }
     map.values.try_reserve(1).map_err(|_| Error::Limit)?;
-    map.assignments += 1;
-    map.values.insert((length, code), text);
+    map.values.insert((length, raw), text);
     Ok(())
 }

@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::content::{Interpreter, Scene};
 use crate::filters::Decoded;
+use crate::font::name;
 use crate::render::numeric::Trace;
 use crate::syntax::number::Decimal;
 use crate::syntax::object::{Dict, Value, field, push, required};
@@ -429,7 +430,8 @@ impl PageTree<'_> {
     fn catalog(&mut self, id: ObjectRef) -> Result<ObjectRef> {
         let catalog = self.resolver.dereference(id)?;
         let dict = catalog.value.dict()?;
-        if catalog.has_stream() || required(dict, b"Type")?.name()? != b"Catalog" {
+        let kind = name(&mut self.resolver, dict, b"Type")?;
+        if catalog.has_stream() || kind.as_deref() != Some(b"Catalog") {
             return Err(Error::Malformed);
         }
         required(dict, b"Pages")?.reference()
@@ -446,9 +448,10 @@ impl PageTree<'_> {
             .node(id, parent, inherited, depth)
             .map_err(|code| self.error(id, code))?;
         let dict = owner.dict().map_err(|code| self.error(id, code))?;
-        match required(dict, b"Type").and_then(Value::name) {
-            Ok(b"Pages") => self.branch(id, dict, &fields, depth),
-            Ok(b"Page") if parent.is_some() => self.leaf(id, dict, fields).map_err(|code| {
+        let kind = name(&mut self.resolver, dict, b"Type");
+        match kind.as_ref().map(Option::as_deref) {
+            Ok(Some(b"Pages")) => self.branch(id, dict, &fields, depth),
+            Ok(Some(b"Page")) if parent.is_some() => self.leaf(id, dict, fields).map_err(|code| {
                 let mut error = self.error(id, code);
                 error.page_index = Some(self.pages.len());
                 error

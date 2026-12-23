@@ -28,7 +28,7 @@ use crate::{Error, Result};
 
 use super::hint::Interpreter;
 use super::type1::Type1;
-use super::with_value;
+use super::{name, with_value};
 
 #[derive(Debug)]
 pub(super) struct Embedded {
@@ -78,10 +78,7 @@ impl Embedded {
                 return Ok(None);
             };
             let object = resolver.dereference(*id)?;
-            let raw_cff = match field(object.value.dict()?, b"Subtype")
-                .map(Value::name)
-                .transpose()?
-            {
+            let raw_cff = match name(resolver, object.value.dict()?, b"Subtype")?.as_deref() {
                 Some(b"Type1C" | b"CIDFontType0C") => true,
                 Some(b"OpenType") => false,
                 _ => return Ok(None),
@@ -111,7 +108,7 @@ impl Embedded {
             program,
             cid_map,
             builtin_truetype_encoding: field(dict, b"Encoding").is_none()
-                && field(dict, b"Subtype").map(Value::name).transpose()? == Some(b"TrueType"),
+                && name(resolver, dict, b"Subtype")?.as_deref() == Some(b"TrueType"),
             interpreter: OnceCell::new(),
             relies_on_programs: OnceCell::new(),
         }))

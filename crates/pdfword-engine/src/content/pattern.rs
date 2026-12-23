@@ -11,7 +11,7 @@ use super::{
 };
 use crate::buffers::ManagedVec;
 use crate::color::ColorSpace;
-use crate::font::with_value;
+use crate::font::{lookup, with_value};
 use crate::function::{Function, MAX_COMPONENTS};
 use crate::syntax::object::{Dict, ObjectRef, Value, field, push, required};
 use crate::syntax::resolver::{Object, Resolver};
@@ -187,7 +187,8 @@ fn bits<const N: usize>(values: [f64; N]) -> [u64; N] {
 }
 
 fn array<const N: usize>(resolver: &mut Resolver<'_>, value: &Value) -> Result<[f64; N]> {
-    with_value(resolver, value, |_, value| numbers(value.array()?))
+    let direct = resolver.settled(value)?;
+    numbers(direct.as_deref().unwrap_or(value).array()?)
 }
 
 fn matrix(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Matrix> {
@@ -847,9 +848,7 @@ impl MaskRequest {
                 return Err(resolver.unsupported("軟遮罩的轉換函式 TR"));
             }
         }
-        let backdrop = field(dict, b"BC")
-            .map(|value| with_value(resolver, value, |_, value| levels(value)))
-            .transpose()?;
+        let backdrop = lookup(resolver, dict, b"BC", levels)?;
         Ok(Self {
             luminosity,
             group: required(dict, b"G")?.reference()?,

@@ -14,6 +14,8 @@ use crate::filters::Decoded;
 use crate::{Budget, Error, Limits, Result, filters};
 
 const MAX_CACHED_STREAM_BYTES: usize = 64 << 20;
+/// 解開一個陣列內的間接元素時，最多複製的項目與字串位元組數。
+const MAX_SETTLED: usize = 1 << 20;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Object<'a> {
@@ -259,6 +261,57 @@ impl<'a> Resolver<'a> {
             return Err(Error::Malformed);
         }
         Ok(Some(object.value))
+    }
+
+    /// 解開間接的值，以及陣列內（至多兩層）間接的元素。串流保留參照。
+    /// 沒有任何間接參照時回傳 `None`，不複製內容。
+    pub(crate) fn settled(&mut self, value: &Value) -> Result<Option<Rc<Value>>> {
+        let direct = self.direct_value(value)?;
+        let Value::Array(items) = direct.as_deref().unwrap_or(value) else {
+            return Ok(direct);
+        };
+        let indirect = items.iter().any(|item| match item {
+            Value::Ref(_) => true,
+            Value::Array(items) => items.iter().any(|item| matches!(item, Value::Ref(_))),
+            _ => false,
+        });
+        if !indirect {
+            return Ok(direct);
+        }
+        let mut left = MAX_SETTLED;
+        let items = self.settled_items(items, 1, &mut left)?;
+        Ok(Some(Rc::new(Value::Array(items))))
+    }
+
+    fn settled_items(
+        &mut self,
+        items: &[Value],
+        depth: usize,
+        left: &mut usize,
+    ) -> Result<Vec<Value>> {
+        let mut output = Vec::new();
+        for item in items {
+            let object = match item {
+                Value::Ref(id) => Some(self.dereference(*id)?).filter(|item| !item.has_stream()),
+                _ => None,
+            };
+            let item = object.as_ref().map_or(item, |object| &*object.value);
+            // 同一物件可被多次引用，複製量另設上限。
+            let cost = match item {
+                Value::Name(bytes) | Value::Bytes(bytes) => bytes.len() + 1,
+                _ => 1,
+            };
+            *left = left.checked_sub(cost).ok_or(Error::Limit)?;
+            let item = match item {
+                Value::Array(items) if depth > 0 => {
+                    Value::Array(self.settled_items(items, depth - 1, left)?)
+                }
+                Value::Array(_) => return Err(Error::Malformed),
+                item => item.clone(),
+            };
+            push(&mut output, item)?;
+        }
+        Ok(output)
     }
 
     fn pipeline(&mut self, dict: &Dict) -> Result<Vec<filters::Filter>> {

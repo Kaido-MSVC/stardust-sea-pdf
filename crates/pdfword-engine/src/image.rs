@@ -4,7 +4,7 @@ use std::rc::Rc;
 use crate::buffers::ManagedVec;
 use crate::color::{ColorSpace, Space, is_device, quantize};
 use crate::content::{BlendMode, Matrix};
-use crate::font::with_value;
+use crate::font::{lookup, name};
 use crate::syntax::object::{Dict, ObjectRef, Value, field, required};
 use crate::syntax::resolver::{Object, Resolver};
 use crate::{Error, Result, Source};
@@ -68,17 +68,6 @@ pub struct Placement {
     pub alpha: f64,
     pub interpolate: Interpolation,
     pub blend_mode: BlendMode,
-}
-
-fn lookup<T>(
-    resolver: &mut Resolver<'_>,
-    dict: &Dict,
-    key: &[u8],
-    parse: impl FnOnce(&Value) -> Result<T>,
-) -> Result<Option<T>> {
-    field(dict, key)
-        .map(|value| with_value(resolver, value, |_, v| parse(v)))
-        .transpose()
 }
 
 pub(crate) fn interpolate(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Interpolation> {
@@ -567,7 +556,7 @@ pub(crate) fn load<'a>(
             return Err(Error::Malformed);
         }
         let mask_dict = mask.value.dict()?;
-        if required(mask_dict, b"Subtype")?.name()? != b"Image"
+        if name(resolver, mask_dict, b"Subtype")?.as_deref() != Some(b"Image")
             || field(mask_dict, b"Mask").is_some()
             || field(mask_dict, b"SMask").is_some()
             || field(mask_dict, b"Matte").is_some()

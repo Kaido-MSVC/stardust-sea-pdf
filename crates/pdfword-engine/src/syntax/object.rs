@@ -1,6 +1,7 @@
 //! PDF 直接物件與間接物件的位元組語法。
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -21,7 +22,7 @@ pub struct ObjectRef {
 
 pub(crate) type Dict = HashMap<Vec<u8>, Value>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum Value {
     Null,
     True,
@@ -128,6 +129,33 @@ impl Value {
                 scale: 0,
             }),
             _ => None,
+        }
+    }
+
+    /// 兩個值的內容完全相同。
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) | (Self::True, Self::True) | (Self::False, Self::False) => {
+                true
+            }
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Name(a), Self::Name(b)) | (Self::Bytes(a), Self::Bytes(b)) => a == b,
+            (Self::Ref(a), Self::Ref(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same(b))
+            }
+            (Self::Dict(a), Self::Dict(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(key, a)| b.get(key).is_some_and(|b| a.same(b)))
+            }
+            (Self::Real(_) | Self::Long(_), Self::Real(_) | Self::Long(_)) => {
+                match (self.number(), other.number()) {
+                    (Ok(a), Ok(b)) => a.to_bits() == b.to_bits(),
+                    _ => false,
+                }
+            }
+            _ => false,
         }
     }
 
@@ -556,8 +584,13 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
             let key = self.name()?;
             let value = self.nested(depth + 1)?;
             dict.try_reserve(1).map_err(|_| Error::Limit)?;
-            if dict.insert(key, value).is_some() {
-                return Err(Error::Malformed);
+            match dict.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(value);
+                }
+                // 有些產生器會重複寫出同一個項目。值不同時無從判斷以何者為準。
+                Entry::Occupied(slot) if slot.get().same(&value) => {}
+                Entry::Occupied(_) => return Err(Error::Malformed),
             }
         }
     }

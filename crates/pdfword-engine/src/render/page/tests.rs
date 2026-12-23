@@ -9,6 +9,7 @@ mod color;
 mod effects;
 mod images;
 mod lines;
+mod producers;
 
 const FONT: &[u8] = include_bytes!("../../../tests/fixtures/p3-font/test.ttf");
 

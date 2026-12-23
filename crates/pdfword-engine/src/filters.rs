@@ -181,7 +181,9 @@ pub(crate) fn decode_bounded<'a>(
         };
         match filter {
             Filter::Flate(predictor) => {
-                if flate_prefix(&bytes, &mut out)? != bytes.len() {
+                // `Length` 可能把資料後的換行也算進去。
+                let end = flate_prefix(&bytes, &mut out)?;
+                if !matches!(&bytes[end..], b"" | b"\n" | b"\r" | b"\r\n") {
                     return Err(Error::Malformed);
                 }
                 predictor.restore(&mut out.bytes, cancel)?;
@@ -714,12 +716,24 @@ mod tests {
     fn flate_rejects_bad_checksum_and_trailing_bytes() {
         let syntax = b"<< /Filter /FlateDecode >>";
         let mut payload = deflate(b"q Q");
-        payload.push(0);
-        assert_eq!(
-            dict_with(syntax, &payload, Limits::default()),
-            Err(Error::Malformed)
-        );
-        payload.pop();
+        // `Length` 多算了資料後的單一換行。
+        for (tail, valid) in [
+            (b"\n".as_slice(), true),
+            (b"\r", true),
+            (b"\r\n", true),
+            (b"\0", false),
+            (b" ", false),
+            (b"\n\n", false),
+            (b"\nq", false),
+        ] {
+            let bytes = [&payload, tail].concat();
+            let expected = if valid {
+                Ok(b"q Q".to_vec())
+            } else {
+                Err(Error::Malformed)
+            };
+            assert_eq!(dict_with(syntax, &bytes, Limits::default()), expected);
+        }
         let last = payload.last_mut().expect("zlib 尾端含校驗值");
         *last ^= 1;
         assert_eq!(

@@ -6,10 +6,12 @@ use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::color::{ColorSpace, Space, cmyk};
-use crate::font::{Font, with_value};
+use crate::font::{Font, name as name_field, with_value};
 use crate::render::numeric::{Id, State, Trace};
 use crate::syntax::number::Number;
-use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, cancelled, push, required};
+use crate::syntax::object::{
+    Dict, Meter, ObjectRef, Parser, Value, cancelled, field, push, required,
+};
 use crate::syntax::resolver::Object;
 use crate::syntax::resolver::{Resolver, printable};
 use crate::{Cluster, Error, Geometry, Limits, Mapping, Result, Source};
@@ -1052,22 +1054,26 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         })?;
         let object = self.resolver.dereference(id)?;
         let dict = object.value.dict()?;
-        if required(dict, b"Subtype")?.name()? == b"Image" {
+        let subtype = name_field(self.resolver, dict, b"Subtype")?.ok_or(Error::Malformed)?;
+        if subtype == b"Image" {
             return self.place_image(resources, &object, graphics, source);
         }
-        let subtype = required(dict, b"Subtype")?.name()?;
         if subtype != b"Form" {
-            return Err(self.resolver.unsupported_name("外部物件", subtype));
+            return Err(self.resolver.unsupported_name("外部物件", &subtype));
         }
         let mut graphics = graphics.clone();
-        if let Some(value) = dict.get(b"Matrix".as_slice()) {
+        if let Some(value) = field(dict, b"Matrix") {
+            let direct = self.resolver.settled(value)?;
+            let value = direct.as_deref().unwrap_or(value);
             graphics.transform = graphics
                 .transform
                 .compose(Matrix(numbers(value.array()?)?))?;
             let local = self.trace.values(value.array()?);
             graphics.exact.ctm = self.trace.compose(graphics.exact.ctm, local);
         }
-        let bbox = required(dict, b"BBox")?.array()?;
+        let bbox = required(dict, b"BBox")?;
+        let direct = self.resolver.settled(bbox)?;
+        let bbox = direct.as_deref().unwrap_or(bbox).array()?;
         let [l, b, r, t] = numbers(bbox)?;
         let corners = self.trace.values(bbox);
         let exact = self.trace.corners(graphics.exact.ctm, corners);
@@ -1249,6 +1255,13 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             |resolver, value| {
                 with_value(resolver, value, |resolver, value| {
                     for (key, val) in value.dict()? {
+                        let direct = match key.as_slice() {
+                            b"ca" | b"CA" | b"LW" | b"LC" | b"LJ" | b"ML" | b"D" => {
+                                resolver.settled(val)?
+                            }
+                            _ => None,
+                        };
+                        let val = direct.as_deref().unwrap_or(val);
                         match key.as_slice() {
                             b"ca" => graphics.fill_alpha = opacity(val.number()?)?,
                             b"CA" => graphics.stroke_alpha = opacity(val.number()?)?,
@@ -1267,9 +1280,10 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                                     }
                                 })?);
                             }
-                            // 疊印、半色調與裝置校正不影響螢幕輸出的意義。
-                            b"Type" | b"SA" | b"AIS" | b"TK" | b"OP" | b"op" | b"OPM" | b"SM"
-                            | b"FL" | b"RI" | b"HT" | b"BG" | b"BG2" | b"UCR" | b"UCR2" => {}
+                            // 疊印、半色調與裝置校正不影響螢幕輸出的意義，Name 只是識別名稱。
+                            b"Type" | b"Name" | b"SA" | b"AIS" | b"TK" | b"OP" | b"op" | b"OPM"
+                            | b"SM" | b"FL" | b"RI" | b"HT" | b"BG" | b"BG2" | b"UCR" | b"UCR2" => {
+                            }
                             b"TR" | b"TR2"
                                 if matches!(val.name(), Ok(b"Identity" | b"Default")) => {}
                             b"TR" | b"TR2" => return Err(resolver.unsupported("轉換函式 TR")),
