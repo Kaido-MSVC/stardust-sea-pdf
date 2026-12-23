@@ -15,7 +15,10 @@ impl TempFile {
     fn create(parent: &Path) -> io::Result<(Self, File)> {
         for _ in 0..64 {
             let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!(".pdfword-{}-{serial}.tmp", std::process::id()));
+            let path = parent.join(format!(
+                ".stardust-sea-pdf-{}-{serial}.tmp",
+                std::process::id()
+            ));
             match OpenOptions::new().create_new(true).write(true).open(&path) {
                 Ok(file) => return Ok((Self(path), file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -98,7 +101,7 @@ mod tests {
     #[test]
     fn output_is_transactional_on_conflict_bad_xml_and_cancel() {
         let base = std::env::temp_dir().join(format!(
-            "pdfword-tests-{}-{}",
+            "stardust-sea-pdf-tests-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));

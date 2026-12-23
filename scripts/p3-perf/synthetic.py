@@ -15,7 +15,7 @@ import zlib
 import numpy as np
 from PIL import Image
 
-FONT = Path(__file__).parents[2] / "crates/pdfword-engine/tests/fixtures/p3-font/test.ttf"
+FONT = Path(__file__).parents[2] / "crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/test.ttf"
 
 
 def stream(entries, data):

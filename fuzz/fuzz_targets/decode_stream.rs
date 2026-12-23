@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use std::sync::atomic::AtomicBool;
 
 use libfuzzer_sys::fuzz_target;
-use pdfword_engine::Limits;
-use pdfword_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::Limits;
+use stardust_sea_pdf_engine::document::PdfDocument;
 
 const FILTERS: [&str; 8] = [
     "",

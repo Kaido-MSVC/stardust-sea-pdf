@@ -1,6 +1,6 @@
 //! 保留來源群組的原始頁，座標採 Y 軸向上。
 
-use pdfword_engine::Source;
+use stardust_sea_pdf_engine::Source;
 
 use crate::model::Rect;
 

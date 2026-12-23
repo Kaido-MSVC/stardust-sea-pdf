@@ -2,12 +2,13 @@ use super::*;
 use std::fs;
 
 use jpeg_encoder::{ColorType, Encoder as Jpeg, SamplingFactor};
-use pdfword_engine::content::Event;
+use stardust_sea_pdf_engine::content::Event;
 
 struct Folder(std::path::PathBuf);
 impl Folder {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("pdfword-{name}-{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("stardust-sea-pdf-{name}-{}", std::process::id()));
         fs::create_dir(&path).expect("測試資料夾");
         Self(path)
     }
@@ -19,7 +20,7 @@ impl Drop for Folder {
 }
 
 const TEXT: &[u8] =
-    include_bytes!("../../crates/pdfword-engine/tests/fixtures/p3-font/vertical.pdf");
+    include_bytes!("../../crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/vertical.pdf");
 
 #[test]
 fn pages_are_written_once_and_never_overwritten() {

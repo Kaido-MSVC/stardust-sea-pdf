@@ -11,7 +11,7 @@ $env:P3_OFFSET_DIR = (New-Item -ItemType Directory "$run/bands").FullName
 $env:P3_RGBA_OUTPUT = (New-Item -ItemType Directory "$run/small").FullName
 $env:P3_PRODUCT_OUTPUT = (New-Item -ItemType Directory "$run/prod").FullName
 $env:P3_FULL_BANDS = '1'
-cargo +1.85.0 test -p pdfword-engine --lib --release --locked --offline -- --ignored --nocapture --test-threads=1 real_indexed_paints real_product_dimensions real_document_replay_inventory
+cargo +1.85.0 test -p stardust-sea-pdf-engine --lib --release --locked --offline -- --ignored --nocapture --test-threads=1 real_indexed_paints real_product_dimensions real_document_replay_inventory
 ~~~
 
 每次清點十頁及十六組，須查看所有 result。失敗頁仍在 [replay.txt](replay.txt)。診斷列的 peak 是文件池高水位，live 為特定時點增量。bands 的 last 依序為像素 x、y、最後完整細分層的面積下界分子、上界分子、分母。cells 只計開始分類的格子。roots 只計 Job::classify 內的工作。輸出檔案使用 create_new。三個 ignored 測試是盤點用途，不能由程序退出碼推定達標。
@@ -23,11 +23,11 @@ cargo +1.85.0 test -p pdfword-engine --lib --release --locked --offline -- --ign
 以下工具以公開 Scene 取得指定事件的裝置映射。先使用相同工具鏈建置引擎，選取該次 Cargo 回報的 rlib。事件索引和文件順序僅用於重現失敗，產品不依賴這些值。
 
 ~~~powershell
-$artifact = cargo +1.85.0 build -p pdfword-engine --release --locked --offline --message-format=json |
+$artifact = cargo +1.85.0 build -p stardust-sea-pdf-engine --release --locked --offline --message-format=json |
     ForEach-Object { $_ | ConvertFrom-Json } |
-    Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'pdfword_engine' }
+    Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'stardust_sea_pdf_engine' }
 $rlib = $artifact.filenames | Where-Object { $_ -like '*.rlib' }
-rustc +1.85.0 -O --edition 2024 scripts/p3-review/adr010/export_event.rs -L dependency=target/release/deps --extern "pdfword_engine=$rlib" -o "$run/event.exe"
+rustc +1.85.0 -O --edition 2024 scripts/p3-review/adr010/export_event.rs -L dependency=target/release/deps --extern "stardust_sea_pdf_engine=$rlib" -o "$run/event.exe"
 $files = [string[]](Get-ChildItem -LiteralPath $env:P3_PDF_FIXTURES -Filter '*.pdf').FullName
 [Array]::Sort($files, [StringComparer]::Ordinal)
 & "$run/event.exe" $files[0] 0 34 "$run/fill.path"

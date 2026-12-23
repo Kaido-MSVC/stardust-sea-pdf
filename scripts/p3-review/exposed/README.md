@@ -9,14 +9,14 @@ $run = (New-Item -ItemType Directory -Path "target/exposed-$([guid]::NewGuid())"
 $env:P3_PDF_FIXTURES = 'D:/projects/pdfword/pdf-test'
 foreach ($part in 'priority','rest') {
     $env:P3_EXPOSED = $part
-    cargo +1.85.0 test -p pdfword-engine --lib --release --locked --offline -- --ignored --nocapture --test-threads=1 real_green_events > "$run/$part.log"
+    cargo +1.85.0 test -p stardust-sea-pdf-engine --lib --release --locked --offline -- --ignored --nocapture --test-threads=1 real_green_events > "$run/$part.log"
     if ($LASTEXITCODE) { throw '描邊探針執行失敗' }
 }
 Remove-Item Env:P3_EXPOSED
 Get-Content "$run/priority.log","$run/rest.log" | ForEach-Object {
     if ($_ -match '(exposed gid=.*)$') { $Matches[1] }
 } | Set-Content -Encoding ascii "$run/events.txt"
-cargo +1.85.0 test -p pdfword-engine --lib --release --locked --offline -- exposed::tests --nocapture --test-threads=1 > "$run/tests.log"
+cargo +1.85.0 test -p stardust-sea-pdf-engine --lib --release --locked --offline -- exposed::tests --nocapture --test-threads=1 > "$run/tests.log"
 if ($LASTEXITCODE) { throw '合成測試失敗' }
 Get-Content "$run/tests.log" | ForEach-Object {
     if ($_ -match '(visible_.*)$') { $Matches[1] }

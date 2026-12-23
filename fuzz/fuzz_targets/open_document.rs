@@ -4,8 +4,8 @@
 use std::sync::atomic::AtomicBool;
 
 use libfuzzer_sys::fuzz_target;
-use pdfword_engine::Limits;
-use pdfword_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::Limits;
+use stardust_sea_pdf_engine::document::PdfDocument;
 
 /// 縮小解碼上限讓每次執行維持在毫秒級；上限判斷走的是同一段程式。
 fn limits() -> Limits {

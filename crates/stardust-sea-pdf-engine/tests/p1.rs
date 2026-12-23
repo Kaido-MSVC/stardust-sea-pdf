@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use pdfword_engine::document::{PdfDocument, Stage};
-use pdfword_engine::{Error, Limits, Rotation};
+use stardust_sea_pdf_engine::document::{PdfDocument, Stage};
+use stardust_sea_pdf_engine::{Error, Limits, Rotation};
 
 const CATALOG: &[u8] = b"<< /Type /Catalog /Pages 2 0 R >>";
 const PAGES: &[u8] = b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [10 20 110 220] >>";
@@ -228,7 +228,7 @@ fn xref_defaults_to_direct_type_and_zero_generation() {
 fn later_free_entry_does_not_resurrect_old_page() {
     let mut pdf = compressed_page(XrefLayout::Hybrid, 0);
     let flag = AtomicBool::new(false);
-    let prev = pdfword_engine::syntax::inspect(&pdf.bytes, Limits::default(), &flag)
+    let prev = stardust_sea_pdf_engine::syntax::inspect(&pdf.bytes, Limits::default(), &flag)
         .expect("有舊修訂")
         .startxref;
     pdf.table(
@@ -245,7 +245,7 @@ fn later_free_entry_does_not_resurrect_old_page() {
 fn incremental_replacement_respects_generations() {
     let mut pdf = classic(CATALOG, PAGES, PAGE);
     let flag = AtomicBool::new(false);
-    let prev = pdfword_engine::syntax::inspect(&pdf.bytes, Limits::default(), &flag)
+    let prev = stardust_sea_pdf_engine::syntax::inspect(&pdf.bytes, Limits::default(), &flag)
         .expect("有舊修訂")
         .startxref;
     let pages = pdf.object(
@@ -282,7 +282,7 @@ fn rejects_bad_object_stream_index_and_generation() {
         .expect_err("索引超出 ObjStm");
     assert_eq!(error.code, Error::Malformed);
     let mut wrong_gen = compressed_page(XrefLayout::Stream, 0);
-    let prev = pdfword_engine::syntax::inspect(&wrong_gen.bytes, Limits::default(), &flag)
+    let prev = stardust_sea_pdf_engine::syntax::inspect(&wrong_gen.bytes, Limits::default(), &flag)
         .expect("有舊修訂")
         .startxref;
     let pages = wrong_gen.object(
@@ -711,7 +711,7 @@ fn decoded_content_buffers_are_returned_after_each_visit() {
         usage.peak >= 8257 + 8192,
         "兩個階段同時存活時都要計入：{usage:?}"
     );
-    assert_eq!(usage.limit, pdfword_engine::MAX_MANAGED_BYTES);
+    assert_eq!(usage.limit, stardust_sea_pdf_engine::MAX_MANAGED_BYTES);
 }
 
 #[test]
@@ -863,7 +863,7 @@ fn follows_indirect_filter_and_parameter_values() {
 
 #[test]
 fn p2_scene_keeps_text_path_order_and_source_across_fragments() {
-    use pdfword_engine::content::{Event, PathSegment};
+    use stardust_sea_pdf_engine::content::{Event, PathSegment};
     let mut pdf = Pdf::new();
     let mut entries = pdf.pages(CATALOG,PAGES,b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F 6 0 R >> >> /Contents [4 0 R 5 0 R] >>");
     let first = b"q 1 0 0 1 3 4 cm BT /F 10 Tf 1 0 0 1 15 20 Tm [(A) ";
@@ -903,7 +903,7 @@ fn p2_scene_keeps_text_path_order_and_source_across_fragments() {
 
 #[test]
 fn p3_identity_v_uses_pdf_origins_and_signed_vertical_displacements() {
-    use pdfword_engine::content::Event;
+    use stardust_sea_pdf_engine::content::Event;
 
     let mut pdf = Pdf::new();
     let mut entries = pdf.pages(
@@ -953,7 +953,7 @@ fn p3_identity_v_uses_pdf_origins_and_signed_vertical_displacements() {
 
 #[test]
 fn p3_pdf_encoding_difference_resolves_bare_cff_and_opentype_glyph_names() {
-    use pdfword_engine::content::Event;
+    use stardust_sea_pdf_engine::content::Event;
     for (program, subtype, metric) in [
         (
             include_bytes!("fixtures/p3-font/simple.cff").as_slice(),
@@ -991,7 +991,7 @@ fn p3_pdf_encoding_difference_resolves_bare_cff_and_opentype_glyph_names() {
 
 #[test]
 fn p3_type3_font_matrix_uses_translation_for_ink_only_and_restores_state() {
-    use pdfword_engine::content::{Event, PathSegment};
+    use stardust_sea_pdf_engine::content::{Event, PathSegment};
 
     let mut pdf = Pdf::new();
     let mut entries = pdf.pages(
@@ -1034,7 +1034,7 @@ fn p3_type3_font_matrix_uses_translation_for_ink_only_and_restores_state() {
 
 #[test]
 fn p3_embedded_outlines_keep_gid_and_pdf_advance_when_actual_text_replaces_unicode() {
-    use pdfword_engine::content::{Event, PathSegment};
+    use stardust_sea_pdf_engine::content::{Event, PathSegment};
 
     for (program, kind, descriptor, stream) in [
         (
@@ -1091,7 +1091,7 @@ fn p3_embedded_outlines_keep_gid_and_pdf_advance_when_actual_text_replaces_unico
 
 #[test]
 fn p3_simple_truetype_uses_builtin_byte_map_without_pdf_encoding() {
-    use pdfword_engine::content::{Event, PathSegment};
+    use stardust_sea_pdf_engine::content::{Event, PathSegment};
 
     let original = include_bytes!("fixtures/p3-font/test.ttf");
     let table_count = u16::from_be_bytes([original[4], original[5]]);
@@ -1148,7 +1148,7 @@ fn p3_simple_truetype_uses_builtin_byte_map_without_pdf_encoding() {
 
 #[test]
 fn p2_form_resources_and_budget_and_cycle() {
-    use pdfword_engine::content::{Event, PathSegment};
+    use stardust_sea_pdf_engine::content::{Event, PathSegment};
     let mut pdf = Pdf::new();
     let mut entries=pdf.pages(CATALOG,PAGES,b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm 5 0 R /Cycle 6 0 R >> >> /Contents 4 0 R >>");
     let page = b"/Fm Do 10 20 m 12 20 l S /Cycle Do";
@@ -1222,7 +1222,7 @@ fn p2_form_resources_and_budget_and_cycle() {
 
 #[test]
 fn p3_direct_type3_uses_charproc_paint_for_all_visible_modes() {
-    use pdfword_engine::content::{Event, FillRule, PathSegment};
+    use stardust_sea_pdf_engine::content::{Event, FillRule, PathSegment};
 
     let mut pdf = Pdf::new();
     let mut entries = pdf.pages(CATALOG, PAGES,
@@ -1275,7 +1275,7 @@ fn p3_direct_type3_uses_charproc_paint_for_all_visible_modes() {
 
 #[test]
 fn p3_text_clipping_preserves_glyph_indices_until_end_text() {
-    use pdfword_engine::content::Event;
+    use stardust_sea_pdf_engine::content::Event;
     let mut pdf = Pdf::new();
     let mut entries = pdf.pages(
         CATALOG,
@@ -1323,7 +1323,7 @@ fn p3_text_clipping_preserves_glyph_indices_until_end_text() {
 
 #[test]
 fn p3_inline_images_use_raw_length_and_flate_stream_boundary() {
-    use pdfword_engine::content::Event;
+    use stardust_sea_pdf_engine::content::Event;
     let raw = b" EI \x01\x02";
     let mut zlib = ZlibEncoder::new(Vec::new(), Compression::none());
     zlib.write_all(raw).expect("寫入 RGB");
@@ -1361,8 +1361,14 @@ fn p3_inline_images_use_raw_length_and_flate_stream_boundary() {
     assert_eq!(a.asset.rgba(), b.asset.rgba());
     assert_eq!(b.corners, [[10., 21.], [11., 21.], [11., 20.], [10., 20.]]);
     assert_ne!(a.source.offset, b.source.offset);
-    assert_eq!(a.interpolate, pdfword_engine::image::Interpolation::Off);
-    assert_eq!(b.interpolate, pdfword_engine::image::Interpolation::On);
+    assert_eq!(
+        a.interpolate,
+        stardust_sea_pdf_engine::image::Interpolation::Off
+    );
+    assert_eq!(
+        b.interpolate,
+        stardust_sea_pdf_engine::image::Interpolation::On
+    );
     assert!(document.buffer_usage().live >= 16);
     drop(scene);
     assert_eq!(document.buffer_usage().live, 0);
@@ -1370,7 +1376,7 @@ fn p3_inline_images_use_raw_length_and_flate_stream_boundary() {
 
 #[test]
 fn p3_image_indexed_decode_masks_and_shared_placements() {
-    use pdfword_engine::content::Event;
+    use stardust_sea_pdf_engine::content::Event;
     let mut pdf = Pdf::new();
     let mut entries = pdf.pages(CATALOG, PAGES,
         b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /I 5 0 R /K 6 0 R /S 7 0 R /M 9 0 R >> >> >>");
@@ -1418,7 +1424,7 @@ fn p3_image_indexed_decode_masks_and_shared_placements() {
 
 #[test]
 fn p3_jpeg_xobject_and_inline_scale_and_return_budget_after_fault() {
-    use pdfword_engine::content::Event;
+    use stardust_sea_pdf_engine::content::Event;
 
     let jpeg = include_bytes!("fixtures/p3-image/wide.jpg");
     let mut content = b"/J Do BI /W 4097 /H 8 /CS /RGB /BPC 8 /F /DCT ID ".to_vec();
@@ -1462,7 +1468,7 @@ fn p3_jpeg_xobject_and_inline_scale_and_return_budget_after_fault() {
 /// 邊長上限為 4,096。A4 300 DPI 的掃描在此範圍內，不會降低解析度。
 #[test]
 fn p3_images_up_to_4096_keep_their_resolution() {
-    use pdfword_engine::content::Event;
+    use stardust_sea_pdf_engine::content::Event;
 
     let half = include_bytes!("fixtures/p3-image/half.jpg").as_slice();
     let gray = |width: usize| (width, 1, "/ColorSpace /DeviceGray", vec![90; width]);
@@ -1511,7 +1517,7 @@ fn p3_images_up_to_4096_keep_their_resolution() {
 
 #[test]
 fn p3_jpeg_photo_resolves_progressive_pixels_in_source_row_order() {
-    use pdfword_engine::content::Event;
+    use stardust_sea_pdf_engine::content::Event;
 
     let jpeg = include_bytes!("fixtures/p3-image/photo.jpg");
     let mut pdf = Pdf::new();
@@ -1557,7 +1563,7 @@ fn p3_jpeg_photo_resolves_progressive_pixels_in_source_row_order() {
 
 #[test]
 fn p3_scene_preserves_nested_nonrectangular_clips_and_opacity() {
-    use pdfword_engine::content::{ClipShape, Event, FillRule, PathSegment};
+    use stardust_sea_pdf_engine::content::{ClipShape, Event, FillRule, PathSegment};
 
     let mut pdf = Pdf::new();
     let mut entries = pdf.pages(CATALOG, PAGES,
@@ -1625,7 +1631,7 @@ fn p3_scene_preserves_nested_nonrectangular_clips_and_opacity() {
 
 #[test]
 fn p3_scene_distinguishes_stroke_ctm_from_path_construction_ctm() {
-    use pdfword_engine::content::{BlendMode, Event, PathSegment};
+    use stardust_sea_pdf_engine::content::{BlendMode, Event, PathSegment};
 
     let mut pdf = Pdf::new();
     let mut entries = pdf.pages(
@@ -1674,7 +1680,7 @@ fn p3_scene_distinguishes_stroke_ctm_from_path_construction_ctm() {
     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(matches!(
         doc.read_scene(0),
-        Err(error) if error.code == pdfword_engine::Error::Cancelled
+        Err(error) if error.code == stardust_sea_pdf_engine::Error::Cancelled
     ));
     assert_eq!(doc.buffer_usage().live, 0);
 }

@@ -6,7 +6,7 @@ if (!$Ubuntu) { $data='target/raster-h' }
 New-Item -ItemType Directory -Force $data | Out-Null
 Copy-Item "$PSScriptRoot/Cargo.toml.in" "$data/Cargo.toml"
 Copy-Item "$PSScriptRoot/Cargo.lock","$PSScriptRoot/probe.rs" $data
-$pool=Get-Content crates/pdfword-engine/src/buffers.rs -Raw
+$pool=Get-Content crates/stardust-sea-pdf-engine/src/buffers.rs -Raw
 [IO.File]::WriteAllText("$pwd/$data/pool.rs",$pool.Substring(0,$pool.IndexOf('#[cfg(test)]')).Replace("`r",''))
 Push-Location $data
 try {

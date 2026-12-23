@@ -6,7 +6,7 @@ import subprocess
 from shutil import which
 
 root = Path(__file__).resolve().parents[3]
-src = root / "crates/pdfword-engine/src"
+src = root / "crates/stardust-sea-pdf-engine/src"
 
 
 def build(source, exe):

@@ -95,26 +95,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "pdfword"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "jpeg-encoder",
- "pdfword-engine",
- "quick-xml",
- "rawzip",
-]
-
-[[package]]
-name = "pdfword-engine"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "jpeg-decoder",
- "skrifa",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -172,6 +152,26 @@ checksum = "819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68"
 dependencies = [
  "bytemuck",
  "read-fonts",
+]
+
+[[package]]
+name = "stardust-sea-pdf"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "jpeg-encoder",
+ "quick-xml",
+ "rawzip",
+ "stardust-sea-pdf-engine",
+]
+
+[[package]]
+name = "stardust-sea-pdf-engine"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "jpeg-decoder",
+ "skrifa",
 ]
 
 [[package]]

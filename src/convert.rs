@@ -2,8 +2,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use pdfword_engine::document::PdfDocument;
-use pdfword_engine::{Limits, Request};
+use stardust_sea_pdf_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::{Limits, Request};
 
 use crate::model::PageLayout;
 use crate::{extract, layout};
@@ -51,11 +51,12 @@ pub fn prepare(bytes: &[u8], cancel: &AtomicBool) -> Result<(Vec<PageLayout>, f3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pdfword_engine::content::Event;
+    use stardust_sea_pdf_engine::content::Event;
 
     #[test]
     fn identity_v_survives_scene_projection_layout_and_docx() {
-        let pdf = include_bytes!("../crates/pdfword-engine/tests/fixtures/p3-font/vertical.pdf");
+        let pdf =
+            include_bytes!("../crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/vertical.pdf");
         let cancel = AtomicBool::new(false);
         let scene = PdfDocument::open(pdf, Limits::default(), &cancel)
             .expect("合成垂直 PDF")

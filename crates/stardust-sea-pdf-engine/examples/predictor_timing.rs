@@ -1,6 +1,6 @@
 //! 量測單一 64 MiB 等級內容串流的預測器還原耗時。
 //!
-//! 以 `cargo run --release --offline --locked -p pdfword-engine --example predictor_timing` 執行。
+//! 以 `cargo run --release --offline --locked -p stardust-sea-pdf-engine --example predictor_timing` 執行。
 //! 每個情境建立一份合成 PDF，交錯執行 `ROUNDS` 輪，計時範圍只含 `visit_page_contents`。
 #![forbid(unsafe_code)]
 
@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use pdfword_engine::Limits;
-use pdfword_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::Limits;
+use stardust_sea_pdf_engine::document::PdfDocument;
 
 const ROUNDS: usize = 7;
 const ROW_BYTES: usize = 8192;

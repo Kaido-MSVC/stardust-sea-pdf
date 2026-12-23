@@ -1,7 +1,7 @@
 //! 測試工具。輸入 PDF、頁索引、事件索引、輸出路徑。限零旋轉、單位比例與黑色不透明填色。
 //! mode 0 匯出填色路徑，mode 2 匯出法向帶測試的裝置映射與半徑。
 #![forbid(unsafe_code)]
-use pdfword_engine::{
+use stardust_sea_pdf_engine::{
     Limits, Rotation,
     content::{Event, Matrix},
     document::PdfDocument,
@@ -25,7 +25,7 @@ fn main() {
     assert!(args.next().is_none());
     assert!(
         std::fs::metadata(&input).expect("檔案資訊").len()
-            <= pdfword_engine::MAX_INPUT_BYTES as u64
+            <= stardust_sea_pdf_engine::MAX_INPUT_BYTES as u64
     );
     let data = std::fs::read(input).expect("本機測例");
     let cancel = AtomicBool::new(false);
@@ -41,7 +41,7 @@ fn main() {
     assert_eq!(text.fill_alpha, 1.);
     assert_eq!(text.fill, [0.; 3]);
     assert!(!text.char_proc && text.clip_id.is_none());
-    assert_eq!(text.blend_mode, pdfword_engine::content::BlendMode::Normal);
+    assert_eq!(text.blend_mode, stardust_sea_pdf_engine::content::BlendMode::Normal);
     let size = [r - l, t - b].map(|n| {
         (n * (4096. / (r - l).max(t - b)).min(2.))
             .round()
@@ -82,10 +82,10 @@ fn main() {
 fn write_geometry(
     mut geometry: std::fs::File,
     [width, height]: [u32; 2],
-    text: &pdfword_engine::content::Text,
-    map: pdfword_engine::content::Matrix,
+    text: &stardust_sea_pdf_engine::content::Text,
+    map: stardust_sea_pdf_engine::content::Matrix,
 ) {
-    use pdfword_engine::content::PathSegment;
+    use stardust_sea_pdf_engine::content::PathSegment;
     writeln!(geometry, "{width} {height}").expect("畫布尺寸");
     let output_point = |out: &mut std::fs::File, [x, y]: [f64; 2]| {
         write!(out, " {x:.17e} {y:.17e}").expect("輸出裝置座標");

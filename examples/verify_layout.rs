@@ -1,6 +1,6 @@
 //! 驗證相容版面能在六份基準實檔建構。
 #![forbid(unsafe_code)]
-use pdfword::{convert, model::Block};
+use stardust_sea_pdf::{convert, model::Block};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::{env, fs, io};

@@ -2,7 +2,7 @@
     [Parameter(Mandatory)]
     [string]$FixtureRoot,
 
-    [string]$Cli = (Join-Path $PSScriptRoot '../target/debug/pdfword-cli.exe')
+    [string]$Cli = (Join-Path $PSScriptRoot '../target/debug/stardust-sea-pdf.exe')
 )
 
 $ErrorActionPreference = 'Stop'

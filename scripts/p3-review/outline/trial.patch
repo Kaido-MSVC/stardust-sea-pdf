@@ -1,7 +1,7 @@
-diff --git a/crates/pdfword-engine/src/font/embedded.rs b/crates/pdfword-engine/src/font/embedded.rs
+diff --git a/crates/stardust-sea-pdf-engine/src/font/embedded.rs b/crates/stardust-sea-pdf-engine/src/font/embedded.rs
 index c9f1127..d34a642 100644
---- a/crates/pdfword-engine/src/font/embedded.rs
-+++ b/crates/pdfword-engine/src/font/embedded.rs
+--- a/crates/stardust-sea-pdf-engine/src/font/embedded.rs
++++ b/crates/stardust-sea-pdf-engine/src/font/embedded.rs
 @@ -130,6 +130,29 @@ impl Embedded {
                  let Some(gid) = gid else { return Ok(None) };
                  let outlines = font.outline_glyphs();

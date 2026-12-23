@@ -1,5 +1,5 @@
 [package]
-name = "pdfword-engine-fuzz"
+name = "stardust-sea-pdf-engine-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -13,7 +13,7 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-pdfword-engine = { path = "../crates/pdfword-engine" }
+stardust-sea-pdf-engine = { path = "../crates/stardust-sea-pdf-engine" }
 
 [[bin]]
 name = "open_document"

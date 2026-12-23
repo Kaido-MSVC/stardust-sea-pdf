@@ -1,7 +1,9 @@
 //! 將 Scene 投影為 PDF 原始檢視或相容顯示檢視。
 
-use pdfword_engine::content::{Event, FillRule as SceneFill, Path, PathSegment, Scene, Text};
-use pdfword_engine::{Error, Geometry, Mapping, Request, Result, Rotation};
+use stardust_sea_pdf_engine::content::{
+    Event, FillRule as SceneFill, Path, PathSegment, Scene, Text,
+};
+use stardust_sea_pdf_engine::{Error, Geometry, Mapping, Request, Result, Rotation};
 
 use crate::model::Rect;
 use crate::raw_page::{
@@ -79,7 +81,7 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
     for event in &scene.events {
         match event {
             Event::Text(text) => {
-                if text.blend_mode != pdfword_engine::content::BlendMode::Normal
+                if text.blend_mode != stardust_sea_pdf_engine::content::BlendMode::Normal
                     || text.clip_id.is_some()
                     || !(opaque(text.fill_alpha) && opaque(text.stroke_alpha))
                 {
@@ -101,7 +103,7 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
             | Event::Hidden(_) => return Err(Error::Unsupported),
             Event::Path(path) => {
                 previous_text = None;
-                if path.blend_mode != pdfword_engine::content::BlendMode::Normal
+                if path.blend_mode != stardust_sea_pdf_engine::content::BlendMode::Normal
                     || path.clip_id.is_some()
                     || !(opaque(path.fill_alpha) && opaque(path.stroke_alpha))
                 {
@@ -334,8 +336,8 @@ mod tests {
 
     #[test]
     fn projections_apply_user_unit_once_and_keep_source_group() {
-        use pdfword_engine::content::Matrix;
-        use pdfword_engine::{Cluster, Source};
+        use stardust_sea_pdf_engine::content::Matrix;
+        use stardust_sea_pdf_engine::{Cluster, Source};
         let geometry = Geometry {
             visible: [10., 20., 110., 220.],
             unit: 2.,
@@ -351,9 +353,9 @@ mod tests {
         };
         let make_text = |source| Text {
             char_proc: false,
-            stroke_style: pdfword_engine::content::TextStroke::default(),
+            stroke_style: stardust_sea_pdf_engine::content::TextStroke::default(),
             synthetic_blank: None,
-            blend_mode: pdfword_engine::content::BlendMode::Normal,
+            blend_mode: stardust_sea_pdf_engine::content::BlendMode::Normal,
             outline: None,
             glyph_transform: Matrix([1., 0., 0., 1., 0., 0.]),
             cluster: Cluster {

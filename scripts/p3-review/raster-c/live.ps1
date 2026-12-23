@@ -4,7 +4,7 @@ $d='target/raster-c'
 $env:CARGO_TARGET_DIR="$pwd/target"
 & "$c/stage.ps1"
 # 僅在暫存的模組入口開放文件池，其他模組直接指回產品原始碼。
-$src=(Resolve-Path crates/pdfword-engine/src).Path.Replace('\','/')
+$src=(Resolve-Path crates/stardust-sea-pdf-engine/src).Path.Replace('\','/')
 $root=Get-Content "$src/lib.rs" -Raw
 $root=$root -replace '(?m)^(pub )?mod (buffers|content|filters|image);',('#[path="'+$src+'/$2.rs"] $1mod $2;')
 foreach($m in 'syntax','jpeg','font'){
@@ -34,7 +34,7 @@ if (!$root.Contains('#![forbid(unsafe_code)]') -or !$root.Contains('self.peak=se
 $root+=Get-Content "$c/live.rs" -Raw
 [IO.File]::WriteAllText("$pwd/$d/live.rs",$root)
 $flags=@()
-foreach($manifest in 'crates/pdfword-engine/Cargo.toml',"$d/Cargo.toml"){
+foreach($manifest in 'crates/stardust-sea-pdf-engine/Cargo.toml',"$d/Cargo.toml"){
     $artifacts=cargo +1.85.0 build --release --locked --offline --manifest-path $manifest --message-format=json | ConvertFrom-Json
     if ($LASTEXITCODE) { throw 'build' }
     foreach($a in $artifacts){

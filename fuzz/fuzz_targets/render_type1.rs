@@ -8,9 +8,9 @@
 use std::sync::atomic::AtomicBool;
 
 use libfuzzer_sys::fuzz_target;
-use pdfword_engine::Limits;
-use pdfword_engine::candidate::{Dpi, Page};
-use pdfword_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::Limits;
+use stardust_sea_pdf_engine::candidate::{Dpi, Page};
+use stardust_sea_pdf_engine::document::PdfDocument;
 
 const EEXEC_SEED: u16 = 55_665;
 

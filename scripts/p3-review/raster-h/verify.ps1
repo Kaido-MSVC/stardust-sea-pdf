@@ -12,7 +12,7 @@ foreach ($marker in 'Ubuntu 24.04.5 LTS','host: x86_64-unknown-linux-gnu','PASS-
 if (!($win -ceq 'host: x86_64-pc-windows-msvc')) {throw 'Windows'}
 foreach ($name in 'Cargo.toml','Cargo.lock','probe.rs','pool.rs') {
     if ($name -eq 'pool.rs') {
-        $pool=Get-Content crates/pdfword-engine/src/buffers.rs -Raw
+        $pool=Get-Content crates/stardust-sea-pdf-engine/src/buffers.rs -Raw
         $inputBytes=[Text.Encoding]::UTF8.GetBytes($pool.Substring(0,$pool.IndexOf('#[cfg(test)]')).Replace("`r",''))
         $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($inputBytes))
     } else {

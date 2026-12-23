@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::{env, fs, io};
 
-use pdfword_engine::content::Event;
-use pdfword_engine::document::PdfDocument;
-use pdfword_engine::{Limits, Mapping};
+use stardust_sea_pdf_engine::content::Event;
+use stardust_sea_pdf_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::{Limits, Mapping};
 
 const FIXTURES: [(&str, usize); 6] = [
     ("填表範例(贈與稅).pdf", 1),

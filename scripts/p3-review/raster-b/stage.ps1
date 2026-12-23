@@ -6,10 +6,10 @@ if ($LASTEXITCODE) { throw '固定版補丁重建失敗' }
 Copy-Item "$dir/Cargo.toml.in" "$Destination/Cargo.toml"
 Copy-Item "$dir/Cargo.lock","$dir/probe.rs","$dir/stroke-probe.rs" $Destination
 $assets = New-Item -ItemType Directory "$Destination/stroke-assets"
-Copy-Item 'crates/pdfword-engine/tests/fixtures/p3-font/vertical.pdf',
-    'crates/pdfword-engine/tests/fixtures/p3-font/test.ttf',
-    'crates/pdfword-engine/tests/fixtures/p3-image/photo.jpg' $assets
-$pool = [IO.File]::ReadAllText((Resolve-Path 'crates/pdfword-engine/src/buffers.rs'))
+Copy-Item 'crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/vertical.pdf',
+    'crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/test.ttf',
+    'crates/stardust-sea-pdf-engine/tests/fixtures/p3-image/photo.jpg' $assets
+$pool = [IO.File]::ReadAllText((Resolve-Path 'crates/stardust-sea-pdf-engine/src/buffers.rs'))
 $pool = $pool.Substring(0, $pool.IndexOf('#[cfg(test)]')).Replace([string][char]13, '')
 $adapter = @'
 impl BufferPool {

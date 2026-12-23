@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use pdfword_engine::{Limits, content::Event, document::PdfDocument};
+use stardust_sea_pdf_engine::{Limits, content::Event, document::PdfDocument};
 use std::{error::Error, fs::File, io::Read, sync::atomic::AtomicBool};
 
 fn main() -> Result<(), Box<dyn Error>> {

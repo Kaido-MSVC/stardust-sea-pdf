@@ -5,12 +5,12 @@ Windows x64、Rust 1.85.0、Release，從專案根目錄執行。只讀取已核
 ~~~powershell
 $run = (New-Item -ItemType Directory -Path "target/green-$([guid]::NewGuid())").FullName
 $env:P3_PDF_FIXTURES = 'D:/projects/pdfword/pdf-test'
-cargo +1.85.0 test -p pdfword-engine --lib --release --locked --offline -- --ignored --nocapture --test-threads=1 real_green_events > "$run/replay.log"
+cargo +1.85.0 test -p stardust-sea-pdf-engine --lib --release --locked --offline -- --ignored --nocapture --test-threads=1 real_green_events > "$run/replay.log"
 if ($LASTEXITCODE) { throw '實檔探針失敗' }
 Get-Content "$run/replay.log" | ForEach-Object {
     if ($_ -match '(green gid=.*)$') { $Matches[1] }
 } | Set-Content -Encoding ascii "$run/events.txt"
-cargo +1.85.0 test -p pdfword-engine --lib --release --locked --offline -- --nocapture --test-threads=1 green::tests > "$run/test.log"
+cargo +1.85.0 test -p stardust-sea-pdf-engine --lib --release --locked --offline -- --nocapture --test-threads=1 green::tests > "$run/test.log"
 if ($LASTEXITCODE) { throw '合成測試失敗' }
 Get-Content "$run/test.log" | ForEach-Object {
     if ($_ -match '(curve x=\d+ y=1 lo=.*|cancel_ns=\d+|mask=\[\[.*)$') { $Matches[1] }
@@ -31,7 +31,7 @@ python -B scripts/p3-review/green/check.py $run
 
 [check.py](check.py) 不呼叫 Rust。合成中心線 B=(3t,3t²/2)，半徑 1/8，裝置映射 (x+1/2,y/4+5/4)。嚴格單調且 r|κ|≤1/24。x=t 的三倍加偏移，裝置 y 恆在第二列，x 落在前四格。對 x≤(c+1)/2 的界線，t>0 時法向座標 s≥(3−c/(2t))√(1+t²)。以 2¹⁹ 個 t 子區間及 2⁴⁸ 固定尺度、整數平方根向外取界。每段內含與外包的 s 區間分別積分正 Jacobian (3√(1+t²)−s/(1+t²))/4。累加上下界後，檢查四個非零格真值區間均在 Rust 輸出界內，且兩端 A8 相同，再比較含所有透明格的 6×3 遮罩。見 [results.txt](results.txt)。
 
-[鏡射剪切案例](../../../crates/pdfword-engine/src/render/stroke/scene/offset_probe/union/green.rs) 的水平中心線長 3，映射 (−x+y+9/4,2y+1)，半徑 1/8。畫布左側裁去負 x，兩列各高 1/4，前兩欄每格面積 1/4，第三欄分別為 3/64、5/64，故 A8 為 64、12、20。其他格為零。這是解析式回歸，未測任意 PDF 裁切鏈。
+[鏡射剪切案例](../../../crates/stardust-sea-pdf-engine/src/render/stroke/scene/offset_probe/union/green.rs) 的水平中心線長 3，映射 (−x+y+9/4,2y+1)，半徑 1/8。畫布左側裁去負 x，兩列各高 1/4，前兩欄每格面積 1/4，第三欄分別為 3/64、5/64，故 A8 為 64、12、20。其他格為零。這是解析式回歸，未測任意 PDF 裁切鏈。
 
 ## 實檔重疊及工作見證
 

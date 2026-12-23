@@ -33,7 +33,7 @@ def run(exe, binary):
     child = subprocess.Popen(  # noqa: S603
         [exe, "--ignored", "--exact", TEST, "--nocapture"],
         env=env,
-        cwd=Path(__file__).resolve().parents[3] / "crates/pdfword-engine",
+        cwd=Path(__file__).resolve().parents[3] / "crates/stardust-sea-pdf-engine",
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )

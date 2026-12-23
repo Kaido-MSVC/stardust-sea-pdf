@@ -81,7 +81,7 @@ foreach ($part in 'formal','rest') {
     foreach ($mode in 'standalone','event') {
         $env:P3_SECTION = $mode
         $env:P3_SECTION_OUT = "$run/$mode"
-        cargo +1.85.0 test -p pdfword-engine --lib --release --locked --offline -- --ignored --nocapture --test-threads=1 real_green_events > "$run/$mode-$part.log"
+        cargo +1.85.0 test -p stardust-sea-pdf-engine --lib --release --locked --offline -- --ignored --nocapture --test-threads=1 real_green_events > "$run/$mode-$part.log"
         if ($LASTEXITCODE) { throw "$part $mode" }
     }
 }

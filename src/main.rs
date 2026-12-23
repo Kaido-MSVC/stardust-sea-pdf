@@ -9,13 +9,13 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
-use pdfword::jpg::Quality;
-use pdfword::pages::{self, Outcome};
-use pdfword_engine::candidate::Dpi;
-use pdfword_engine::document::PdfDocument;
-use pdfword_engine::{Limits, MAX_INPUT_BYTES};
+use stardust_sea_pdf::jpg::Quality;
+use stardust_sea_pdf::pages::{self, Outcome};
+use stardust_sea_pdf_engine::candidate::Dpi;
+use stardust_sea_pdf_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::{Limits, MAX_INPUT_BYTES};
 
-const USAGE: &str = "用法：pdfword-cli --inspect <PDF 路徑>\n      pdfword-cli --convert <PDF 路徑> <DOCX 路徑>\n      pdfword-cli --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300]（驗收用，逐頁輸出 PNG，預設 144）\n      pdfword-cli --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100]（逐頁輸出 JPG，預設 144 DPI、品質 90）";
+const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑>\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑>\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100]（逐頁輸出 JPG，預設 144 DPI、品質 90）";
 
 /// 輸出資料夾之後的參數。
 #[derive(Debug, PartialEq, Eq)]
@@ -113,10 +113,11 @@ fn main() -> ExitCode {
                 pages::export(&input, folder, stem, style, &cancel, report)
             });
         }
-        let result = pdfword::convert::prepare(&input, &cancel).and_then(|(pages, size)| {
-            pdfword::output::commit_docx(Path::new(&output), &pages, size, &cancel)
-                .map_err(|error| format!("無法提交 DOCX（{}）", error.kind()))
-        });
+        let result =
+            stardust_sea_pdf::convert::prepare(&input, &cancel).and_then(|(pages, size)| {
+                stardust_sea_pdf::output::commit_docx(Path::new(&output), &pages, size, &cancel)
+                    .map_err(|error| format!("無法提交 DOCX（{}）", error.kind()))
+            });
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

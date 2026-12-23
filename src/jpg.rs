@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use jpeg_encoder::{
     Density, Encoder, EncodingError, ImageBuffer, JpegColorType, SamplingFactor, rgb_to_ycbcr,
 };
-use pdfword_engine::candidate::{Dpi, Image};
+use stardust_sea_pdf_engine::candidate::{Dpi, Image};
 
 /// 單頁編碼後的上限。4096×4096 的 RGB 原始像素為 48 MiB。
 const MAX_BYTES: usize = 64 << 20;

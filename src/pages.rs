@@ -6,9 +6,9 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use pdfword_engine::candidate::{Dpi, Image, Page};
-use pdfword_engine::document::PdfDocument;
-use pdfword_engine::{Error, Limits};
+use stardust_sea_pdf_engine::candidate::{Dpi, Image, Page};
+use stardust_sea_pdf_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::{Error, Limits};
 
 use crate::jpg::{self, Quality};
 use crate::output;

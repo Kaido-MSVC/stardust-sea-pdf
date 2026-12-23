@@ -1,6 +1,6 @@
 """逐頁渲染的時間與峰值工作集量測（Windows）。
 
-用法：py -3 run.py <pdfword-cli.exe> <PDF 資料夾> <輸出資料夾> [輪數=3] [DPI=144,200,300] [jpg]
+用法：py -3 run.py <stardust-sea-pdf.exe> <PDF 資料夾> <輸出資料夾> [輪數=3] [DPI=144,200,300] [jpg]
 
 每份 PDF 各跑一個程序。圖片寫入 <輸出資料夾>/<DPI>/<輪>/<檔案索引>/page-*.png，
 統計寫入 <輸出資料夾>/<DPI>.json。最後加上 jpg 時改量 --jpg 的預設品質。檔案只以排序後的索引代稱，不記錄檔名。

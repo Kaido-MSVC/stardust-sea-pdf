@@ -9,7 +9,7 @@ use crate::raw_page::{FillRule, PathPointKind, RawGlyph, RawPage, RawPath, Rgba,
 /// # Errors
 ///
 /// 超過版面分析限制或需要重放點陣圖。
-pub fn project(page: RawPage) -> Result<PageData, pdfword_engine::Error> {
+pub fn project(page: RawPage) -> Result<PageData, stardust_sea_pdf_engine::Error> {
     let width = page.width;
     let height = page.height;
     let mut data = PageData {
@@ -23,7 +23,7 @@ pub fn project(page: RawPage) -> Result<PageData, pdfword_engine::Error> {
         project_path(path, &mut data, &mut shapes);
     }
     if shapes.len() > 5000 || data.rulings.len() > 4000 {
-        return Err(pdfword_engine::Error::Limit);
+        return Err(stardust_sea_pdf_engine::Error::Limit);
     }
     if !figures::detect(
         &shapes,
@@ -33,7 +33,7 @@ pub fn project(page: RawPage) -> Result<PageData, pdfword_engine::Error> {
     )
     .is_empty()
     {
-        return Err(pdfword_engine::Error::Render);
+        return Err(stardust_sea_pdf_engine::Error::Render);
     }
     Ok(data)
 }

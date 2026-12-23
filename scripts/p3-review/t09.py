@@ -1,6 +1,6 @@
 """規格 T09：與舊版同機、同來源、同為相容模式的五輪交錯比較。
 
-用法：python t09.py <舊版 pdfword-cli> <新版 pdfword-cli> <實檔資料夾> <輸出 CSV>
+用法：python t09.py <舊版 stardust-sea-pdf> <新版 stardust-sea-pdf> <實檔資料夾> <輸出 CSV>
 
 - old：舊版相容轉換。
 - convert：新版 `--convert`，現有預設輸出。

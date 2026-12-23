@@ -8,9 +8,9 @@ use std::fmt::Write;
 use std::sync::atomic::AtomicBool;
 
 use libfuzzer_sys::fuzz_target;
-use pdfword_engine::Limits;
-use pdfword_engine::candidate::{Dpi, Page};
-use pdfword_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::Limits;
+use stardust_sea_pdf_engine::candidate::{Dpi, Page};
+use stardust_sea_pdf_engine::document::PdfDocument;
 
 struct Input<'a>(&'a [u8]);
 
@@ -272,7 +272,7 @@ fn effects(seed: &[u8]) -> Vec<Vec<u8>> {
 
 fn document(content: &str, objects: Vec<Vec<u8>>) -> Vec<u8> {
     const FONT: &[u8] =
-        include_bytes!("../../crates/pdfword-engine/tests/fixtures/p3-font/test.ttf");
+        include_bytes!("../../crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/test.ttf");
     let mut bodies = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
