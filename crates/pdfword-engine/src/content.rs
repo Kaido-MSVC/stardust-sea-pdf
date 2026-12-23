@@ -51,6 +51,7 @@ impl Matrix {
     ///
     /// 結果不可表示時回報座標錯誤。
     #[expect(clippy::many_single_char_names, reason = "係數沿用 PDF 仿射矩陣記號")]
+    #[inline]
     pub fn point(self, [x, y]: [f64; 2]) -> Result<[f64; 2]> {
         let [a, b, c, d, e, f] = self.0;
         let point = [a * x + c * y + e, b * x + d * y + f];

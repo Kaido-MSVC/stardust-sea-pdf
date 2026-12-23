@@ -395,6 +395,7 @@ impl<'a> Resampler<'a> {
     }
 
     /// 裝置像素的顏色，已預乘。像素必須位於建立時的範圍內。
+    #[inline]
     pub(super) fn pixel(&self, x: usize, y: usize, meter: &mut Meter<'_>) -> Result<Texel> {
         let texel = match &self.plan {
             Plan::Center => {

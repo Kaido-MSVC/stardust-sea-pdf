@@ -61,6 +61,7 @@ impl<'a> Meter<'a> {
         self.event = self.ceiling;
     }
 
+    #[inline]
     pub(super) fn pay(&mut self, amount: usize) -> Result<()> {
         cancelled(self.cancel)?;
         self.event = self.event.checked_sub(amount).ok_or(Error::Limit)?;
@@ -529,6 +530,7 @@ fn evaluate(points: [Point; 4], t: f64) -> Point {
     std::array::from_fn(|k| (0..4).map(|i| w[i] * points[i][k]).sum())
 }
 
+#[inline]
 pub(super) fn coordinate(value: usize) -> Result<f64> {
     u32::try_from(value)
         .map(f64::from)

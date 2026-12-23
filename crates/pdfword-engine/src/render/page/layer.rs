@@ -136,6 +136,7 @@ impl Layer {
     }
 
     /// 將 `paint` 給出的來源疊到一列。引數是欄位置，回傳來源與覆蓋率。
+    #[inline]
     pub(super) fn blend(
         &mut self,
         y: usize,
@@ -144,14 +145,19 @@ impl Layer {
     ) -> Result<()> {
         let range = self.range(y, start, end)?;
         self.touch(y, start, end);
-        let mut shape = self.shape.as_mut().map(|shape| &mut shape[range.clone()]);
-        for (step, pixel) in self.pixels[range].iter_mut().enumerate() {
-            let Some((paint, coverage)) = paint(start + step)? else {
-                continue;
-            };
-            *pixel = paint.over(*pixel, coverage);
-            if let Some(shape) = &mut shape {
-                shape[step] = paint.union(shape[step], coverage);
+        let pixels = self.pixels[range.clone()].iter_mut();
+        if let Some(shape) = &mut self.shape {
+            for ((x, pixel), alpha) in (start..).zip(pixels).zip(&mut shape[range]) {
+                if let Some((paint, coverage)) = paint(x)? {
+                    *pixel = paint.over(*pixel, coverage);
+                    *alpha = paint.union(*alpha, coverage);
+                }
+            }
+            return Ok(());
+        }
+        for (x, pixel) in (start..).zip(pixels) {
+            if let Some((paint, coverage)) = paint(x)? {
+                *pixel = paint.over(*pixel, coverage);
             }
         }
         Ok(())
@@ -543,6 +549,7 @@ impl Replay<'_> {
 pub(super) const REPLAYS: usize = MAX_REPLAYS;
 
 /// 覆蓋率乘上遮罩。
+#[inline]
 pub(super) fn masked(coverage: u8, mask: Option<&Mask>, x: usize, y: usize) -> u8 {
     let Some(mask) = mask else {
         return coverage;

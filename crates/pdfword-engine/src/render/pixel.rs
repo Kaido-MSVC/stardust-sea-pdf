@@ -54,6 +54,7 @@ impl Paint {
     }
 
     /// 已預乘 alpha 的顏色，例如圖片像素，再整體乘上 `opacity`。
+    #[inline]
     pub(super) fn premultiplied(
         [r, g, b, a]: [f64; 4],
         opacity: f64,
@@ -71,6 +72,7 @@ impl Paint {
     }
 
     /// 以覆蓋率 `coverage` 疊到目的像素。覆蓋率與透明度各乘一次。
+    #[inline]
     pub(super) fn over(&self, destination: Pixel, coverage: u8) -> Pixel {
         // 其餘模式需要除法，改用浮點。目的地透明時結果與 `Normal` 相同。
         if !matches!(self.mode, BlendMode::Normal | BlendMode::Multiply) && destination[3] > 0 {
@@ -110,6 +112,7 @@ impl Paint {
         clippy::cast_precision_loss,
         reason = "刻度不超過 2³²，可精確表示"
     )]
+    #[inline(never)]
     fn mix(&self, destination: Pixel, coverage: u8) -> Pixel {
         let full = FULL as f64;
         let opacity = self.opacity as f64 / full;
