@@ -1,5 +1,6 @@
 #![no_main]
-//! 整頁渲染：描邊、虛線、裁切、透明度、圖片取樣、色彩類型與拼接圖片。
+//! 整頁渲染：描邊、虛線、裁切、透明度、圖片取樣、色彩類型、拼接圖片，
+//! 以及漸層、重複圖樣、透明群組、軟遮罩與混合模式。
 //!
 //! 位元組逐一解讀成繪圖指令，因此幾乎每個輸入都能走到渲染核心，
 //! 不會大多停在語法錯誤。數值涵蓋零、極小、極大與一般座標。
@@ -102,7 +103,12 @@ impl Input<'_> {
                 state.depth += 1;
                 (0, "q")
             }
-            20 => (0, ["/H gs", "/M gs"][usize::from(kind / 24) % 2]),
+            20 => {
+                let names = [
+                    "/H gs", "/M gs", "/L gs", "/A gs", "/D gs", "/U gs", "/N gs",
+                ];
+                (0, names[usize::from(kind / 24) % 7])
+            }
             21 if kind >= 192 => {
                 // 兩張相鄰繪製、共用一條邊的圖片。
                 let [x, y, w, h] = [
@@ -121,6 +127,20 @@ impl Input<'_> {
                 self.numbers(6, out)?;
                 writeln!(out, "cm /X{} Do Q", kind / 24 % 4).ok()?;
                 return Some(());
+            }
+            22 if kind >= 48 => {
+                let names = [
+                    "/C cs /P0 scn",
+                    "/C CS /P1 SCN",
+                    "/U cs .9 .2 .4 /P2 scn",
+                    "/C cs /P3 scn",
+                    "/S0 sh",
+                    "/S1 sh",
+                    "/G0 Do",
+                    "/G1 Do",
+                    "0 g 0 G",
+                ];
+                (0, names[usize::from(kind / 24 - 2) % 9])
             }
             22 => {
                 write!(out, "{} M ", self.number()?.abs()).ok()?;
@@ -188,19 +208,81 @@ fn images(width: u8, height: u8, seed: &[u8]) -> Vec<Vec<u8>> {
     ]
 }
 
-fn document(content: &str, images: Vec<Vec<u8>>) -> Vec<u8> {
+/// 圖樣、群組與遮罩。尺寸、間距與矩陣來自輸入，用完後補上一般數值。
+///
+/// 快取的物件會保留位數很多的數值，直到文件釋放。此處只取六位小數，
+/// 結束時才能檢查緩衝區是否歸還。
+fn effects(seed: &[u8]) -> Vec<Vec<u8>> {
+    let mut input = Input(seed);
+    let mut numbers = |count: usize| {
+        (0..count)
+            .map(|i| {
+                let value = input.number().unwrap_or((i * 5 % 7) as f64 + 1.);
+                ((value * 1e6).round() / 1e6).to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let ramp = "/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 .5 1] /N 1 >>";
+    let tiling = |paint: u8, step: String, matrix: String, content: &str| {
+        let (x, y) = step.split_once(' ').expect("兩個數值");
+        stream(
+            &format!(
+                "/PatternType 1 /PaintType {paint} /TilingType 1 /BBox [0 0 5 5] /XStep {x} /YStep {y} /Matrix [{matrix}] /Resources << >>"
+            ),
+            content.as_bytes(),
+        )
+    };
+    let mut shading = |kind: usize, extend: bool| {
+        format!(
+            "<< /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{}] /Extend [{extend} true] {ramp} >>",
+            numbers(2 * kind)
+        )
+    };
+    let [axial, radial] = [shading(2, true), shading(3, false)];
+    let group = |attributes: &str, content: &str| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 24 24] /Group << /S /Transparency /CS /DeviceRGB {attributes} >> /Resources << /ExtGState << /H << /ca .5 >> /M << /BM /Multiply >> >> /Shading << /S 18 0 R >> >>"
+            ),
+            content.as_bytes(),
+        )
+    };
+    let step = numbers(2);
+    let matrix = numbers(6);
+    vec![
+        tiling(1, step, matrix, "1 0 0 rg 0 0 3 5 re f 0 0 5 5 re S"),
+        format!("<< /PatternType 2 /Shading {axial} >>").into_bytes(),
+        tiling(
+            2,
+            "4 -6".to_owned(),
+            "1 .2 -.2 1 0 0".to_owned(),
+            "0 0 3 3 re f",
+        ),
+        format!("<< /PatternType 2 /Shading {radial} >>").into_bytes(),
+        axial.into_bytes(),
+        radial.into_bytes(),
+        group(
+            "",
+            "/M gs .9 .8 0 rg 2 2 15 15 re f /H gs 0 .8 .9 rg 8 8 15 15 re f",
+        ),
+        group("/I true", "/S sh /M gs .5 g 4 4 9 9 re f"),
+    ]
+}
+
+fn document(content: &str, objects: Vec<Vec<u8>>) -> Vec<u8> {
     const FONT: &[u8] =
         include_bytes!("../../crates/pdfword-engine/tests/fixtures/p3-font/test.ttf");
     let mut bodies = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 24 24] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> /XObject << /X0 8 0 R /X1 9 0 R /X2 10 0 R /X3 11 0 R >> /ExtGState << /H << /ca .5 /CA .5 >> /M << /BM /Multiply >> >> >> >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 24 24] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> /XObject << /X0 8 0 R /X1 9 0 R /X2 10 0 R /X3 11 0 R /G0 20 0 R /G1 21 0 R >> /Pattern << /P0 14 0 R /P1 15 0 R /P2 16 0 R /P3 17 0 R >> /Shading << /S0 18 0 R /S1 19 0 R >> /ColorSpace << /C /Pattern /U [/Pattern /DeviceRGB] >> /ExtGState << /H << /ca .5 /CA .5 >> /M << /BM /Multiply >> /D << /BM /ColorDodge >> /U << /BM /Hue >> /N << /SMask /None /BM /Normal /ca 1 /CA 1 >> /L << /SMask << /S /Luminosity /G 21 0 R /BC [.2 .4 .6] >> >> /A << /SMask << /S /Alpha /G 20 0 R >> >> >> >> >>".to_vec(),
         stream("", content.as_bytes()),
         b"<< /Type /Font /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /DescendantFonts [6 0 R] >>".to_vec(),
         b"<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /FontFile2 7 0 R >> >>".to_vec(),
         stream("", FONT),
     ];
-    bodies.extend(images);
+    bodies.extend(objects);
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let mut entries = String::new();
     for (index, body) in bodies.iter().enumerate() {
@@ -243,7 +325,9 @@ fuzz_target!(|data: &[u8]| {
     // 結尾補上一次描邊與兩張圖片，讓短輸入也有輸出。
     content.push_str("S\nq 9 2 -2 9 8 8 cm /X2 Do Q q 5 1 0 7 1 1 cm /X0 Do Q");
     content.push_str(&" Q".repeat(state.depth));
-    let pdf = document(&content, images(*width, *height, rest));
+    let mut objects = images(*width, *height, rest);
+    objects.extend(effects(rest));
+    let pdf = document(&content, objects);
     let cancel = AtomicBool::new(false);
     let mut doc = PdfDocument::open(&pdf, Limits::default(), &cancel).expect("合成文件有效");
     if let Ok(page) = Page::read(&mut doc, 0, Dpi::D144) {

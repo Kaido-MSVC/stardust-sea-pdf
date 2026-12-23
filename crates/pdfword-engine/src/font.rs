@@ -675,7 +675,11 @@ fn load_cmap(
         &resolver.decode(&object)?,
         resolver.cancel_flag(),
         &mut result,
-    )?;
+    )
+    .map_err(|error| match error {
+        Error::Unsupported => resolver.unsupported("CMap 的 usecmap 運算子"),
+        error => error,
+    })?;
     Ok(result)
 }
 

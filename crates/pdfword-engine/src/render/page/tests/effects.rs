@@ -516,3 +516,36 @@ fn unsupported_shadings_and_patterns_are_refused() {
         );
     }
 }
+
+/// 錯誤訊息指出實際的功能，不只是「未支援」。
+#[test]
+fn unsupported_features_are_named() {
+    let named = |content: &str, extra: &str, objects: &[Vec<u8>]| {
+        let bytes = resourced(content, 16., extra, objects);
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Parsing::default(), &cancel).expect("PDF");
+        let error = doc.read_scene(0).expect_err("應拒絕");
+        assert_eq!(error.code, Error::Unsupported);
+        error.feature.expect("功能名稱")
+    };
+    let mesh = "/Shading << /S << /ShadingType 4 /ColorSpace /DeviceRGB >> >>";
+    assert_eq!(named("/S sh", mesh, &[]), "漸層類型 4");
+    let state = "/ExtGState << /B << /BM /Future >> >>";
+    assert_eq!(named("/B gs", state, &[]), "混合模式 Future");
+    assert_eq!(named("1 2 foo", "", &[]), "運算子 foo");
+    let picture = |entries: &str, data: &[u8]| {
+        let head = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8";
+        [stream(
+            &format!("{head} /ColorSpace /DeviceGray {entries}"),
+            data,
+        )]
+    };
+    let jpx = picture("/Filter /JPXDecode", &[0]);
+    assert_eq!(named("/X0 Do", "", &jpx), "串流濾鏡 JPXDecode");
+    let external = picture("/F (x)", &[0]);
+    assert_eq!(named("/X0 Do", "", &external), "存放在外部檔案的串流");
+    // 算術編碼的 JPEG。
+    let arithmetic = b"\xff\xd8\xff\xc9\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0\xff\xd9";
+    let arithmetic = picture("/Filter /DCTDecode", arithmetic);
+    assert!(named("/X0 Do", "", &arithmetic).starts_with("JPEG 的編碼方式"));
+}

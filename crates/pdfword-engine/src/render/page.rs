@@ -136,6 +136,8 @@ struct Replay<'a> {
     runs: ManagedVec<Run>,
     /// 目前繪製的圖層。
     layer: Layer,
+    /// 全為零的緩衝，供下一個圖層沿用。
+    spares: Vec<ManagedVec<Pixel>>,
     depth: usize,
     masks: Masks,
     /// 目前事件的軟遮罩。
@@ -269,6 +271,7 @@ fn run(
         raster,
         runs: ManagedVec::new(pool),
         layer,
+        spares: Vec::new(),
         depth: 0,
         masks: Masks::new(),
         applied: None,

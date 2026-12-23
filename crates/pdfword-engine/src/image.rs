@@ -300,7 +300,11 @@ impl ImageSpec {
             resolver,
             boundary,
             available,
-        )?;
+        )
+        .map_err(|error| match error {
+            Error::Unsupported => resolver.unsupported("JPEG 的編碼方式、通道數或取樣比例"),
+            error => error,
+        })?;
         if pixels.shape != self.target()? {
             return Err(Error::Malformed);
         }

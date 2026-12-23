@@ -9,6 +9,7 @@ use crate::content::{Event, Gradient, Group, Matrix, Shade, Shading, Tile};
 use crate::render::pixel::{self, Paint};
 use crate::syntax::object::cancelled;
 use crate::{Error, Result};
+use std::sync::atomic::AtomicBool;
 
 /// 圖層的巢狀上限。
 pub(super) const MAX_LAYERS: usize = 16;
@@ -18,6 +19,8 @@ const MAX_REPLAYS: usize = 1 << 20;
 const MAX_TILES: f64 = 262_144.;
 /// 同時保留的軟遮罩數。相鄰物件多半使用同一個遮罩。
 const KEPT_MASKS: usize = 4;
+/// 保留供沿用的緩衝數。
+const KEPT_BUFFERS: usize = 2;
 /// 圖樣磚與間距的相對差距在此範圍內時，視為相接。
 const CONTIGUOUS: f64 = 1e-3;
 
@@ -83,7 +86,7 @@ impl Layer {
         origin: [usize; 2],
         size: [usize; 2],
         pool: &Rc<BufferPool>,
-        cancel: &std::sync::atomic::AtomicBool,
+        cancel: &AtomicBool,
     ) -> Result<Self> {
         let count = size[0].checked_mul(size[1]).ok_or(Error::Limit)?;
         let mut pixels = ManagedVec::new(pool);
@@ -92,13 +95,18 @@ impl Layer {
             cancelled(cancel)?;
             pixels.resize(count.min(pixels.len() + 65536), [0; 4])?;
         }
-        Ok(Self {
+        Ok(Self::reuse(pixels, origin, size))
+    }
+
+    /// `pixels` 須全為零，且不少於 `size` 的面積。
+    fn reuse(pixels: ManagedVec<Pixel>, origin: [usize; 2], size: [usize; 2]) -> Self {
+        Self {
             pixels,
             shape: None,
             origin,
             size,
             dirty: None,
-        })
+        }
     }
 
     /// 整頁座標中一列的起訖位置在緩衝中的範圍。
@@ -235,13 +243,35 @@ impl Replay<'_> {
     fn blank(&mut self, window: Window) -> Result<(Layer, Window)> {
         let (origin, size) = frame(window)?;
         self.raster.meter.next();
-        // 清除記憶體遠快於逐像素混色。
-        self.raster.meter.pay(size[0].saturating_mul(size[1]) / 8)?;
-        let layer = Layer::new(origin, size, self.pool, self.raster.meter.cancel_flag())?;
+        let count = size[0].saturating_mul(size[1]);
+        let layer = if let Some(at) = self.spares.iter().position(|spare| spare.len() >= count) {
+            self.raster.meter.pay(1)?;
+            Layer::reuse(self.spares.swap_remove(at), origin, size)
+        } else {
+            // 不夠大的緩衝不保留，避免占用文件池。清除記憶體遠快於逐像素混色。
+            self.spares.clear();
+            self.raster.meter.pay(count / 8)?;
+            Layer::new(origin, size, self.pool, self.raster.meter.cancel_flag())?
+        };
         // 邊界取整數像素，內容在邊緣的覆蓋率才不會被圖層範圍截斷兩次。
         let [left, top] = [position(origin[0])?, position(origin[1])?];
         let [width, height] = [position(size[0])?, position(size[1])?];
         Ok((layer, [left, top, left + width, top + height]))
+    }
+
+    /// 將用完的圖層清為零後保留。
+    fn release(&mut self, mut layer: Layer) -> Result<()> {
+        if self.spares.len() >= KEPT_BUFFERS {
+            return Ok(());
+        }
+        if let Some([left, top, right, bottom]) = layer.dirty {
+            for y in top..bottom {
+                let row = layer.range(y, left, right)?;
+                layer.pixels[row].fill([0; 4]);
+            }
+        }
+        self.spares.push(layer.pixels);
+        Ok(())
     }
 
     fn group(&mut self, index: usize, group: &Group) -> Result<()> {
@@ -258,9 +288,11 @@ impl Replay<'_> {
         let backed = !group.isolated && group.blended;
         if backed {
             let mut shape = ManagedVec::new(self.pool);
-            shape.resize(layer.pixels.len(), 0_u8)?;
+            shape.resize(layer.size[0] * layer.size[1], 0_u8)?;
             layer.shape = Some(shape);
-            self.raster.meter.pay(layer.pixels.len())?;
+            let [left, top] = layer.origin;
+            layer.dirty = Some([left, top, left + layer.size[0], top + layer.size[1]]);
+            self.raster.meter.pay(layer.size[0] * layer.size[1])?;
             for y in layer.origin[1]..layer.origin[1] + layer.size[1] {
                 let [left, right] = [layer.origin[0], layer.origin[0] + layer.size[0]];
                 let source = self.layer.range(y, left, right)?;
@@ -272,8 +304,10 @@ impl Replay<'_> {
         self.current = index;
         self.raster.meter.next();
         let Some([left, top, right, bottom]) = layer.dirty else {
-            return Ok(());
+            return self.release(layer);
         };
+        // 相鄰像素多半相同，沿用上一次換算的來源。
+        let mut last: Option<(Pixel, Paint)> = None;
         for y in top..bottom {
             self.raster.meter.pay(right - left)?;
             let row = layer.range(y, left, right)?;
@@ -289,7 +323,19 @@ impl Replay<'_> {
                 let pixel = layer.pixels[at];
                 let texel = match &layer.shape {
                     Some(shape) => pixel::without_backdrop(pixel, backdrop[x - left], shape[at]),
-                    None => pixel.map(|level| f64::from(level) / 255.),
+                    None if pixel[3] == 0 => return Ok(None),
+                    None => {
+                        let coverage = mask.as_ref().map_or(255, |mask| mask.at(x, y));
+                        let paint = match last {
+                            Some((before, paint)) if before == pixel => paint,
+                            _ => {
+                                let texel = pixel.map(|level| f64::from(level) / 255.);
+                                Paint::premultiplied(texel, group.alpha, group.blend_mode)?
+                            }
+                        };
+                        last = Some((pixel, paint));
+                        return Ok(Some((paint, coverage)));
+                    }
                 };
                 if texel[3] <= 0. {
                     return Ok(None);
@@ -299,7 +345,7 @@ impl Replay<'_> {
                 Ok((coverage > 0).then_some((paint, coverage)))
             })?;
         }
-        Ok(())
+        self.release(layer)
     }
 
     /// 取得軟遮罩。範圍是整頁，因此不受目前圖層影響。
@@ -326,8 +372,9 @@ impl Replay<'_> {
         let layer = self.layered(layer, window, |replay| replay.span(source.cell + 1, end))?;
         self.current = current;
         let mut values = ManagedVec::new(self.pool);
-        values.reserve_total(layer.pixels.len())?;
-        for row in layer.pixels.chunks(layer.size[0].max(1)) {
+        let count = layer.size[0] * layer.size[1];
+        values.reserve_total(count)?;
+        for row in layer.pixels[..count].chunks(layer.size[0].max(1)) {
             self.raster.meter.pay(row.len())?;
             for &pixel in row {
                 values.push(match source.luminosity {
@@ -344,6 +391,7 @@ impl Replay<'_> {
                 .luminosity
                 .map_or(0, |backdrop| pixel::luminosity([0; 4], backdrop)),
         });
+        self.release(layer)?;
         if self.masks.len() >= KEPT_MASKS {
             self.masks.remove(0);
         }
@@ -442,7 +490,7 @@ impl Replay<'_> {
                 Ok(Some((paint, coverage)))
             })?;
         }
-        Ok(())
+        self.release(layer)
     }
 
     /// 重放所有與 `window` 相交的圖樣磚。

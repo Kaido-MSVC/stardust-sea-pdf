@@ -264,6 +264,9 @@ impl<'a> Resolver<'a> {
     fn pipeline(&mut self, dict: &Dict) -> Result<Vec<filters::Filter>> {
         let pipeline = filters::pipeline(dict, |value| self.direct_value(value));
         if pipeline.as_ref().err() == Some(&Error::Unsupported) {
+            if field(dict, b"F").is_some() {
+                return Err(self.unsupported("存放在外部檔案的串流"));
+            }
             let filter = field(dict, b"Filter");
             let resolved = filter.map(|value| self.direct_value(value)).transpose()?;
             let resolved = resolved.flatten();

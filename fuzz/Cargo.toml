@@ -37,6 +37,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "render_type1"
+path = "fuzz_targets/render_type1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "render_page"
 path = "fuzz_targets/render_page.rs"
 test = false
