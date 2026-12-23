@@ -27,17 +27,36 @@ use crate::syntax::resolver::Resolver;
 use crate::{Error, Result};
 
 use super::hint::Interpreter;
+use super::type1::Type1;
 use super::with_value;
 
 #[derive(Debug)]
 pub(super) struct Embedded {
-    data: ManagedVec<u8>,
+    program: Program,
     cid_map: Option<ManagedVec<u8>>,
-    raw_cff: bool,
     builtin_truetype_encoding: bool,
     /// 首次繪製字形時建立，同一文件內沿用。
     interpreter: OnceCell<Interpreter>,
     relies_on_programs: OnceCell<bool>,
+}
+
+#[derive(Debug)]
+enum Program {
+    Sfnt(ManagedVec<u8>),
+    Cff(ManagedVec<u8>),
+    Type1(Box<Type1>),
+}
+
+/// 一個來源字碼及 PDF 編碼提供的查找依據。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct GlyphKey<'a> {
+    pub(super) code: u32,
+    pub(super) cid: Option<u32>,
+    pub(super) character: Option<char>,
+    /// `Differences` 明示的字形名稱。
+    pub(super) name: Option<&'a [u8]>,
+    /// `BaseEncoding` 給出的字形名稱。
+    pub(super) base: Option<&'a [u8]>,
 }
 
 impl Embedded {
@@ -48,7 +67,12 @@ impl Embedded {
         let program = with_value(resolver, descriptor, |resolver, value| {
             let descriptor = value.dict()?;
             if let Some(file) = field(descriptor, b"FontFile2") {
-                return Ok(Some((read_program(resolver, file)?, false)));
+                return Ok(Some(Program::Sfnt(read_program(resolver, file)?)));
+            }
+            if let Some(file) = field(descriptor, b"FontFile") {
+                let data = read_program(resolver, file)?;
+                let font = Type1::parse(&data, &resolver.pool(), resolver.cancel_flag())?;
+                return Ok(Some(Program::Type1(Box::new(font))));
             }
             let Some(Value::Ref(id)) = field(descriptor, b"FontFile3") else {
                 return Ok(None);
@@ -62,9 +86,14 @@ impl Embedded {
                 Some(b"OpenType") => false,
                 _ => return Ok(None),
             };
-            Ok(Some((read_program(resolver, &Value::Ref(*id))?, raw_cff)))
+            let data = read_program(resolver, &Value::Ref(*id))?;
+            Ok(Some(if raw_cff {
+                Program::Cff(data)
+            } else {
+                Program::Sfnt(data)
+            }))
         })?;
-        let Some((data, raw_cff)) = program else {
+        let Some(program) = program else {
             return Ok(None);
         };
         let cid_map = match field(dict, b"CIDToGIDMap") {
@@ -79,9 +108,8 @@ impl Embedded {
             Some(_) => return Err(Error::Malformed),
         };
         Ok(Some(Self {
-            data,
+            program,
             cid_map,
-            raw_cff,
             builtin_truetype_encoding: field(dict, b"Encoding").is_none()
                 && field(dict, b"Subtype").map(Value::name).transpose()? == Some(b"TrueType"),
             interpreter: OnceCell::new(),
@@ -91,82 +119,29 @@ impl Embedded {
 
     pub(super) fn outline(
         &self,
-        code: u32,
-        cid: Option<u32>,
-        character: Option<char>,
-        glyph_name: Option<&[u8]>,
+        key: GlyphKey<'_>,
         pool: &Rc<BufferPool>,
         cancel: &AtomicBool,
     ) -> Result<Option<Rc<GlyphOutline>>> {
         cancelled(cancel)?;
         let mut pen = Pen::new(pool, cancel);
-        let info = if self.raw_cff {
-            cff_outline(&self.data, None, code, cid, glyph_name, &mut pen)?
-        } else {
-            let font = FontRef::new(&self.data).map_err(|_| Error::Malformed)?;
-            let upem = font.head().map_err(|_| Error::Malformed)?.units_per_em();
-            if upem == 0 {
-                return Err(Error::Malformed);
-            }
-            if let Some(data) = font.data_for_tag(Tag::new(b"CFF ")) {
-                let mut info = cff_outline(
-                    data.as_bytes(),
-                    Some(i32::from(upem)),
-                    code,
-                    cid,
-                    glyph_name,
-                    &mut pen,
-                )?;
-                if let Some((gid, _, advance)) = &mut info {
-                    *advance = font
-                        .glyph_metrics(Size::unscaled(), LocationRef::default())
-                        .advance_width(*gid)
-                        .or(*advance);
-                }
-                info
-            } else {
-                let gid = if let Some(cid) = cid {
-                    let raw = u16::try_from(cid).map_err(|_| Error::Malformed)?;
-                    let index = usize::from(raw) * 2;
-                    let mapped = self.cid_map.as_ref().map_or(raw, |map| {
-                        map.get(index..index + 2)
-                            .map_or(0, |bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
-                    });
-                    Some(GlyphId::new(u32::from(mapped)))
-                } else if self.builtin_truetype_encoding {
-                    builtin_glyph_id(&font, code, cancel)?
-                } else {
-                    character.and_then(|ch| font.charmap().map(ch))
-                };
-                let Some(gid) = gid else { return Ok(None) };
-                let outlines = font.outline_glyphs();
-                let outline = outlines.get(gid).ok_or(Error::Malformed)?;
-                let relies = self
-                    .relies_on_programs
-                    .get_or_init(|| outlines.require_interpreter());
-                if *relies {
-                    self.interpreter(&font, &outlines, upem, pool, cancel)?
-                        .draw(&font, &outline, &mut pen, pool, cancel)?;
-                } else {
-                    unhinted(&outline, &mut pen, pool)?;
-                }
-                pen.check()?;
-                pen.settle(outline.format());
-                let (size, location) = (Size::unscaled(), LocationRef::default());
-                let advance = font.glyph_metrics(size, location).advance_width(gid);
-                Some((gid, f64::from(upem), advance))
-            }
+        let info = match &self.program {
+            Program::Cff(data) => cff_outline(data, None, key, &mut pen)?,
+            Program::Sfnt(data) => self.sfnt_outline(data, key, &mut pen, pool, cancel)?,
+            Program::Type1(font) => type1_outline(font, key, &mut pen)?,
         };
         pen.check()?;
         #[cfg(test)]
-        if let (Some(dir), Some((gid, ..))) = (std::env::var_os("P3_OUTLINE_DIR"), &info) {
-            self.export(std::path::Path::new(&dir), gid.to_u32(), &pen);
+        if let (Some(dir), Some((gid, ..)), Program::Cff(data) | Program::Sfnt(data)) =
+            (std::env::var_os("P3_OUTLINE_DIR"), &info, &self.program)
+        {
+            self.export(data, std::path::Path::new(&dir), gid.to_u32(), &pen);
         }
         Ok(info.map(|(gid, units, advance)| {
             Rc::new(GlyphOutline {
                 gid: gid.to_u32(),
                 units_per_em: units,
-                advance: advance.map(f64::from),
+                advance,
                 error: pen.extra,
                 lattice: pen.lattice,
                 segments: pen.path,
@@ -174,9 +149,65 @@ impl Embedded {
         }))
     }
 
+    fn sfnt_outline(
+        &self,
+        data: &[u8],
+        key: GlyphKey<'_>,
+        pen: &mut Pen<'_>,
+        pool: &Rc<BufferPool>,
+        cancel: &AtomicBool,
+    ) -> Result<Option<OutlineInfo>> {
+        let font = FontRef::new(data).map_err(|_| Error::Malformed)?;
+        let upem = font.head().map_err(|_| Error::Malformed)?.units_per_em();
+        if upem == 0 {
+            return Err(Error::Malformed);
+        }
+        if let Some(data) = font.data_for_tag(Tag::new(b"CFF ")) {
+            let mut info = cff_outline(data.as_bytes(), Some(i32::from(upem)), key, pen)?;
+            if let Some((gid, _, advance)) = &mut info {
+                *advance = font
+                    .glyph_metrics(Size::unscaled(), LocationRef::default())
+                    .advance_width(*gid)
+                    .map(f64::from)
+                    .or(*advance);
+            }
+            return Ok(info);
+        }
+        let gid = if let Some(cid) = key.cid {
+            let raw = u16::try_from(cid).map_err(|_| Error::Malformed)?;
+            let index = usize::from(raw) * 2;
+            let mapped = self.cid_map.as_ref().map_or(raw, |map| {
+                map.get(index..index + 2)
+                    .map_or(0, |bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+            });
+            Some(GlyphId::new(u32::from(mapped)))
+        } else if self.builtin_truetype_encoding {
+            builtin_glyph_id(&font, key.code, cancel)?
+        } else {
+            key.character.and_then(|ch| font.charmap().map(ch))
+        };
+        let Some(gid) = gid else { return Ok(None) };
+        let outlines = font.outline_glyphs();
+        let outline = outlines.get(gid).ok_or(Error::Malformed)?;
+        let relies = self
+            .relies_on_programs
+            .get_or_init(|| outlines.require_interpreter());
+        if *relies {
+            self.interpreter(&font, &outlines, upem, pool, cancel)?
+                .draw(&font, &outline, pen, pool, cancel)?;
+        } else {
+            unhinted(&outline, pen, pool)?;
+        }
+        pen.check()?;
+        pen.settle(outline.format());
+        let (size, location) = (Size::unscaled(), LocationRef::default());
+        let advance = font.glyph_metrics(size, location).advance_width(gid);
+        Ok(Some((gid, f64::from(upem), advance.map(f64::from))))
+    }
+
     /// 匯出字型程式與輪廓，供獨立核對字形。
     #[cfg(test)]
-    fn export(&self, dir: &std::path::Path, gid: u32, pen: &Pen<'_>) {
+    fn export(&self, data: &[u8], dir: &std::path::Path, gid: u32, pen: &Pen<'_>) {
         use std::hash::{DefaultHasher, Hash, Hasher};
         use std::io::Write;
         let hash = |bytes: &[u8]| {
@@ -184,10 +215,10 @@ impl Embedded {
             bytes.hash(&mut state);
             state.finish()
         };
-        let name = format!("{:016x}", hash(&self.data));
+        let name = format!("{:016x}", hash(data));
         let program = dir.join(format!("{name}.ttf"));
         if !program.exists() {
-            std::fs::write(program, &*self.data).expect("匯出字型");
+            std::fs::write(program, data).expect("匯出字型");
         }
         let mut list = std::fs::File::options()
             .create(true)
@@ -300,18 +331,55 @@ fn read_program(resolver: &mut Resolver<'_>, value: &Value) -> Result<ManagedVec
     }
 }
 
-type OutlineInfo = (GlyphId, f64, Option<f32>);
+type OutlineInfo = (GlyphId, f64, Option<f64>);
+
+fn type1_outline(
+    font: &Type1,
+    key: GlyphKey<'_>,
+    pen: &mut Pen<'_>,
+) -> Result<Option<OutlineInfo>> {
+    if key.cid.is_some() {
+        return Err(Error::Malformed);
+    }
+    let Some(glyph) = font.glyph(key.name.or(key.base), key.code) else {
+        return Ok(None);
+    };
+    let matrix = font.matrix();
+    if matrix.is_some() {
+        // 座標改以 binary64 乘上矩陣，來源不再是 16.16 的格點。
+        pen.extra = 1. / 65_536.;
+    }
+    let cancel = pen.cancel;
+    let drawn = font.draw(glyph, &mut Exact(pen, matrix), cancel);
+    // 接收端的取消與額度錯誤優先於字形指令錯誤。
+    pen.check()?;
+    let width = drawn?.map(|width| width * matrix.map_or(1., |matrix| matrix[0]));
+    let gid = u32::try_from(glyph).map_err(|_| Error::Limit)?;
+    Ok(Some((GlyphId::new(gid), 1000., width)))
+}
+
+fn named_glyph(font: &CffFontRef<'_>, name: &[u8], cancel: &AtomicBool) -> Result<Option<GlyphId>> {
+    let charset = font.charset().ok_or(Error::Malformed)?;
+    // 循序走訪字元集，避免反覆搜尋各區段。
+    for (index, (gid, sid)) in charset.iter().enumerate() {
+        if index % 256 == 0 {
+            cancelled(cancel)?;
+        }
+        if font.string(sid) == Some(name) {
+            return Ok(Some(gid));
+        }
+    }
+    Ok(None)
+}
 
 fn cff_outline(
     bytes: &[u8],
     upem: Option<i32>,
-    code: u32,
-    cid: Option<u32>,
-    glyph_name: Option<&[u8]>,
+    key: GlyphKey<'_>,
     pen: &mut Pen<'_>,
 ) -> Result<Option<OutlineInfo>> {
     let font = CffFontRef::new_cff(bytes, 0, upem).map_err(|_| Error::Malformed)?;
-    let gid = if let Some(cid) = cid {
+    let gid = if let Some(cid) = key.cid {
         if !font.is_cid() {
             return Err(Error::Malformed);
         }
@@ -319,26 +387,22 @@ fn cff_outline(
             .ok_or(Error::Malformed)?
             .glyph_id(Sid::new(u16::try_from(cid).map_err(|_| Error::Malformed)?))
             .map_err(|_| Error::Malformed)?
-    } else if let Some(name) = glyph_name {
-        let charset = font.charset().ok_or(Error::Malformed)?;
-        let mut found = None;
-        // A sequential iterator over the charset avoids repeated searches of its ranges.
-        for (index, (gid, sid)) in charset.iter().enumerate() {
-            if index % 256 == 0 {
-                cancelled(pen.cancel)?;
-            }
-            if font.string(sid) == Some(name) {
-                found = Some(gid);
-                break;
-            }
-        }
-        let Some(gid) = found else { return Ok(None) };
+    } else if let Some(name) = key.name {
+        let Some(gid) = named_glyph(&font, name, pen.cancel)? else {
+            return Ok(None);
+        };
         gid
     } else {
-        let Some(gid) = font
-            .encoding()
-            .and_then(|encoding| u8::try_from(code).ok().and_then(|code| encoding.map(code)))
-        else {
+        // CID 字型的字元集是 CID，不是名稱。
+        let named = match key.base {
+            Some(name) if !font.is_cid() => named_glyph(&font, name, pen.cancel)?,
+            _ => None,
+        };
+        let coded = || {
+            let code = u8::try_from(key.code).ok()?;
+            font.encoding()?.map(code)
+        };
+        let Some(gid) = named.or_else(coded) else {
             return Ok(None);
         };
         gid
@@ -372,7 +436,7 @@ fn cff_outline(
     let transform = font.transform(&subfont, None);
     let result = if transform.matrix == FontMatrix::IDENTITY && transform.scale.is_none() {
         // 上游的轉換會把小數座標截成整數單位，因此直接取用解譯器的 16.16 座標。
-        let mut exact = Exact(pen);
+        let mut exact = Exact(pen, None);
         cs::evaluate(&context, None, program, &mut NopFilterSink::new(&mut exact))
     } else {
         pen.extra = matrix_error(&transform);
@@ -397,7 +461,7 @@ fn cff_outline(
     Ok(Some((
         gid,
         f64::from(font.upem()),
-        width.map(|width| metric_transform.transform_h_metric(width).to_f32()),
+        width.map(|width| f64::from(metric_transform.transform_h_metric(width).to_f32())),
     )))
 }
 
@@ -413,18 +477,30 @@ fn matrix_error(transform: &Transform) -> f64 {
     (linear + 2.) * scale.max(1.)
 }
 
-/// 保留 Type 2 解譯器的 16.16 座標，不經過 f32。
-struct Exact<'a, 'b>(&'a mut Pen<'b>);
+/// 保留字形解譯器的 16.16 座標，不經過 f32。需要時再乘上字型矩陣。
+struct Exact<'a, 'b>(&'a mut Pen<'b>, Option<[f64; 6]>);
+
+impl Exact<'_, '_> {
+    fn map(&self, point: [Fixed; 2]) -> [f64; 2] {
+        let [x, y] = exact(point);
+        self.1.map_or([x, y], |[a, b, c, d, e, f]| {
+            [a * x + c * y + e, b * x + d * y + f]
+        })
+    }
+}
 
 impl CommandSink for Exact<'_, '_> {
     fn move_to(&mut self, x: Fixed, y: Fixed) {
-        self.0.start_at(exact([x, y]));
+        let point = self.map([x, y]);
+        self.0.start_at(point);
     }
     fn line_to(&mut self, x: Fixed, y: Fixed) {
-        self.0.line(exact([x, y]));
+        let point = self.map([x, y]);
+        self.0.line(point);
     }
     fn curve_to(&mut self, ax: Fixed, ay: Fixed, bx: Fixed, by: Fixed, x: Fixed, y: Fixed) {
-        self.0.cubic([[ax, ay], [bx, by], [x, y]].map(exact));
+        let points = [[ax, ay], [bx, by], [x, y]].map(|point| self.map(point));
+        self.0.cubic(points);
     }
     fn close(&mut self) {
         self.0.finish();
@@ -746,6 +822,16 @@ impl OutlinePen for Pen<'_> {
 mod tests {
     use super::*;
 
+    fn by_cid(cid: u32) -> GlyphKey<'static> {
+        GlyphKey {
+            code: cid,
+            cid: Some(cid),
+            character: None,
+            name: None,
+            base: None,
+        }
+    }
+
     #[test]
     fn cid_fd_select_translates_only_the_second_outline() {
         let bytes = include_bytes!("../../tests/fixtures/p3-font/multi-fd.cff");
@@ -753,7 +839,7 @@ mod tests {
         let pool = BufferPool::new(1 << 20);
         for (cid, gid, x) in [(42, 1, 0.), (43, 2, 25.)] {
             let mut pen = Pen::new(&pool, &cancel);
-            let (actual, _, advance) = cff_outline(bytes, None, cid, Some(cid), None, &mut pen)
+            let (actual, _, advance) = cff_outline(bytes, None, by_cid(cid), &mut pen)
                 .expect("有效的多 FD 字型")
                 .expect("有 CID 輪廓");
             pen.check().expect("輪廓在預算內");
@@ -774,13 +860,13 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let pool = BufferPool::new(1);
         let mut pen = Pen::new(&pool, &cancel);
-        cff_outline(bytes, None, 42, Some(42), None, &mut pen).expect("有效的 CID 字型");
+        cff_outline(bytes, None, by_cid(42), &mut pen).expect("有效的 CID 字型");
         assert_eq!(pen.check(), Err(Error::Limit));
         assert_eq!(pool.usage().live, 0);
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut pen = Pen::new(&pool, &cancel);
         assert_eq!(
-            cff_outline(bytes, None, 42, Some(42), None, &mut pen),
+            cff_outline(bytes, None, by_cid(42), &mut pen),
             Err(Error::Cancelled)
         );
     }

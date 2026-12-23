@@ -129,10 +129,11 @@ fn classic(parser: &mut Parser<'_, '_, '_>, end: usize, remaining: &mut usize) -
                 return Err(Error::Malformed);
             }
             let offset = digits(offset)?;
-            let generation = generation_number(digits(generation)?)?;
+            let generation = digits(generation)?;
             let entry = match parser.word()? {
-                b"f" => Entry::Absent,
-                b"n" => direct(number, offset, generation, end)?,
+                // Pillow 會寫入 65536。釋放項的世代不影響讀取，使用中的項目仍須有效。
+                b"f" if generation <= 65_536 => Entry::Absent,
+                b"n" => direct(number, offset, generation_number(generation)?, end)?,
                 _ => return Err(Error::Malformed),
             };
             insert(&mut entries, number, entry)?;

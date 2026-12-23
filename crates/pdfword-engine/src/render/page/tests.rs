@@ -5,6 +5,7 @@ use crate::Limits as Parsing;
 use crate::content::BlendMode;
 use crate::document::PdfDocument;
 
+mod color;
 mod images;
 mod lines;
 
@@ -24,6 +25,11 @@ fn stream(entries: &str, data: &[u8]) -> Vec<u8> {
 ///
 /// `objects` 由物件 8 起編號，依序命名為 `/X0`、`/X1`。
 fn document(content: &str, side: f64, objects: &[Vec<u8>]) -> Vec<u8> {
+    resourced(content, side, "", objects)
+}
+
+/// 與 [`document`] 相同，另加頁面資源字典的項目。
+fn resourced(content: &str, side: f64, extra: &str, objects: &[Vec<u8>]) -> Vec<u8> {
     let plain = |text: &str| text.as_bytes().to_vec();
     let mut names = String::new();
     for index in 0..objects.len() {
@@ -34,7 +40,7 @@ fn document(content: &str, side: f64, objects: &[Vec<u8>]) -> Vec<u8> {
         plain("<< /Type /Pages /Count 1 /Kids [3 0 R] >>"),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {side} {side}] /Contents 4 0 R \
-             /Resources << /Font << /F 5 0 R >> /XObject << {names}>> /ExtGState << \
+             /Resources << {extra} /Font << /F 5 0 R >> /XObject << {names}>> /ExtGState << \
              /H << /ca .5 /CA .5 >> /M << /BM /Multiply >> >> >> >>"
         )
         .into_bytes(),

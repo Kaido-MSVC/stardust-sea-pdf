@@ -49,7 +49,12 @@ pub enum Failure {
     /// 指定解析度下的長邊超過上限。不會自動縮小。
     Oversize { dpi: Dpi, longest: f64 },
     /// 指定事件無法渲染。沒有事件時為整頁限制。
-    Render { code: Error, event: Option<usize> },
+    Render {
+        code: Error,
+        event: Option<usize>,
+        /// 未支援的功能，例如未嵌入字型的名稱。
+        feature: Option<String>,
+    },
 }
 
 impl Failure {
@@ -86,12 +91,20 @@ impl fmt::Display for Failure {
                 dpi.value(),
                 page::MAX_SIDE
             ),
-            Self::Render { code, event } => {
+            Self::Render {
+                code,
+                event,
+                feature,
+            } => {
                 match event {
                     Some(event) => write!(f, "事件 {event} ")?,
                     None => f.write_str("整頁")?,
                 }
-                write!(f, "渲染失敗：{}（{code:?}）", reason(*code))
+                write!(f, "渲染失敗：{}", reason(*code))?;
+                if let Some(feature) = feature {
+                    write!(f, "：{feature}")?;
+                }
+                write!(f, "（{code:?}）")
             }
         }
     }
@@ -185,8 +198,15 @@ impl Page {
     ///
     /// 含尚未支援的內容、超出資源上限，或取消。
     pub fn render(&self, cancel: &AtomicBool) -> std::result::Result<Image, Failure> {
-        let canvas = page::render(&self.scene, self.size, &self.pool, cancel)
-            .map_err(|page::Failure { code, event }| Failure::Render { code, event })?;
+        let canvas = page::render(&self.scene, self.size, &self.pool, cancel).map_err(
+            |page::Failure { code, event }| Failure::Render {
+                code,
+                event,
+                feature: event
+                    .filter(|_| code == Error::Unsupported)
+                    .and_then(|event| self.scene.missing_glyphs(event)),
+            },
+        )?;
         Ok(Image {
             canvas,
             size: self.size,

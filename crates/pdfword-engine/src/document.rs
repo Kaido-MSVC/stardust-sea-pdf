@@ -32,6 +32,8 @@ pub struct ReadError {
     pub page_index: Option<usize>,
     pub object: Option<ObjectRef>,
     pub offset: Option<usize>,
+    /// 未支援的功能名稱。只含功能、運算子或字型的名稱，不含文件正文。
+    pub feature: Option<String>,
     header: Option<StructureError>,
 }
 
@@ -51,7 +53,11 @@ impl fmt::Display for ReadError {
             Error::Allocation(_) => "JPEG 配置失敗",
             Error::PageIndex => "頁面索引無效",
         };
-        write!(f, "{reason}（{:?}/{:?}", self.stage, self.code)?;
+        write!(f, "{reason}")?;
+        if let Some(feature) = &self.feature {
+            write!(f, "：{feature}")?;
+        }
+        write!(f, "（{:?}/{:?}", self.stage, self.code)?;
         if let Some(index) = self.page_index {
             write!(f, "，第 {} 頁", index.saturating_add(1))?;
         }
@@ -145,6 +151,7 @@ impl<'a> PdfDocument<'a> {
             page_index: None,
             object: None,
             offset: None,
+            feature: None,
             header: Some(header),
         })?;
         let resolver =
@@ -155,6 +162,7 @@ impl<'a> PdfDocument<'a> {
                     page_index: None,
                     object: None,
                     offset: Some(structure.startxref),
+                    feature: None,
                     header: None,
                 }
             })?;
@@ -221,6 +229,7 @@ impl<'a> PdfDocument<'a> {
             page_index: Some(index),
             object,
             offset,
+            feature: None,
             header: None,
         };
         let mut data = ManagedVec::new(&self.resolver.pool());
@@ -257,7 +266,11 @@ impl<'a> PdfDocument<'a> {
                     .map_or((page.object, None), |(object, offset)| {
                         (object, Some(offset))
                     });
-                error(code, Some(object), offset)
+                let feature = interpreter.take_feature();
+                ReadError {
+                    feature: feature.filter(|_| code == Error::Unsupported),
+                    ..error(code, Some(object), offset)
+                }
             })?;
         if let Some(slot) = source {
             *slot = interpreter
@@ -304,6 +317,7 @@ impl<'a> PdfDocument<'a> {
             page_index: Some(index),
             object,
             offset,
+            feature: None,
             header: None,
         };
         let page = self
@@ -404,6 +418,10 @@ impl PageTree<'_> {
             page_index: None,
             object: Some(id),
             offset: self.resolver.offset(id),
+            feature: self
+                .resolver
+                .take_feature()
+                .filter(|_| code == Error::Unsupported),
             header: None,
         }
     }
@@ -1370,7 +1388,6 @@ mod replay_tests {
             (1, "/FirstChar 33 /LastChar 33 /Widths [250]"),
             (1, "/FirstChar 32 /LastChar 32 /Widths [-250]"),
             // 有字型程式但格式未支援，不算未嵌入。
-            (2, "/Flags 32 /FontFile 6 0 R"),
             (2, "/Flags 32 /FontFile3 6 0 R"),
             // 符號字型，或沒有宣告字集。
             (2, "/Flags 4"),
@@ -1399,6 +1416,20 @@ mod replay_tests {
         );
         let bare = "<< /Subtype /TrueType /BaseFont /External /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 32 /Widths [250] >>";
         assert_eq!(replay_code(bare, "<20>", 0), (0, Err(Error::Unsupported)));
+        // 空的 Type 1 字型程式是損壞，不是未嵌入。
+        let broken = external_font(SPACE_ENCODING, SPACE_WIDTHS, "/Flags 32 /FontFile 6 0 R");
+        let bytes = pdf_with_resources(
+            "BT /F 10 Tf <20> Tj ET",
+            0,
+            "/Font << /F 5 0 R >>",
+            &[broken, "<< /Length 0 >>\nstream\n\nendstream".to_owned()],
+        );
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
+        assert_eq!(
+            doc.read_scene(0).expect_err("空字型程式").code,
+            Error::Malformed
+        );
     }
 
     #[test]

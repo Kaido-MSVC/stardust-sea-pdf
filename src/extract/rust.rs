@@ -373,6 +373,7 @@ mod tests {
         let scene = Scene {
             geometry,
             clips: Vec::new(),
+            missing: Vec::new(),
             events: vec![
                 Event::Text(make_text(source)),
                 Event::Text(make_text(Source { op: 8, ..source })),

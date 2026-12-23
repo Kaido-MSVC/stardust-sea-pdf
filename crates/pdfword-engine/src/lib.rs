@@ -4,10 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod buffers;
 pub mod candidate;
+mod ccitt;
+mod color;
 pub mod content;
 pub mod document;
 mod filters;
 mod font;
+mod function;
 pub mod image;
 mod jpeg;
 mod render;

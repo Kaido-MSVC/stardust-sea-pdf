@@ -1,11 +1,12 @@
 //! 有效物件定位、間接長度及物件串流。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use super::object::{
-    Dict, Meter, ObjectRef, Parser, Value, cancelled, push, required, stream_bytes,
+    Dict, Meter, ObjectRef, Parser, Value, cancelled, field, push, required, stream_bytes,
 };
 use super::xref::{Entry, MAX_ENTRIES, Xref};
 use crate::buffers::{BufferPool, BufferUsage, ManagedVec};
@@ -51,6 +52,8 @@ pub(crate) struct Resolver<'a> {
     cached_bytes: usize,
     slots_left: usize,
     depth: usize,
+    /// 最近一次拒絕的功能名稱，供錯誤訊息使用。
+    feature: RefCell<Option<String>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -80,7 +83,23 @@ impl<'a> Resolver<'a> {
             cached_bytes: 0,
             slots_left: MAX_ENTRIES,
             depth,
+            feature: RefCell::default(),
         })
+    }
+
+    /// 記下未支援的功能名稱，並回傳對應的錯誤。
+    pub(crate) fn unsupported(&self, feature: impl Into<String>) -> Error {
+        self.feature.replace(Some(feature.into()));
+        Error::Unsupported
+    }
+
+    /// 以 PDF 名稱說明未支援的功能。
+    pub(crate) fn unsupported_name(&self, kind: &str, name: &[u8]) -> Error {
+        self.unsupported(format!("{kind} {}", printable(name)))
+    }
+
+    pub(crate) fn take_feature(&self) -> Option<String> {
+        self.feature.take()
     }
 
     pub(crate) fn root(&self) -> ObjectRef {
@@ -242,9 +261,26 @@ impl<'a> Resolver<'a> {
         Ok(Some(object.value))
     }
 
+    fn pipeline(&mut self, dict: &Dict) -> Result<Vec<filters::Filter>> {
+        let pipeline = filters::pipeline(dict, |value| self.direct_value(value));
+        if pipeline.as_ref().err() == Some(&Error::Unsupported) {
+            let filter = field(dict, b"Filter");
+            let resolved = filter.map(|value| self.direct_value(value)).transpose()?;
+            let resolved = resolved.flatten();
+            let names = match resolved.as_deref().or(filter) {
+                Some(Value::Array(items)) => items.iter().filter_map(|v| v.name().ok()).collect(),
+                Some(Value::Name(name)) => vec![name.as_slice()],
+                _ => Vec::new(),
+            };
+            let names: Vec<_> = names.into_iter().map(printable).collect();
+            return Err(self.unsupported(format!("串流濾鏡 {}", names.join("、"))));
+        }
+        pipeline
+    }
+
     pub(crate) fn decode(&mut self, object: &Object<'a>) -> Result<Decoded<'a>> {
         let raw = object.raw.ok_or(Error::Malformed)?;
-        let pipeline = filters::pipeline(object.value.dict()?, |value| self.direct_value(value))?;
+        let pipeline = self.pipeline(object.value.dict()?)?;
         filters::decode(
             raw,
             &pipeline,
@@ -261,7 +297,7 @@ impl<'a> Resolver<'a> {
         rows: usize,
     ) -> Result<Decoded<'a>> {
         let raw = object.raw.ok_or(Error::Malformed)?;
-        let pipeline = filters::pipeline(object.value.dict()?, |value| self.direct_value(value))?;
+        let pipeline = self.pipeline(object.value.dict()?)?;
         filters::decode_bounded(
             raw,
             &pipeline,
@@ -279,7 +315,7 @@ impl<'a> Resolver<'a> {
         expected: usize,
         rows: usize,
     ) -> Result<(Decoded<'s>, usize)> {
-        let pipeline = filters::pipeline(dict, |value| self.direct_value(value))?;
+        let pipeline = self.pipeline(dict)?;
         filters::decode_inline(
             bytes,
             &pipeline,
@@ -327,6 +363,28 @@ impl<'a> Resolver<'a> {
             Entry::Absent => None,
         }
     }
+}
+
+/// 可安全顯示的 PDF 名稱，過長時截斷。不是 UTF-8 時，非 ASCII 位元組寫成 `#` 與十六進位。
+pub(crate) fn printable(name: &[u8]) -> String {
+    let Ok(text) = std::str::from_utf8(name) else {
+        let mut output = String::new();
+        for &byte in name.iter().take(32) {
+            if byte.is_ascii_graphic() {
+                output.push(byte.into());
+            } else {
+                output.push('#');
+                for digit in [byte >> 4, byte & 15] {
+                    output.extend(char::from_digit(digit.into(), 16));
+                }
+            }
+        }
+        return output;
+    };
+    text.chars()
+        .take(64)
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect()
 }
 
 fn object_slots(

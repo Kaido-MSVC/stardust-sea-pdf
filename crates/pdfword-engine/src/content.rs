@@ -5,11 +5,12 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, ManagedVec};
+use crate::color::{ColorSpace, Space, cmyk};
 use crate::font::{Font, with_value};
 use crate::render::numeric::{Id, State, Trace};
 use crate::syntax::number::Number;
 use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, cancelled, push, required};
-use crate::syntax::resolver::Resolver;
+use crate::syntax::resolver::{Resolver, printable};
 use crate::{Cluster, Error, Geometry, Limits, Mapping, Result, Source};
 
 /// 以 PDF 欄向量慣例表示的仿射矩陣。
@@ -316,9 +317,39 @@ pub struct Scene {
     pub geometry: Geometry,
     pub events: Vec<Event>,
     pub clips: Vec<ClipNode>,
+    /// 缺少輪廓的字型說明，供錯誤訊息使用，列出的種類有上限。
+    pub missing: Vec<String>,
+}
+
+/// 錯誤訊息列出的字型數上限。
+const MAX_MISSING: usize = 16;
+
+/// 說明字型為何沒有輪廓。
+fn missing(font: &Font) -> String {
+    let kind = if font.is_embedded() {
+        "缺少字形的字型"
+    } else {
+        "未嵌入的字型"
+    };
+    // 舊版中文 Windows 產生的 PDF 以 Big5 位元組寫字型名稱。
+    let name = match font.name.as_slice() {
+        b"\xbc\xd0\xb7\xa2\xc5\xe9" => "標楷體".to_owned(),
+        b"\xb7s\xb2\xd3\xa9\xfa\xc5\xe9" => "新細明體".to_owned(),
+        b"\xb2\xd3\xa9\xfa\xc5\xe9" => "細明體".to_owned(),
+        name => printable(name),
+    };
+    format!("{kind} {name}")
 }
 
 impl Scene {
+    /// 指定事件是缺少輪廓的文字時，列出這一頁所有缺少輪廓的字型。
+    pub(crate) fn missing_glyphs(&self, event: usize) -> Option<String> {
+        match self.events.get(event) {
+            Some(Event::Text(text)) if text.outline.is_none() => Some(self.missing.join("、")),
+            _ => None,
+        }
+    }
+
     /// 彙總沒有原始輪廓、以合成空白處理的文字事件。
     #[must_use]
     pub fn blank_substitutions(&self) -> BlankReport {
@@ -363,12 +394,23 @@ impl Default for TextStyle {
     }
 }
 
+/// 目前的色彩空間，決定 `sc` 與 `scn` 的分量意義。
+#[derive(Clone)]
+enum CurrentSpace {
+    Device(Space),
+    Named(Rc<ColorSpace>),
+}
+
 #[derive(Clone)]
 struct Graphics {
     glyph_path: bool,
+    /// `d1` 字形的顏色由外部決定，內部的顏色運算子不生效。
+    uncolored: bool,
     transform: Matrix,
     fill: [f64; 3],
     stroke: [f64; 3],
+    fill_space: CurrentSpace,
+    stroke_space: CurrentSpace,
     width: f64,
     cap: u8,
     join: u8,
@@ -388,9 +430,12 @@ impl Default for Graphics {
     fn default() -> Self {
         Self {
             glyph_path: false,
+            uncolored: false,
             transform: Matrix::IDENTITY,
             fill: [0.; 3],
             stroke: [0.; 3],
+            fill_space: CurrentSpace::Device(Space::Gray),
+            stroke_space: CurrentSpace::Device(Space::Gray),
             width: 1.,
             cap: 0,
             join: 0,
@@ -563,6 +608,8 @@ struct Frame {
     text: Option<TextObject>,
     path: PathBuilder,
     marked: Vec<Option<(usize, String)>>,
+    /// 尚未結束的 `BX` 數。其間的未知運算子可略過。
+    lenient: usize,
 }
 
 pub(crate) struct Interpreter<'r, 'pdf> {
@@ -572,17 +619,25 @@ pub(crate) struct Interpreter<'r, 'pdf> {
     page: u32,
     events: Vec<Event>,
     clips: Vec<ClipNode>,
+    missing: Vec<String>,
     fonts: HashMap<ObjectRef, Rc<Font>>,
     images: HashMap<crate::image::CacheKey, Rc<crate::image::ImageAsset>>,
     image_pixels: usize,
     font_bytes: usize,
     active_forms: Vec<ObjectRef>,
     invocations: u32,
+    /// 依串流執行次序與資源名稱沿用已解析的色彩空間。
+    spaces: HashMap<(u32, Vec<u8>), Rc<ColorSpace>>,
+    /// 色彩換算累計的步數。
+    tint_work: usize,
     ops: u32,
     scalar_count: usize,
     pub(crate) current: Option<(ObjectRef, usize)>,
     pub(crate) trace: Trace,
 }
+
+/// 一頁色彩換算的步數上限。主要限制反覆執行的分色函式。
+const MAX_TINT_WORK: usize = 1 << 28;
 
 type Spans = [(usize, ObjectRef)];
 
@@ -603,17 +658,34 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             page,
             events: Vec::new(),
             clips: Vec::new(),
+            missing: Vec::new(),
             fonts: HashMap::new(),
             images: HashMap::new(),
             image_pixels: 0,
             font_bytes: 0,
             active_forms: Vec::new(),
             invocations: 0,
+            spaces: HashMap::new(),
+            tint_work: 0,
             ops: 0,
             scalar_count: 0,
             current: None,
             trace,
         }
+    }
+
+    pub(crate) fn take_feature(&self) -> Option<String> {
+        self.resolver.take_feature()
+    }
+
+    fn note_missing(&mut self, font: &Font) -> Result<()> {
+        if self.missing.len() < MAX_MISSING {
+            let text = missing(font);
+            if !self.missing.contains(&text) {
+                push(&mut self.missing, text)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn read(
@@ -636,6 +708,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             geometry,
             events: std::mem::take(&mut self.events),
             clips: std::mem::take(&mut self.clips),
+            missing: std::mem::take(&mut self.missing),
         })
     }
 
@@ -720,15 +793,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 offset: u32::try_from(source_offset).map_err(|_| Error::Limit)?,
             };
             if expect_metrics {
-                match op {
-                    b"d0" => {
-                        numbers::<2>(&args)?;
-                    }
-                    b"d1" => {
-                        numbers::<6>(&args)?;
-                    }
-                    _ => return Err(Error::Malformed),
-                }
+                frame.graphics.uncolored = uncolored(op, &args)?;
                 expect_metrics = false;
             } else if op == b"BI" {
                 empty(&args)?;
@@ -788,15 +853,15 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             }
             b"Do" => self.xobject(resources, only(args)?.name()?, &frame.graphics, source),
             b"gs" => self.ext_state(resources, only(args)?.name()?, &mut frame.graphics),
-            b"w" | b"J" | b"j" | b"M" | b"d" | b"g" | b"G" | b"rg" | b"RG" | b"k" | b"K" => {
-                graphics_parameter(
-                    op,
-                    args,
-                    &mut frame.graphics,
-                    self.resolver,
-                    &mut self.trace,
-                )
-            }
+            b"g" | b"G" | b"rg" | b"RG" | b"k" | b"K" | b"cs" | b"CS" | b"sc" | b"SC" | b"scn"
+            | b"SCN" => self.color(op, args, resources, &mut frame.graphics, source.invocation),
+            b"w" | b"J" | b"j" | b"M" | b"d" => graphics_parameter(
+                op,
+                args,
+                &mut frame.graphics,
+                self.resolver,
+                &mut self.trace,
+            ),
             b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" | b"W" | b"W*" => {
                 path_operator(op, args, frame, &mut self.trace)
             }
@@ -807,8 +872,22 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             | b"TL" | b"Ts" | b"Tr" | b"Tj" | b"TJ" | b"'" | b"\"" => {
                 self.text(op, args, resources, frame, source)
             }
-            b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" => self.marked(op, args, frame),
-            _ => Err(Error::Unsupported),
+            b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" => self.marked(op, args, resources, frame),
+            // 平坦度與描繪意圖只影響裝置的取捨，不改變內容。
+            b"i" => only(args)?.number().map(drop),
+            b"ri" => only(args)?.name().map(drop),
+            b"BX" => {
+                empty(args)?;
+                frame.lenient += 1;
+                Ok(())
+            }
+            b"EX" => {
+                empty(args)?;
+                frame.lenient = frame.lenient.checked_sub(1).ok_or(Error::Malformed)?;
+                Ok(())
+            }
+            _ if frame.lenient > 0 => Ok(()),
+            _ => Err(self.resolver.unsupported_name("運算子", op)),
         }
     }
 
@@ -1088,18 +1167,22 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 with_value(resolver, value, |resolver, value| {
                     for (key, val) in value.dict()? {
                         match key.as_slice() {
-                            b"Type" | b"SA" | b"AIS" | b"TK" => {}
                             b"ca" => graphics.fill_alpha = opacity(val.number()?)?,
                             b"CA" => graphics.stroke_alpha = opacity(val.number()?)?,
                             b"BM" => {
                                 graphics.blend_mode =
-                                    with_value(resolver, val, |_, value| match value.name()? {
-                                        b"Normal" | b"Compatible" => Ok(BlendMode::Normal),
-                                        b"Multiply" => Ok(BlendMode::Multiply),
-                                        _ => Err(Error::Unsupported),
+                                    with_value(resolver, val, |resolver, value| {
+                                        blend_mode(resolver, value)
                                     })?;
                             }
-                            b"SMask" if val.name()? == b"None" => {}
+                            b"SMask" if matches!(val.name(), Ok(b"None")) => {}
+                            b"SMask" => return Err(resolver.unsupported("軟遮罩")),
+                            // 疊印、半色調與裝置校正不影響螢幕輸出的意義。
+                            b"Type" | b"SA" | b"AIS" | b"TK" | b"OP" | b"op" | b"OPM" | b"SM"
+                            | b"FL" | b"RI" | b"HT" | b"BG" | b"BG2" | b"UCR" | b"UCR2" => {}
+                            b"TR" | b"TR2"
+                                if matches!(val.name(), Ok(b"Identity" | b"Default")) => {}
+                            b"TR" | b"TR2" => return Err(resolver.unsupported("轉換函式 TR")),
                             b"LW" => {
                                 graphics.width = nonnegative(val.number()?)?;
                                 graphics.exact.width = trace.value(val);
@@ -1111,13 +1194,42 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                                 graphics.exact.miter = trace.value(val);
                             }
                             b"D" => set_dash(val.array()?, graphics, &resolver.pool(), trace)?,
-                            _ => return Err(Error::Unsupported),
+                            key => {
+                                return Err(resolver.unsupported_name("圖形狀態參數", key));
+                            }
                         }
                     }
                     Ok(())
                 })
             },
         )
+    }
+}
+
+/// 混合模式名稱，或依序取第一個支援項目的陣列。
+fn blend_mode(resolver: &Resolver<'_>, value: &Value) -> Result<BlendMode> {
+    let names = match value {
+        Value::Array(names) => names.as_slice(),
+        name => std::slice::from_ref(name),
+    };
+    let mut first = None;
+    for name in names {
+        let name = name.name()?;
+        match name {
+            b"Normal" | b"Compatible" => return Ok(BlendMode::Normal),
+            b"Multiply" => return Ok(BlendMode::Multiply),
+            _ => first = first.or(Some(name)),
+        }
+    }
+    Err(resolver.unsupported_name("混合模式", first.ok_or(Error::Malformed)?))
+}
+
+/// 字形的度量運算子。`d1` 表示顏色由外部決定。
+fn uncolored(op: &[u8], args: &[Value]) -> Result<bool> {
+    match op {
+        b"d0" => numbers::<2>(args).map(|_| false),
+        b"d1" => numbers::<6>(args).map(|_| true),
+        _ => Err(Error::Malformed),
     }
 }
 
@@ -1289,38 +1401,121 @@ fn graphics_parameter(
     resolver: &Resolver<'_>,
     trace: &mut Trace,
 ) -> Result<()> {
-    let color = match op {
+    match op {
         b"w" => {
             graphics.width = nonnegative(only(args)?.number()?)?;
             graphics.exact.width = trace.value(only(args)?);
-            return Ok(());
         }
-        b"J" => {
-            graphics.cap = enum_int(only(args)?, 2)?;
-            return Ok(());
-        }
-        b"j" => {
-            graphics.join = enum_int(only(args)?, 2)?;
-            return Ok(());
-        }
+        b"J" => graphics.cap = enum_int(only(args)?, 2)?,
+        b"j" => graphics.join = enum_int(only(args)?, 2)?,
         b"M" => {
             graphics.miter = nonnegative(only(args)?.number()?)?;
             graphics.exact.miter = trace.value(only(args)?);
-            return Ok(());
         }
         b"d" => return set_dash(args, graphics, &resolver.pool(), trace),
-        b"g" | b"G" => [only(args)?.number()?; 3],
-        b"rg" | b"RG" => numbers(args)?,
-        b"k" | b"K" => crate::image::cmyk(numbers(args)?),
         _ => return Err(Error::Unsupported),
     }
-    .map(|component| component.clamp(0., 1.));
-    if op[0].is_ascii_uppercase() {
-        graphics.stroke = color;
-    } else {
-        graphics.fill = color;
-    }
     Ok(())
+}
+
+impl Interpreter<'_, '_> {
+    /// 顏色與色彩空間運算子。大寫為描邊，小寫為填色。
+    fn color(
+        &mut self,
+        op: &[u8],
+        args: &[Value],
+        resources: &Dict,
+        graphics: &mut Graphics,
+        invocation: u32,
+    ) -> Result<()> {
+        if graphics.uncolored {
+            return Ok(());
+        }
+        let stroke = op[0].is_ascii_uppercase();
+        let (space, color) = match op {
+            b"g" | b"G" => (Some(Space::Gray), [only(args)?.number()?; 3]),
+            b"rg" | b"RG" => (Some(Space::Rgb), numbers(args)?),
+            b"k" | b"K" => (Some(Space::Cmyk), cmyk(numbers(args)?)),
+            b"cs" | b"CS" => {
+                let space = self.color_space(only(args)?, resources, invocation)?;
+                self.pay_tint(&space)?;
+                let color = space.initial()?;
+                if stroke {
+                    graphics.stroke_space = CurrentSpace::Named(space);
+                } else {
+                    graphics.fill_space = CurrentSpace::Named(space);
+                }
+                (None, color)
+            }
+            _ => {
+                let space = if stroke {
+                    &graphics.stroke_space
+                } else {
+                    &graphics.fill_space
+                };
+                (None, self.components(space, args)?)
+            }
+        };
+        let color = color.map(|component| component.clamp(0., 1.));
+        let slot = if stroke {
+            (&mut graphics.stroke_space, &mut graphics.stroke)
+        } else {
+            (&mut graphics.fill_space, &mut graphics.fill)
+        };
+        if let Some(space) = space {
+            *slot.0 = CurrentSpace::Device(space);
+        }
+        *slot.1 = color;
+        Ok(())
+    }
+
+    fn color_space(
+        &mut self,
+        name: &Value,
+        resources: &Dict,
+        invocation: u32,
+    ) -> Result<Rc<ColorSpace>> {
+        let key = (invocation, name.name()?.to_vec());
+        if let Some(space) = self.spaces.get(&key) {
+            return Ok(Rc::clone(space));
+        }
+        let space = Rc::new(ColorSpace::parse(self.resolver, name, resources)?);
+        // 重複執行的表單各有自己的鍵，只保留最近的項目即可。
+        if self.spaces.len() >= 256 {
+            self.spaces.clear();
+        }
+        self.spaces.try_reserve(1).map_err(|_| Error::Limit)?;
+        self.spaces.insert(key, Rc::clone(&space));
+        Ok(space)
+    }
+
+    fn pay_tint(&mut self, space: &ColorSpace) -> Result<()> {
+        self.tint_work = self.tint_work.saturating_add(space.cost());
+        if self.tint_work > MAX_TINT_WORK {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+
+    fn components(&mut self, space: &CurrentSpace, args: &[Value]) -> Result<[f64; 3]> {
+        match space {
+            CurrentSpace::Device(Space::Gray) => numbers::<1>(args).map(|[level]| [level; 3]),
+            CurrentSpace::Device(Space::Rgb) => numbers(args),
+            CurrentSpace::Device(Space::Cmyk) => numbers(args).map(cmyk),
+            CurrentSpace::Named(space) => {
+                if matches!(**space, ColorSpace::Pattern(_)) {
+                    return Err(self.resolver.unsupported("圖樣"));
+                }
+                self.pay_tint(space)?;
+                let mut levels = [0.; crate::function::MAX_COMPONENTS];
+                let levels = levels.get_mut(..args.len()).ok_or(Error::Malformed)?;
+                for (level, value) in levels.iter_mut().zip(args) {
+                    *level = value.number()?;
+                }
+                space.rgb(levels)
+            }
+        }
+    }
 }
 
 #[expect(clippy::many_single_char_names, reason = "參數對應 PDF 曲線控制點")]
@@ -1405,7 +1600,13 @@ fn path_operator(op: &[u8], args: &[Value], frame: &mut Frame, trace: &mut Trace
 }
 
 impl Interpreter<'_, '_> {
-    fn marked(&mut self, op: &[u8], args: &[Value], frame: &mut Frame) -> Result<()> {
+    fn marked(
+        &mut self,
+        op: &[u8],
+        args: &[Value],
+        resources: &Dict,
+        frame: &mut Frame,
+    ) -> Result<()> {
         let replacement = match (op, args) {
             (b"EMC", []) => {
                 if let Some((first, replacement)) = frame.marked.pop().ok_or(Error::Malformed)? {
@@ -1418,7 +1619,26 @@ impl Interpreter<'_, '_> {
                 .get(b"ActualText".as_slice())
                 .map(|value| Ok((self.events.len(), actual_text(value.bytes()?)?)))
                 .transpose()?,
-            (b"BDC" | b"DP", [Value::Name(_), Value::Name(_)]) => return Err(Error::Unsupported),
+            // 圖層可能預設隱藏，不能直接當作可見內容。
+            (b"BDC", [Value::Name(tag), Value::Name(_)]) if tag == b"OC" => {
+                return Err(self.resolver.unsupported("選用內容圖層"));
+            }
+            (b"BDC" | b"DP", [Value::Name(_), Value::Name(name)]) => {
+                let at = self.events.len();
+                resource(
+                    self.resolver,
+                    resources,
+                    b"Properties",
+                    name,
+                    |resolver, value| {
+                        with_value(resolver, value, |_, value| {
+                            let text = value.dict()?.get(b"ActualText".as_slice());
+                            text.map(|value| Ok((at, actual_text(value.bytes()?)?)))
+                                .transpose()
+                        })
+                    },
+                )?
+            }
             _ => return Err(Error::Malformed),
         };
         if matches!(op, b"BMC" | b"BDC") {
@@ -1445,7 +1665,7 @@ impl Interpreter<'_, '_> {
             return if replacement.is_empty() {
                 Ok(())
             } else {
-                Err(Error::Unsupported)
+                Err(self.resolver.unsupported("沒有對應字形的 ActualText"))
             };
         };
         original.cluster.text = replacement;
@@ -1857,18 +2077,22 @@ impl Interpreter<'_, '_> {
                 } else {
                     // 0x20 可由編碼指定為可見字形。只有已取得的空輪廓
                     // 能證明此字碼未增加文字裁切的子路徑。
-                    return Err(Error::Unsupported);
+                    return Err(self.resolver.unsupported(missing(font)));
                 }
+            }
+            let synthetic_blank = outline
+                .is_none()
+                .then(|| font.synthetic_blank(raw))
+                .flatten();
+            if outline.is_none() && synthetic_blank.is_none() && font.type3.is_none() {
+                self.note_missing(font)?;
             }
             let event = Event::Text(Text {
                 char_proc: font.type3.is_some(),
                 stroke_style: graphics.text_stroke(),
                 blend_mode: graphics.blend_mode,
                 cluster,
-                synthetic_blank: outline
-                    .is_none()
-                    .then(|| font.synthetic_blank(raw))
-                    .flatten(),
+                synthetic_blank,
                 outline,
                 glyph_transform,
                 font: Rc::clone(&style.font_name),
@@ -1926,7 +2150,7 @@ impl Interpreter<'_, '_> {
             procs
                 .get(name)
                 .or_else(|| procs.get(b".notdef".as_slice()))
-                .ok_or(Error::Unsupported)?
+                .ok_or(Error::Malformed)?
                 .reference()
         })?;
         let object = self.resolver.dereference(id)?;

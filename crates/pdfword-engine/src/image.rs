@@ -2,6 +2,7 @@
 use std::rc::Rc;
 
 use crate::buffers::ManagedVec;
+use crate::color::{ColorSpace, Space, is_device, quantize};
 use crate::content::{BlendMode, Matrix};
 use crate::font::with_value;
 use crate::syntax::object::{Dict, ObjectRef, Value, field, required};
@@ -12,6 +13,9 @@ const MAX_SOURCE_PIXELS: usize = 36_000_000;
 pub(crate) const MAX_PAGE_PIXELS: usize = 24_000_000;
 /// 圖片任一邊的上限。JPEG 超過時改以較低的解析度解碼，其他格式拒絕。
 pub(crate) const MAX_EDGE: usize = 4096;
+
+/// 單一圖片換算色彩的步數上限。主要限制逐像素執行的分色函式。
+const MAX_COLOR_WORK: usize = 1 << 28;
 
 /// 已解碼資產。第一列對應 PDF 圖片空間的上緣。
 #[derive(Debug)]
@@ -91,221 +95,27 @@ enum Kind {
     SoftMask,
 }
 
-/// 依通道數解讀的裝置色彩，不做色彩管理。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Space {
-    Gray,
-    Rgb,
-    Cmyk,
-}
-
-impl Space {
-    fn count(self) -> usize {
-        match self {
-            Self::Gray => 1,
-            Self::Rgb => 3,
-            Self::Cmyk => 4,
-        }
-    }
-
-    fn rgb(self, [a, b, c, d]: [f64; 4]) -> [f64; 3] {
-        match self {
-            Self::Gray => [a; 3],
-            Self::Rgb => [a, b, c],
-            Self::Cmyk => cmyk([a, b, c, d]),
-        }
-    }
-}
-
-impl Space {
-    /// 8 位元、預設 `Decode` 的一列。結果與逐樣本的浮點換算相同。
-    fn copy_row(self, source: &[u8], target: &mut [u8]) {
-        let pixels = target.chunks_exact_mut(4);
-        match self {
-            Self::Gray => {
-                for (pixel, &level) in pixels.zip(source) {
-                    pixel.copy_from_slice(&[level, level, level, 255]);
-                }
+/// 8 位元、預設 `Decode` 的一列。結果與逐樣本的浮點換算相同。
+fn copy_row(space: Space, source: &[u8], target: &mut [u8]) {
+    let pixels = target.chunks_exact_mut(4);
+    match space {
+        Space::Gray => {
+            for (pixel, &level) in pixels.zip(source) {
+                pixel.copy_from_slice(&[level, level, level, 255]);
             }
-            Self::Rgb => {
-                for (pixel, sample) in pixels.zip(source.chunks_exact(3)) {
-                    pixel.copy_from_slice(&[sample[0], sample[1], sample[2], 255]);
-                }
+        }
+        Space::Rgb => {
+            for (pixel, sample) in pixels.zip(source.chunks_exact(3)) {
+                pixel.copy_from_slice(&[sample[0], sample[1], sample[2], 255]);
             }
-            Self::Cmyk => {
-                for (pixel, sample) in pixels.zip(source.chunks_exact(4)) {
-                    let [r, g, b] = [0, 1, 2].map(|i| 255 - sample[i].saturating_add(sample[3]));
-                    pixel.copy_from_slice(&[r, g, b, 255]);
-                }
+        }
+        Space::Cmyk => {
+            for (pixel, sample) in pixels.zip(source.chunks_exact(4)) {
+                let [r, g, b] = [0, 1, 2].map(|i| 255 - sample[i].saturating_add(sample[3]));
+                pixel.copy_from_slice(&[r, g, b, 255]);
             }
         }
     }
-}
-
-/// 簡單的 CMYK 換算，向量與圖片共用。
-pub(crate) fn cmyk([c, m, y, k]: [f64; 4]) -> [f64; 3] {
-    [c, m, y].map(|ink| 1. - (ink.clamp(0., 1.) + k.clamp(0., 1.)).min(1.))
-}
-
-enum Color<'a> {
-    Direct(Space),
-    Indexed {
-        base: Space,
-        high: u8,
-        values: crate::filters::Decoded<'a>,
-    },
-}
-
-impl Color<'_> {
-    fn count(&self) -> usize {
-        match self {
-            Self::Direct(space) => space.count(),
-            Self::Indexed { .. } => 1,
-        }
-    }
-}
-
-fn base_color(name: &[u8]) -> Result<Space> {
-    match name {
-        b"DeviceGray" | b"G" => Ok(Space::Gray),
-        b"DeviceRGB" | b"RGB" => Ok(Space::Rgb),
-        b"DeviceCMYK" | b"CMYK" => Ok(Space::Cmyk),
-        _ => Err(Error::Unsupported),
-    }
-}
-
-/// 裝置色彩名稱或 `ICCBased`。
-fn space(resolver: &mut Resolver<'_>, value: &Value) -> Result<Space> {
-    if let Ok(name) = value.name() {
-        return base_color(name);
-    }
-    let [family, profile] = value.array()? else {
-        return Err(Error::Unsupported);
-    };
-    if with_value(resolver, family, |_, v| Ok(v.name()? != b"ICCBased"))? {
-        return Err(Error::Unsupported);
-    }
-    icc(resolver, profile)
-}
-
-/// `ICCBased` 只看通道數，不讀取描述檔。
-///
-/// 替代色彩或數值範圍與裝置色彩不符時，數值可能是 Lab 等其他意義，因此拒絕。
-fn icc(resolver: &mut Resolver<'_>, profile: &Value) -> Result<Space> {
-    let Value::Ref(id) = profile else {
-        return Err(Error::Malformed);
-    };
-    let profile = resolver.dereference(*id)?;
-    if !profile.has_stream() {
-        return Err(Error::Malformed);
-    }
-    let dict = profile.value.dict()?;
-    let result = match lookup(resolver, dict, b"N", Value::unsigned)?.ok_or(Error::Malformed)? {
-        1 => Space::Gray,
-        3 => Space::Rgb,
-        4 => Space::Cmyk,
-        _ => return Err(Error::Unsupported),
-    };
-    let unit = lookup(resolver, dict, b"Range", |value| {
-        let range = value.array()?;
-        if range.len() != 2 * result.count() {
-            return Err(Error::Malformed);
-        }
-        for pair in range.chunks_exact(2) {
-            let [low, high] = [pair[0].number()?, pair[1].number()? - 1.];
-            if low.abs() > 0. || high.abs() > 0. {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    })?;
-    if unit == Some(false) {
-        return Err(Error::Unsupported);
-    }
-    if let Some(alternate) = field(dict, b"Alternate") {
-        let matches = with_value(resolver, alternate, |resolver, value| {
-            let family = match value {
-                Value::Array(items) => items.first().ok_or(Error::Malformed)?,
-                name => name,
-            };
-            with_value(resolver, family, |_, family| match family.name()? {
-                b"CalGray" => Ok(result == Space::Gray),
-                b"CalRGB" => Ok(result == Space::Rgb),
-                name => Ok(base_color(name)? == result),
-            })
-        })?;
-        if !matches {
-            return Err(Error::Malformed);
-        }
-    }
-    Ok(result)
-}
-
-fn color_space<'a>(
-    resolver: &mut Resolver<'a>,
-    value: &Value,
-    resources: &Dict,
-) -> Result<Color<'a>> {
-    with_value(resolver, value, |resolver, value| {
-        if let Ok(name) = value.name() {
-            if let Ok(space) = base_color(name) {
-                return Ok(Color::Direct(space));
-            }
-            let Some(spaces) = field(resources, b"ColorSpace") else {
-                return Err(Error::Unsupported);
-            };
-            return with_value(resolver, spaces, |resolver, spaces| {
-                with_value(resolver, required(spaces.dict()?, name)?, parse_color)
-            });
-        }
-        parse_color(resolver, value)
-    })
-}
-
-fn parse_color<'a>(resolver: &mut Resolver<'a>, value: &Value) -> Result<Color<'a>> {
-    let Ok([indexed, base, high, values]) = value.array() else {
-        return space(resolver, value).map(Color::Direct);
-    };
-    if !matches!(indexed.name()?, b"Indexed" | b"I") {
-        return Err(Error::Unsupported);
-    }
-    let base = with_value(resolver, base, space)?;
-    let high = with_value(resolver, high, |_, v| {
-        u8::try_from(v.unsigned()?).map_err(|_| Error::Malformed)
-    })?;
-    let len = (usize::from(high) + 1)
-        .checked_mul(base.count())
-        .ok_or(Error::Limit)?;
-    let values = if let Value::Ref(id) = values {
-        let object = resolver.dereference(*id)?;
-        if object.has_stream() {
-            resolver.decode_samples(&object, len, 1)?
-        } else {
-            copy_palette(resolver, &object.value, len)?
-        }
-    } else {
-        copy_palette(resolver, values, len)?
-    };
-    if values.len() != len {
-        return Err(Error::Malformed);
-    }
-    Ok(Color::Indexed { base, high, values })
-}
-
-fn copy_palette<'a>(
-    resolver: &Resolver<'a>,
-    value: &Value,
-    len: usize,
-) -> Result<crate::filters::Decoded<'a>> {
-    let Value::Bytes(bytes) = value else {
-        return Err(Error::Malformed);
-    };
-    if bytes.len() != len {
-        return Err(Error::Malformed);
-    }
-    let mut output = ManagedVec::new(&resolver.pool());
-    output.extend_from_slice(bytes)?;
-    Ok(crate::filters::Decoded::Owned(output))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -330,10 +140,10 @@ fn encoding(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Encoding> {
         })?
         .unwrap_or(false)
     {
-        return Err(Error::Unsupported);
+        return Err(resolver.unsupported("JPEG 的解碼參數"));
     }
     if jpeg && field(dict, b"F").is_some() {
-        return Err(Error::Unsupported);
+        return Err(resolver.unsupported("外部檔案的圖片"));
     }
     Ok(if jpeg {
         Encoding::Jpeg
@@ -342,11 +152,11 @@ fn encoding(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Encoding> {
     })
 }
 
-struct ImageSpec<'a> {
+struct ImageSpec {
     width: usize,
     height: usize,
     bpc: usize,
-    color: Color<'a>,
+    color: ColorSpace,
     decode: [[f64; 2]; 4],
     /// 沒有指定 `Decode`，樣本直接對應 0 至 1。
     unit_decode: bool,
@@ -355,9 +165,9 @@ struct ImageSpec<'a> {
     max: u16,
 }
 
-impl<'a> ImageSpec<'a> {
+impl ImageSpec {
     fn read(
-        resolver: &mut Resolver<'a>,
+        resolver: &mut Resolver<'_>,
         dict: &Dict,
         resources: &Dict,
         kind: Kind,
@@ -379,27 +189,34 @@ impl<'a> ImageSpec<'a> {
             .or(stencil.then_some(1))
             .ok_or(Error::Malformed)?;
         if !matches!(bpc, 1 | 2 | 4 | 8 | 16) || (stencil && bpc != 1) {
-            return Err(Error::Unsupported);
+            return Err(resolver.unsupported(format!("每個樣本 {bpc} 位元的圖片")));
         }
         let color = if stencil {
             if field(dict, b"ColorSpace").is_some() {
                 return Err(Error::Malformed);
             }
-            Color::Direct(Space::Gray)
+            ColorSpace::Device(Space::Gray)
         } else {
-            color_space(resolver, required(dict, b"ColorSpace")?, resources)?
+            ColorSpace::parse(resolver, required(dict, b"ColorSpace")?, resources)?
         };
-        if encoding == Encoding::Jpeg
-            && (stencil || bpc != 8 || matches!(color, Color::Indexed { .. }))
-        {
-            return Err(Error::Unsupported);
+        if !(1..=4).contains(&color.count()) {
+            return Err(resolver.unsupported("超過四個色版的 DeviceN 圖片"));
         }
-        if matches!(kind, Kind::SoftMask) && !matches!(color, Color::Direct(Space::Gray)) {
-            return Err(Error::Unsupported);
+        if encoding == Encoding::Jpeg
+            && (stencil || bpc != 8 || matches!(color, ColorSpace::Indexed { .. }))
+        {
+            return Err(resolver.unsupported("JPEG 搭配索引色、遮罩或非 8 位元樣本"));
+        }
+        let gray = ColorSpace::Device(Space::Gray).count();
+        if matches!(kind, Kind::SoftMask)
+            && !(matches!(color, ColorSpace::Device(_) | ColorSpace::Profile(_))
+                && color.count() == gray)
+        {
+            return Err(resolver.unsupported("非灰階的圖片軟遮罩"));
         }
         let max = u16::MAX >> (16 - bpc);
         let mut decode = [[0., 1.]; 4];
-        if matches!(&color, Color::Indexed { .. }) {
+        if matches!(&color, ColorSpace::Indexed { .. }) {
             decode[0][1] = f64::from(max);
         }
         let ranges = lookup(resolver, dict, b"Decode", |value| {
@@ -490,7 +307,7 @@ impl<'a> ImageSpec<'a> {
         Ok((asset, pixels.consumed))
     }
 
-    fn decode_object(
+    fn decode_object<'a>(
         self,
         resolver: &mut Resolver<'a>,
         object: &Object<'a>,
@@ -535,7 +352,7 @@ impl<'a> ImageSpec<'a> {
         let mut rgba = ManagedVec::new(&resolver.pool());
         rgba.resize(count, 0)?;
         let plain = match &self.color {
-            Color::Direct(space)
+            ColorSpace::Device(space) | ColorSpace::Profile(space)
                 if self.bpc == 8
                     && self.unit_decode
                     && self.mask_key.is_none()
@@ -545,13 +362,20 @@ impl<'a> ImageSpec<'a> {
             }
             _ => None,
         };
+        if plain.is_none() {
+            let work = self.color.cost().saturating_mul(self.width * self.height);
+            if work > MAX_COLOR_WORK {
+                return Err(Error::Limit);
+            }
+        }
+        let mut last = None;
         for (source, target) in raw
             .chunks_exact(stride)
             .zip(rgba.chunks_exact_mut(self.width * 4))
         {
             resolver.check_cancel()?;
             if let Some(space) = plain {
-                space.copy_row(source, target);
+                copy_row(space, source, target);
                 continue;
             }
             for (column, pixel) in target.chunks_exact_mut(4).enumerate() {
@@ -575,20 +399,12 @@ impl<'a> ImageSpec<'a> {
                 let (rgb, alpha) = if matches!(kind, Kind::Stencil) {
                     (paint.map(byte), byte(1. - decoded[0]))
                 } else {
-                    let rgb = match &self.color {
-                        Color::Direct(space) => space.rgb(decoded).map(byte),
-                        Color::Indexed { base, high, values } => {
-                            let index = usize::from(quantize(decoded[0], *high));
-                            let count = base.count();
-                            let mut entry = [0.; 4];
-                            for (level, &value) in
-                                entry.iter_mut().zip(&values[index * count..][..count])
-                            {
-                                *level = f64::from(value) / 255.;
-                            }
-                            base.rgb(entry).map(byte)
-                        }
+                    // 相鄰像素多半相同，且分色函式的換算較慢。
+                    let rgb = match last {
+                        Some((before, rgb)) if before == sample => rgb,
+                        _ => self.color.rgb(&decoded[..channels])?.map(byte),
                     };
+                    last = Some((sample, rgb));
                     (rgb, if clear { 0 } else { 255 })
                 };
                 let [red, green, blue] = if alpha == 0 { [0; 3] } else { rgb };
@@ -604,16 +420,6 @@ impl<'a> ImageSpec<'a> {
             rgba,
         })
     }
-}
-
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "已限制為 RGBA8 範圍"
-)]
-fn quantize(value: f64, max: u8) -> u8 {
-    value.clamp(0., f64::from(max)).round() as u8
 }
 
 fn byte(value: f64) -> u8 {
@@ -655,7 +461,7 @@ fn mask(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Option<(ObjectRef, K
         match value {
             Value::Ref(id) => return Ok(Some((*id, Kind::SoftMask))),
             Value::Name(name) if name == b"None" => {}
-            _ => return Err(Error::Unsupported),
+            _ => return Err(resolver.unsupported("直接寫在字典內的圖片軟遮罩")),
         }
     }
     if let Some(Value::Ref(id)) = field(dict, b"Mask") {
@@ -676,7 +482,7 @@ pub(crate) fn load_inline(
     remaining_pixels: usize,
 ) -> Result<(ImageAsset, usize)> {
     if field(dict, b"Mask").is_some() || field(dict, b"SMask").is_some() {
-        return Err(Error::Unsupported);
+        return Err(resolver.unsupported("內嵌圖片的遮罩"));
     }
     let kind = if stencil(resolver, dict)? {
         Kind::Stencil
@@ -717,7 +523,7 @@ impl CacheKey {
         let dict = object.value.dict()?;
         let is_stencil = stencil(resolver, dict)?;
         let fixed_color = is_stencil
-            || matches!(field(dict, b"ColorSpace"), Some(Value::Name(name)) if base_color(name).is_ok());
+            || matches!(field(dict, b"ColorSpace"), Some(Value::Name(name)) if is_device(name));
         let local_mask = matches!(field(dict, b"Mask"), Some(Value::Ref(_)))
             || matches!(field(dict, b"SMask"), Some(Value::Ref(_)));
         Ok(Self {
@@ -760,7 +566,7 @@ pub(crate) fn load<'a>(
             || field(mask_dict, b"Matte").is_some()
             || matches!(mask_kind, Kind::Stencil) != stencil(resolver, mask_dict)?
         {
-            return Err(Error::Unsupported);
+            return Err(resolver.unsupported("圖片遮罩的巢狀遮罩或 Matte"));
         }
         let mask_spec = ImageSpec::read(resolver, mask_dict, resources, mask_kind)?;
         if mask_spec.target_pixels()? > remaining {
@@ -837,7 +643,7 @@ mod tests {
                 for black in 0..=255_u8 {
                     let source = [ink, black, ink / 2, black];
                     let mut pixel = [0; 4];
-                    space.copy_row(&source[..space.count()], &mut pixel);
+                    copy_row(space, &source[..space.count()], &mut pixel);
                     let level = source.map(|v| f64::from(v) / 255.);
                     let [r, g, b] = space.rgb(level).map(byte);
                     assert_eq!(pixel, [r, g, b, 255]);

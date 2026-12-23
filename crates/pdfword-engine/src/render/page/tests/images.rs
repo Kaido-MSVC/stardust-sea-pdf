@@ -475,20 +475,15 @@ fn unsupported_kinds_are_refused() {
     let plain = "/N 3";
     let lab = "/N 3 /Alternate [/Lab << /WhitePoint [1 1 1] >>]";
     for (space, extra, profile, expected) in [
+        // 分色的換算函式缺少定義域。
         (
             "[/Separation /Spot /DeviceGray 9 0 R]",
             "",
             plain,
-            Error::Unsupported,
+            Error::Malformed,
         ),
         (
             "[/Lab << /WhitePoint [1 1 1] >>]",
-            "",
-            plain,
-            Error::Unsupported,
-        ),
-        (
-            "[/CalRGB << /WhitePoint [1 1 1] >>]",
             "",
             plain,
             Error::Unsupported,
@@ -502,12 +497,6 @@ fn unsupported_kinds_are_refused() {
         (
             "/DeviceGray",
             "/Filter /JBIG2Decode",
-            plain,
-            Error::Unsupported,
-        ),
-        (
-            "/DeviceGray",
-            "/Filter /CCITTFaxDecode",
             plain,
             Error::Unsupported,
         ),

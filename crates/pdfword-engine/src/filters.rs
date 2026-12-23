@@ -9,7 +9,7 @@ use flate2::{Decompress, FlushDecompress, Status};
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::syntax::is_pdf_whitespace;
 use crate::syntax::object::{Dict, Value, cancelled, field, hex, push};
-use crate::{Budget, Error, Result};
+use crate::{Budget, Error, Result, ccitt};
 
 #[derive(Debug)]
 pub(crate) enum Filter {
@@ -17,6 +17,7 @@ pub(crate) enum Filter {
     Hex,
     Ascii85,
     RunLength,
+    Fax(ccitt::Params),
 }
 
 pub(crate) fn pipeline(
@@ -71,11 +72,46 @@ pub(crate) fn pipeline(
             b"ASCIIHexDecode" => Filter::Hex,
             b"ASCII85Decode" => Filter::Ascii85,
             b"RunLengthDecode" => Filter::RunLength,
+            b"CCITTFaxDecode" => Filter::Fax(fax(dict, &mut resolve)?),
             _ => return Err(Error::Unsupported),
         };
         push(&mut pipeline, filter)?;
     }
     Ok(pipeline)
+}
+
+fn fax(
+    dict: Option<&Dict>,
+    resolve: &mut impl FnMut(&Value) -> Result<Option<Rc<Value>>>,
+) -> Result<ccitt::Params> {
+    let mut params = ccitt::Params {
+        k: 0,
+        columns: 1728,
+        rows: 0,
+        byte_align: false,
+        end_of_block: true,
+        black_is_one: false,
+    };
+    for (key, value) in dict.into_iter().flatten() {
+        let resolved = resolve(value)?;
+        let value = resolved.as_deref().unwrap_or(value);
+        let flag = || match value {
+            Value::True => Ok(true),
+            Value::False => Ok(false),
+            _ => Err(Error::Malformed),
+        };
+        match key.as_slice() {
+            b"K" => params.k = value.int()?,
+            b"Columns" => params.columns = value.unsigned()?,
+            b"Rows" => params.rows = value.unsigned()?,
+            b"EncodedByteAlign" => params.byte_align = flag()?,
+            b"EndOfBlock" => params.end_of_block = flag()?,
+            b"BlackIs1" => params.black_is_one = flag()?,
+            // 行尾碼一律接受，損壞的列一律拒絕。
+            _ => {}
+        }
+    }
+    Ok(params)
 }
 
 /// 解碼結果。未經濾鏡時借用來源，否則持有計入受管預算的緩衝區。
@@ -153,6 +189,15 @@ pub(crate) fn decode_bounded<'a>(
             Filter::Hex => ascii_hex(&bytes, &mut out)?,
             Filter::Ascii85 => ascii85(&bytes, &mut out)?,
             Filter::RunLength => run_length(&bytes, &mut out)?,
+            Filter::Fax(params) => {
+                let stride = params.columns.div_ceil(8);
+                // 期望值另含每列一個預測器位元組，傳真資料沒有這項。
+                let rows = expected
+                    .filter(|_| index + 1 == pipeline.len())
+                    .map(|(bytes, _)| bytes / stride.max(1));
+                let buffers = [ManagedVec::new(pool), ManagedVec::new(pool)];
+                ccitt::decode(&bytes, *params, rows, buffers, |row| out.append(row))?;
+            }
         }
         // 前一階段的輸入在此釋放並歸還受管預算。
         bytes = Decoded::Owned(out.bytes);

@@ -2,6 +2,8 @@
 
 mod embedded;
 mod hint;
+mod names;
+mod type1;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,7 +25,7 @@ pub(crate) struct Font {
     pub(crate) name: Vec<u8>,
     composite: bool,
     unicode: Cmap,
-    win_ansi: bool,
+    base: Option<names::Base>,
     differences: HashMap<u32, Vec<u8>>,
     widths: Vec<Width>,
     default_width: Number,
@@ -143,6 +145,10 @@ impl Font {
             + 256
     }
 
+    pub(crate) fn is_embedded(&self) -> bool {
+        self.embedded.is_some()
+    }
+
     pub(crate) fn load(resolver: &mut Resolver<'_>, value: &Value) -> Result<Self> {
         let direct = resolver.direct_value(value)?;
         let Value::Dict(dict) = direct.as_deref().unwrap_or(value) else {
@@ -172,7 +178,7 @@ impl Font {
         let composite = match subtype {
             b"Type0" => true,
             b"Type1" | b"TrueType" | b"MMType1" | b"Type3" => false,
-            _ => return Err(Error::Unsupported),
+            other => return Err(resolver.unsupported_name("字型類型", other)),
         };
         let name = match (field(dict, b"BaseFont"), subtype) {
             (Some(name), _) => name.name()?.to_vec(),
@@ -188,13 +194,13 @@ impl Font {
             match required(dict, b"Encoding")?.name()? {
                 b"Identity-H" => false,
                 b"Identity-V" => true,
-                _ => return Err(Error::Unsupported),
+                other => return Err(resolver.unsupported_name("預先定義的 CMap", other)),
             }
         } else {
             false
         };
-        let (win_ansi, differences) = if composite {
-            (false, HashMap::new())
+        let (base, differences) = if composite {
+            (None, HashMap::new())
         } else {
             encoding(resolver, field(dict, b"Encoding"))?
         };
@@ -244,7 +250,7 @@ impl Font {
             name,
             composite,
             unicode,
-            win_ansi,
+            base,
             differences,
             widths: metrics.widths,
             default_width: metrics.default_width,
@@ -285,7 +291,8 @@ impl Font {
     fn encoding_character(&self, raw: u32) -> Option<char> {
         match self.glyph_name(raw) {
             Some(name) => glyph_name(name),
-            None => self.win_ansi.then(|| win_ansi(raw)).flatten(),
+            None if self.base == Some(names::Base::WinAnsi) => win_ansi(raw),
+            None => None,
         }
     }
 
@@ -306,14 +313,14 @@ impl Font {
         if let Some(outline) = cache.get(&raw) {
             return Ok(Some(Rc::clone(outline)));
         }
-        let result = embedded.outline(
-            raw,
-            self.cid(raw),
-            self.encoding_character(raw),
-            self.glyph_name(raw),
-            pool,
-            cancel,
-        )?;
+        let key = embedded::GlyphKey {
+            code: raw,
+            cid: self.cid(raw),
+            character: self.encoding_character(raw),
+            name: self.glyph_name(raw),
+            base: self.base.and_then(|base| base.name(raw)).map(str::as_bytes),
+        };
+        let result = embedded.outline(key, pool, cancel)?;
         if let Some(outline) = &result {
             if cache.len() >= 4096 {
                 return Err(Error::Limit);
@@ -552,22 +559,25 @@ fn cid_widths<T, const N: usize>(
     Ok(())
 }
 
+/// 由字碼到字形名稱的改寫。
+type Differences = HashMap<u32, Vec<u8>>;
+
 fn encoding(
     resolver: &mut Resolver<'_>,
     value: Option<&Value>,
-) -> Result<(bool, HashMap<u32, Vec<u8>>)> {
+) -> Result<(Option<names::Base>, Differences)> {
     let Some(value) = value else {
-        return Ok((false, HashMap::new()));
+        return Ok((None, HashMap::new()));
     };
     with_value(resolver, value, |_, value| {
         if let Value::Name(name) = value {
-            return Ok((name == b"WinAnsiEncoding", HashMap::new()));
+            return Ok((names::Base::from_name(name), HashMap::new()));
         }
         let dict = value.dict()?;
-        let win_ansi = field(dict, b"BaseEncoding")
+        let base = field(dict, b"BaseEncoding")
             .map(Value::name)
             .transpose()?
-            .is_some_and(|name| name == b"WinAnsiEncoding");
+            .and_then(names::Base::from_name);
         let mut differences = HashMap::new();
         if let Some(values) = field(dict, b"Differences") {
             let mut code = None;
@@ -586,7 +596,7 @@ fn encoding(
                 }
             }
         }
-        Ok((win_ansi, differences))
+        Ok((base, differences))
     })
 }
 
@@ -657,7 +667,7 @@ fn load_cmap(
     push(active, object.id)?;
     let mut result = match field(object.value.dict()?, b"UseCMap") {
         Some(Value::Ref(parent)) => load_cmap(resolver, *parent, active)?,
-        Some(_) => return Err(Error::Unsupported),
+        Some(_) => return Err(resolver.unsupported("以名稱引用的 CMap")),
         None => Cmap::default(),
     };
     active.pop();
