@@ -5,6 +5,7 @@
 mod flat;
 pub(crate) mod page;
 mod pixel;
+mod resample;
 mod storage;
 
 #[cfg_attr(

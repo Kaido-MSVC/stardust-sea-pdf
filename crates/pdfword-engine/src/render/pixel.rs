@@ -14,7 +14,8 @@ const COMMON: u64 = 255 * FULL * FULL;
 /// 單一顏色與透明度的來源。
 #[derive(Clone, Copy)]
 pub(super) struct Paint {
-    color: [u64; 3],
+    /// 顏色與透明度的乘積，滿刻度為 `FULL`²。
+    tint: [u64; 3],
     opacity: u64,
     mode: BlendMode,
 }
@@ -40,9 +41,31 @@ fn round(value: u64) -> u8 {
 
 impl Paint {
     pub(super) fn new([r, g, b]: [f64; 3], opacity: f64, mode: BlendMode) -> Result<Self> {
+        let opacity = quantize(opacity)?;
         Ok(Self {
-            color: [quantize(r)?, quantize(g)?, quantize(b)?],
-            opacity: quantize(opacity)?,
+            tint: [
+                quantize(r)? * opacity,
+                quantize(g)? * opacity,
+                quantize(b)? * opacity,
+            ],
+            opacity,
+            mode,
+        })
+    }
+
+    /// 已預乘 alpha 的顏色，例如圖片像素，再整體乘上 `opacity`。
+    pub(super) fn premultiplied(
+        [r, g, b, a]: [f64; 4],
+        opacity: f64,
+        mode: BlendMode,
+    ) -> Result<Self> {
+        // 面積平均的捨入可能略超出範圍。NaN 仍會被拒絕。
+        let scale = |v: f64| quantize((v * opacity).min(1.));
+        let alpha = scale(a)?;
+        let tint = |v: f64| Ok::<_, Error>(scale(v)?.min(alpha) * FULL);
+        Ok(Self {
+            tint: [tint(r)?, tint(g)?, tint(b)?],
+            opacity: alpha,
             mode,
         })
     }
@@ -53,14 +76,14 @@ impl Paint {
         let rest = (255 * FULL - source) * FULL;
         let [.., alpha] = destination.map(u64::from);
         let mut output = destination;
-        for (slot, color) in output.iter_mut().zip(self.color) {
+        for (slot, tint) in output.iter_mut().zip(self.tint) {
             let behind = u64::from(*slot);
             // 目的地顏色與 alpha 都已預乘，相乘項即 αs·αb·Cs·Cb。
             let share = match self.mode {
                 BlendMode::Normal => 255,
                 BlendMode::Multiply => 255 - alpha + behind,
             };
-            *slot = round(color * source * share + behind * rest);
+            *slot = round(tint * u64::from(coverage) * share + behind * rest);
         }
         output[3] = round(FULL * source * 255 + alpha * rest);
         output

@@ -5,6 +5,7 @@ use crate::Limits as Parsing;
 use crate::content::BlendMode;
 use crate::document::PdfDocument;
 
+mod images;
 mod lines;
 
 const FONT: &[u8] = include_bytes!("../../../tests/fixtures/p3-font/test.ttf");

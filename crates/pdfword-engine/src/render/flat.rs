@@ -520,7 +520,7 @@ fn evaluate(points: [Point; 4], t: f64) -> Point {
     std::array::from_fn(|k| (0..4).map(|i| w[i] * points[i][k]).sum())
 }
 
-fn coordinate(value: usize) -> Result<f64> {
+pub(super) fn coordinate(value: usize) -> Result<f64> {
     u32::try_from(value)
         .map(f64::from)
         .map_err(|_| Error::Limit)

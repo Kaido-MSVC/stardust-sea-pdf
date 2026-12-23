@@ -7,8 +7,10 @@ use std::sync::atomic::AtomicBool;
 use super::flat::stroke::{self, Cap, Dash, Join, Pen};
 use super::flat::{Meter, Point, Raster, Run, Window, meet};
 use super::pixel::{Paint, Pixel, straight};
+use super::resample::Resampler;
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::content::{ClipShape, Event, FillRule, Matrix, Path, PathSegment, Scene, Text};
+use crate::image::Placement;
 use crate::syntax::object::cancelled;
 use crate::{Error, Geometry, Result, Rotation};
 
@@ -106,6 +108,7 @@ pub(super) fn device(geometry: Geometry, width: usize, height: usize) -> Result<
 
 struct Replay<'a> {
     scene: &'a Scene,
+    pool: &'a Rc<BufferPool>,
     map: Matrix,
     size: [usize; 2],
     /// 整張畫布的裝置座標範圍。
@@ -220,6 +223,7 @@ fn run(
     raster.meter.next();
     let mut replay = Replay {
         scene,
+        pool,
         map,
         size,
         whole,
@@ -250,7 +254,7 @@ impl Replay<'_> {
             Event::TextClip(_) => Ok(()),
             Event::Path(path) => self.path(path),
             Event::Text(text) => self.text(text),
-            Event::Image(_) => Err(Error::Unsupported),
+            Event::Image(placement) => self.image(placement),
         }
     }
 
@@ -331,20 +335,78 @@ impl Replay<'_> {
         })
     }
 
-    /// 建立填色層與裁切層，再將交集疊到畫布。每次呼叫使用一份工作量上限。
-    fn paint<'s>(
-        &'s mut self,
+    /// 圖片邊緣依覆蓋面積混合，內部逐像素取樣。
+    fn image(&mut self, placement: &Placement) -> Result<()> {
+        let clip = Clip {
+            rect: placement.clip,
+            node: placement.clip_id,
+        };
+        let forward = self.map.compose(placement.transform)?;
+        let inverse = inverse(forward)?;
+        let square = [
+            PathSegment::Move([0., 0.]),
+            PathSegment::Line([1., 0.]),
+            PathSegment::Line([1., 1.]),
+            PathSegment::Line([0., 1.]),
+            PathSegment::Close,
+        ];
+        self.cover(clip, FillRule::NonZero, |raster| {
+            raster.path(&square, |p| forward.point(p))
+        })?;
+        let Some(region) = self.runs.iter().fold(None, |region, run| {
+            let [l, t, r, b] = region.unwrap_or([run.start, run.y, run.end, run.y + 1]);
+            Some([
+                l.min(run.start),
+                t.min(run.y),
+                r.max(run.end),
+                b.max(run.y + 1),
+            ])
+        }) else {
+            return Ok(());
+        };
+        let meter = &mut self.raster.meter;
+        let maps = [forward, inverse];
+        let source = Resampler::new(placement, maps, region, self.pool, meter)?;
+        for run in self.runs.iter() {
+            let row = run.y.checked_mul(self.size[0]).ok_or(Error::Limit)?;
+            for x in run.start..run.end {
+                let texel = source.pixel(x, run.y, meter)?;
+                let paint = Paint::premultiplied(texel, placement.alpha, placement.blend_mode)?;
+                let pixel = self
+                    .canvas
+                    .pixels
+                    .get_mut(row + x)
+                    .ok_or(Error::InvalidGeometry)?;
+                *pixel = paint.over(*pixel, run.alpha);
+            }
+        }
+        Ok(())
+    }
+
+    /// 建立填色層與裁切層，將交集存入 `runs`。每次呼叫使用一份工作量上限。
+    fn cover(
+        &mut self,
         clip: Clip,
         rule: FillRule,
-        paint: Paint,
-        build: impl FnOnce(&mut Raster<'_>) -> Result<()> + 's,
+        build: impl FnOnce(&mut Raster<'_>) -> Result<()>,
     ) -> Result<()> {
         self.raster.meter.next();
         self.raster.clear();
         self.raster.layer(rule)?;
         build(&mut self.raster)?;
         let window = self.clip(clip)?;
-        self.raster.render(window, &mut self.runs)?;
+        self.raster.render(window, &mut self.runs)
+    }
+
+    /// 以單一顏色疊到畫布。
+    fn paint(
+        &mut self,
+        clip: Clip,
+        rule: FillRule,
+        paint: Paint,
+        build: impl FnOnce(&mut Raster<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.cover(clip, rule, build)?;
         for run in self.runs.iter() {
             self.raster.meter.pay(1 + run.end - run.start)?;
             let row = run.y.checked_mul(self.size[0]).ok_or(Error::Limit)?;

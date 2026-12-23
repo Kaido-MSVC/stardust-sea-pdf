@@ -24,10 +24,6 @@ pub struct ImageAsset {
 
 /// 外部遮罩與圖片各保留原生格位。舊 RGBA 投影由 `ImageAsset` 保存。
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "產品渲染尚未支援圖片，目前只有精確核心讀取")
-)]
 pub(crate) struct ExternalMask {
     pub(crate) width: usize,
     pub(crate) height: usize,
