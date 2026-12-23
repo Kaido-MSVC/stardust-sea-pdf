@@ -1,0 +1,241 @@
+#![no_main]
+//! 整頁渲染：描邊、虛線、裁切、透明度與圖片取樣。
+//!
+//! 位元組逐一解讀成繪圖指令，因此幾乎每個輸入都能走到渲染核心，
+//! 不會大多停在語法錯誤。數值涵蓋零、極小、極大與一般座標。
+use std::fmt::Write;
+use std::sync::atomic::AtomicBool;
+
+use libfuzzer_sys::fuzz_target;
+use pdfword_engine::Limits;
+use pdfword_engine::candidate::{Dpi, Page};
+use pdfword_engine::document::PdfDocument;
+
+struct Input<'a>(&'a [u8]);
+
+/// 避免產生語法上就會被拒絕的內容。
+#[derive(Default)]
+struct State {
+    /// 有目前點，可以接線段。
+    open: bool,
+    depth: usize,
+}
+
+impl Input<'_> {
+    fn byte(&mut self) -> Option<u8> {
+        let (&first, rest) = self.0.split_first()?;
+        self.0 = rest;
+        Some(first)
+    }
+
+    /// 多半是頁面內的座標，少數是容易出錯的數值。
+    fn number(&mut self) -> Option<f64> {
+        let (kind, value) = (self.byte()?, f64::from(self.byte()?));
+        Some(match kind {
+            0..=199 => value / 8. - 4. + f64::from(kind) / 1600.,
+            200..=211 => 0.,
+            212..=219 => value * 1e-9,
+            220..=227 => value * 1e-3,
+            228..=235 => value * 1e4,
+            236..=243 => value * -1e12,
+            _ => -value / 8.,
+        })
+    }
+
+    fn numbers(&mut self, count: usize, out: &mut String) -> Option<()> {
+        for _ in 0..count {
+            write!(out, "{} ", self.number()?).ok()?;
+        }
+        Some(())
+    }
+
+    fn command(&mut self, state: &mut State, out: &mut String) -> Option<()> {
+        let mut kind = self.byte()?;
+        if !state.open && matches!(kind % 24, 3..=7 | 9..=12) {
+            kind = 0;
+        }
+        match kind % 24 {
+            0..=2 | 8 => state.open = true,
+            3..=7 | 9 | 12 => {}
+            10 | 11 => state.open = false,
+            // 路徑建構途中不能插入其他指令。
+            _ if state.open => {
+                state.open = false;
+                out.push_str("S\n");
+            }
+            _ => {}
+        }
+        let (count, name) = match kind % 24 {
+            0..=2 => (2, "m"),
+            3..=5 => (2, "l"),
+            6 | 7 => (6, "c"),
+            8 => (4, "re"),
+            9 => (0, "h"),
+            10 | 11 => {
+                let name = ["S", "s", "f", "f*", "B", "b*", "n"][usize::from(kind / 24) % 7];
+                (0, name)
+            }
+            12 => (0, ["W n", "W* n"][usize::from(kind / 24) % 2]),
+            13 => {
+                write!(out, "{} J {} j ", kind / 24 % 3, self.byte()? % 3).ok()?;
+                return Some(());
+            }
+            14 | 15 => {
+                let width = self.number()?.abs();
+                writeln!(out, "{width} w").ok()?;
+                return Some(());
+            }
+            16 | 17 => {
+                out.push('[');
+                for _ in 0..self.byte()? % 5 {
+                    write!(out, "{} ", self.number()?.abs()).ok()?;
+                }
+                writeln!(out, "] {} d", self.number()?.abs()).ok()?;
+                return Some(());
+            }
+            18 => (6, "cm"),
+            19 if state.depth > 0 && kind / 24 % 2 == 1 => {
+                state.depth -= 1;
+                (0, "Q")
+            }
+            19 => {
+                state.depth += 1;
+                (0, "q")
+            }
+            20 => (0, ["/H gs", "/M gs"][usize::from(kind / 24) % 2]),
+            21 => {
+                write!(out, "q ").ok()?;
+                self.numbers(6, out)?;
+                writeln!(out, "cm /X{} Do Q", kind / 24 % 4).ok()?;
+                return Some(());
+            }
+            22 => {
+                write!(out, "{} M ", self.number()?.abs()).ok()?;
+                return Some(());
+            }
+            _ => {
+                let mode = kind / 24 % 8;
+                write!(out, "BT /F 100 Tf {mode} Tr ").ok()?;
+                self.numbers(2, out)?;
+                writeln!(out, "Td <0001> Tj ET").ok()?;
+                return Some(());
+            }
+        };
+        self.numbers(count, out)?;
+        writeln!(out, "{name}").ok()?;
+        Some(())
+    }
+}
+
+fn stream(entries: &str, data: &[u8]) -> Vec<u8> {
+    let head = format!("<< {entries} /Length {} >>\nstream\n", data.len());
+    [head.as_bytes(), data, b"\nendstream"].concat()
+}
+
+/// 四種圖片：一般、平滑、外部遮罩與模板。尺寸與像素來自輸入。
+fn images(width: u8, height: u8, seed: &[u8]) -> Vec<Vec<u8>> {
+    let (w, h) = (usize::from(width % 40) + 1, usize::from(height % 40) + 1);
+    let fill = |count: usize| -> Vec<u8> {
+        (0..count)
+            .map(|i| {
+                seed.get(i % seed.len().max(1))
+                    .map_or(90, |v| v ^ (i % 251) as u8)
+            })
+            .collect()
+    };
+    let head = |w: usize, h: usize, rest: &str| {
+        format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} {rest}")
+    };
+    let rgb = "/BitsPerComponent 8 /ColorSpace /DeviceRGB";
+    let gray = "/BitsPerComponent 8 /ColorSpace /DeviceGray";
+    vec![
+        stream(&head(w, h, rgb), &fill(w * h * 3)),
+        stream(
+            &head(w, h, &format!("{rgb} /Interpolate true")),
+            &fill(w * h * 3),
+        ),
+        stream(
+            &head(w, h, &format!("{rgb} /SMask 12 0 R")),
+            &fill(w * h * 3),
+        ),
+        stream(&head(w, h, "/ImageMask true"), &fill(w.div_ceil(8) * h)),
+        stream(
+            &head(h, w, &format!("{gray} /Interpolate true")),
+            &fill(w * h),
+        ),
+    ]
+}
+
+fn document(content: &str, images: Vec<Vec<u8>>) -> Vec<u8> {
+    const FONT: &[u8] =
+        include_bytes!("../../crates/pdfword-engine/tests/fixtures/p3-font/test.ttf");
+    let mut bodies = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 24 24] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> /XObject << /X0 8 0 R /X1 9 0 R /X2 10 0 R /X3 11 0 R >> /ExtGState << /H << /ca .5 /CA .5 >> /M << /BM /Multiply >> >> >> >>".to_vec(),
+        stream("", content.as_bytes()),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /DescendantFonts [6 0 R] >>".to_vec(),
+        b"<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /FontFile2 7 0 R >> >>".to_vec(),
+        stream("", FONT),
+    ];
+    bodies.extend(images);
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut entries = String::new();
+    for (index, body) in bodies.iter().enumerate() {
+        entries += &format!("{:010} 00000 n \n", pdf.len());
+        pdf.extend(format!("{} 0 obj\n", index + 1).bytes());
+        pdf.extend(body);
+        pdf.extend(b"\nendobj\n");
+    }
+    let (xref, size) = (pdf.len(), bodies.len() + 1);
+    pdf.extend(
+        format!(
+            "xref\n0 {size}\n0000000000 65535 f \n{entries}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+        )
+        .bytes(),
+    );
+    pdf
+}
+
+fuzz_target!(|data: &[u8]| {
+    let [width, height, rest @ ..] = data else {
+        return;
+    };
+    if rest.len() > 512 {
+        return;
+    }
+    let mut input = Input(rest);
+    let mut content = String::new();
+    let mut state = State::default();
+    loop {
+        let complete = content.len();
+        if input.command(&mut state, &mut content).is_none() {
+            // 輸入用完時捨棄寫到一半的指令。
+            content.truncate(complete);
+            break;
+        }
+    }
+    if !state.open {
+        content.push_str("0 0 m 9 5 l ");
+    }
+    // 結尾補上一次描邊與一次圖片，讓短輸入也有輸出。
+    content.push_str("S\nq 9 2 -2 9 8 8 cm /X2 Do Q");
+    content.push_str(&" Q".repeat(state.depth));
+    let pdf = document(&content, images(*width, *height, rest));
+    let cancel = AtomicBool::new(false);
+    let mut doc = PdfDocument::open(&pdf, Limits::default(), &cancel).expect("合成文件有效");
+    if let Ok(page) = Page::read(&mut doc, 0, Dpi::D144) {
+        if let Ok(image) = page.render(&cancel) {
+            let [width, height] = image.size();
+            let mut bytes = 0;
+            image
+                .rows(&cancel, |row| {
+                    bytes += row.len();
+                    Ok(())
+                })
+                .expect("已完成的頁面可以輸出");
+            assert_eq!(bytes, width * height * 4);
+        }
+    }
+    assert_eq!(doc.buffer_usage().live, 0, "緩衝區未歸還");
+});

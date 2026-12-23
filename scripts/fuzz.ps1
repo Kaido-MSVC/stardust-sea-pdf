@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Mandatory)]
-    [ValidateSet('open_document', 'decode_stream', 'render_font')]
+    [ValidateSet('open_document', 'decode_stream', 'render_font', 'render_page')]
     [string]$Target,
 
     [int]$Seconds = 300,
