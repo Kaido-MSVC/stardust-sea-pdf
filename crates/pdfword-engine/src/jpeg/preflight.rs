@@ -42,9 +42,11 @@ struct Frame {
     height: usize,
     progressive: bool,
     channels: usize,
-    ids: [u8; 3],
+    ids: [u8; 4],
     h: usize,
     v: usize,
+    /// 每個 MCU 內，亮度以外各通道的區塊數。
+    others: usize,
 }
 
 impl Frame {
@@ -53,10 +55,10 @@ impl Frame {
             return Err(Error::Unsupported);
         };
         let channels = usize::from(*count);
-        if !matches!(channels, 1 | 3) || components.len() != 3 * channels {
+        if !matches!(channels, 1 | 3 | 4) || components.len() != 3 * channels {
             return Err(Error::Unsupported);
         }
-        let mut ids = [0; 3];
+        let mut ids = [0; 4];
         for (i, c) in components.chunks_exact(3).enumerate() {
             if ids[..i].contains(&c[0]) || c[2] > 3 {
                 return Err(Error::Malformed);
@@ -66,7 +68,12 @@ impl Frame {
         let sampling = components[1];
         if !matches!(sampling, 0x11 | 0x21 | 0x22)
             || (channels == 1 && sampling != 0x11)
-            || components.chunks_exact(3).skip(1).any(|c| c[1] != 0x11)
+            || components
+                .chunks_exact(3)
+                .enumerate()
+                .skip(1)
+                // CMYK 的黑版常與第一個通道同尺寸，其他色度通道不放大。
+                .any(|(i, c)| c[1] != 0x11 && (i != 3 || c[1] != sampling))
         {
             return Err(Error::Unsupported);
         }
@@ -78,6 +85,9 @@ impl Frame {
             ids,
             h: usize::from(sampling >> 4),
             v: usize::from(sampling & 15),
+            others: (components.chunks_exact(3).skip(1))
+                .map(|c| usize::from(c[1] >> 4) * usize::from(c[1] & 15))
+                .sum(),
         })
     }
 
@@ -88,12 +98,12 @@ impl Frame {
         }
         let d = [1, 2, 4, 8]
             .into_iter()
-            .find(|&d| self.width.max(self.height).div_ceil(d) <= 3000)
+            .find(|&d| self.width.max(self.height).div_ceil(d) <= crate::image::MAX_EDGE)
             .ok_or(Error::Limit)?;
         let output = [self.width.div_ceil(d), self.height.div_ceil(d)];
         let row = mul(
             self.width.div_ceil(8 * self.h),
-            self.h * self.v + self.channels - 1,
+            self.h * self.v + self.others,
         )?;
         let blocks = mul(row, self.height.div_ceil(8 * self.v))?;
         let area = mul(output[0], output[1])?;
@@ -132,7 +142,7 @@ impl Frame {
         })
     }
 
-    fn scan(&self, bytes: &[u8], bits: &mut [[u8; 64]; 3]) -> Result<(), Error> {
+    fn scan(&self, bytes: &[u8], bits: &mut [[u8; 64]; 4]) -> Result<(), Error> {
         let (&count, rest) = bytes.split_first().ok_or(Error::Malformed)?;
         let count = usize::from(count);
         if !(1..=self.channels).contains(&count) || rest.len() != 2 * count + 3 {
@@ -239,7 +249,7 @@ pub(super) fn inspect(
     }
     let mut metadata = 0;
     let mut frame: Option<Frame> = None;
-    let mut bits = [[u8::MAX; 64]; 3];
+    let mut bits = [[u8::MAX; 64]; 4];
     let mut context = MarkerContext::Headers;
     loop {
         cancel_check(cancel)?;

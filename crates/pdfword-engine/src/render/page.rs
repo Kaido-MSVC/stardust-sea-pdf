@@ -9,7 +9,9 @@ use super::flat::{Meter, Point, Raster, Run, Window, meet};
 use super::pixel::{Paint, Pixel, straight};
 use super::resample::Resampler;
 use crate::buffers::{BufferPool, ManagedVec};
-use crate::content::{ClipShape, Event, FillRule, Matrix, Path, PathSegment, Scene, Text};
+use crate::content::{
+    BlendMode, ClipShape, Event, FillRule, Matrix, Path, PathSegment, Scene, Text,
+};
 use crate::image::Placement;
 use crate::syntax::object::cancelled;
 use crate::{Error, Geometry, Result, Rotation};
@@ -22,6 +24,8 @@ const MAX_EDGES: usize = 1 << 17;
 const PAINT_WORK: usize = 1 << 28;
 /// 整頁的工作量上限。十頁 300 DPI 實測最大 134,272,167。
 const PAGE_WORK: usize = 1 << 31;
+/// 兩張圖片的邊相距不超過此值，視為同一條邊。單位為裝置像素。
+const SEAM: f64 = 0.05;
 
 /// 資源上限。測試以較小的值驗證拒絕。
 #[derive(Clone, Copy)]
@@ -237,7 +241,7 @@ fn run(
         },
     };
     for (index, event) in scene.events.iter().enumerate() {
-        replay.event(event).map_err(|code| Failure {
+        replay.event(index, event).map_err(|code| Failure {
             code,
             event: Some(index),
         })?;
@@ -248,13 +252,13 @@ fn run(
 }
 
 impl Replay<'_> {
-    fn event(&mut self, event: &Event) -> Result<()> {
+    fn event(&mut self, index: usize, event: &Event) -> Result<()> {
         match event {
             // 只影響後續事件的裁切，後續事件的裁切鏈已包含它。
             Event::TextClip(_) => Ok(()),
             Event::Path(path) => self.path(path),
             Event::Text(text) => self.text(text),
-            Event::Image(placement) => self.image(placement),
+            Event::Image(placement) => self.image(index, placement),
         }
     }
 
@@ -335,8 +339,65 @@ impl Replay<'_> {
         })
     }
 
+    /// 可參與拼接的圖片在裝置上的範圍 `[左, 上, 右, 下]`。
+    #[expect(clippy::many_single_char_names, reason = "係數沿用 PDF 仿射矩陣記號")]
+    fn tile(&self, event: Option<&Event>) -> Option<Window> {
+        let Some(Event::Image(placement)) = event else {
+            return None;
+        };
+        let Matrix([a, b, c, d, e, f]) = self.map.compose(placement.transform).ok()?;
+        let flat = |u: f64, v: f64| u.abs().max(v.abs()) < 1e-6;
+        if !(flat(b, c) || flat(a, d))
+            || !placement.asset.opaque
+            || placement.alpha < 1.
+            || placement.blend_mode != BlendMode::Normal
+        {
+            return None;
+        }
+        // 直放或直角旋轉時，對角點的位移就是寬與高。
+        let reach = [a + c, b + d];
+        Some([
+            e + reach[0].min(0.),
+            f + reach[1].min(0.),
+            e + reach[0].max(0.),
+            f + reach[1].max(0.),
+        ])
+    }
+
+    /// 與前後相鄰繪製的圖片共用一條邊時，該邊對齊到同一個整數像素。
+    ///
+    /// 回傳原範圍與對齊後的範圍。沒有共用邊時為 `None`。
+    fn seams(&self, index: usize) -> Option<[Window; 2]> {
+        let events = &self.scene.events;
+        let own = self.tile(events.get(index))?;
+        let mut snapped = own;
+        let mut shared = false;
+        let near = |a: f64, b: f64| (a - b).abs() <= SEAM;
+        for other in [index.checked_sub(1), index.checked_add(1)] {
+            let Some(other) = other.and_then(|i| self.tile(events.get(i))) else {
+                continue;
+            };
+            for axis in [0, 1] {
+                let across = 1 - axis;
+                if !near(own[across], other[across]) || !near(own[across + 2], other[across + 2]) {
+                    continue;
+                }
+                // 兩側算出同一個中點，因此會取到同一個整數。
+                for (mine, theirs) in [(axis, axis + 2), (axis + 2, axis)] {
+                    if near(own[mine], other[theirs]) {
+                        snapped[mine] = own[mine].midpoint(other[theirs]).round();
+                        shared = true;
+                    }
+                }
+            }
+        }
+        shared.then_some([own, snapped])
+    }
+
     /// 圖片邊緣依覆蓋面積混合，內部逐像素取樣。
-    fn image(&mut self, placement: &Placement) -> Result<()> {
+    ///
+    /// 共用邊只移動繪製範圍，不改變取樣位置，圖片內容不會因此位移。
+    fn image(&mut self, index: usize, placement: &Placement) -> Result<()> {
         let clip = Clip {
             rect: placement.clip,
             node: placement.clip_id,
@@ -350,9 +411,13 @@ impl Replay<'_> {
             PathSegment::Line([0., 1.]),
             PathSegment::Close,
         ];
-        self.cover(clip, FillRule::NonZero, |raster| {
-            raster.path(&square, |p| forward.point(p))
-        })?;
+        if let Some(seams) = self.seams(index) {
+            self.cover_tile(clip, seams)?;
+        } else {
+            self.cover(clip, FillRule::NonZero, |raster| {
+                raster.path(&square, |p| forward.point(p))
+            })?;
+        }
         let Some(region) = self.runs.iter().fold(None, |region, run| {
             let [l, t, r, b] = region.unwrap_or([run.start, run.y, run.end, run.y + 1]);
             Some([
@@ -395,6 +460,34 @@ impl Replay<'_> {
         self.raster.layer(rule)?;
         build(&mut self.raster)?;
         let window = self.clip(clip)?;
+        self.raster.render(window, &mut self.runs)
+    }
+
+    /// 拼接圖片的繪製範圍。裁切若恰好落在共用邊上，也跟著對齊。
+    fn cover_tile(&mut self, clip: Clip, [own, snapped]: [Window; 2]) -> Result<()> {
+        self.raster.meter.next();
+        self.raster.clear();
+        let mut window = self.clip(clip)?;
+        for ((edge, own), snapped) in window.iter_mut().zip(own).zip(snapped) {
+            if (*edge - own).abs() <= SEAM {
+                *edge = snapped;
+            }
+        }
+        // 比一個像素還薄的圖片對齊後可能沒有面積，由相鄰的圖片補滿。
+        self.runs.truncate(0);
+        let [left, top, right, bottom] = snapped;
+        if !(left < right && top < bottom) {
+            return Ok(());
+        }
+        let corners = [[left, top], [right, top], [right, bottom], [left, bottom]];
+        self.raster.layer(FillRule::NonZero)?;
+        let [first, rest @ ..] = corners;
+        let mut segments = [PathSegment::Close; 5];
+        segments[0] = PathSegment::Move(first);
+        for (segment, corner) in segments[1..].iter_mut().zip(rest) {
+            *segment = PathSegment::Line(corner);
+        }
+        self.raster.path(&segments, Ok)?;
         self.raster.render(window, &mut self.runs)
     }
 

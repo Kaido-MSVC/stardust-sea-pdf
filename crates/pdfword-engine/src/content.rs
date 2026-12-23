@@ -1311,10 +1311,7 @@ fn graphics_parameter(
         b"d" => return set_dash(args, graphics, &resolver.pool(), trace),
         b"g" | b"G" => [only(args)?.number()?; 3],
         b"rg" | b"RG" => numbers(args)?,
-        b"k" | b"K" => {
-            let [c, m, y, k] = numbers(args)?;
-            [c, m, y].map(|ink| 1. - (ink.clamp(0., 1.) + k.clamp(0., 1.)).min(1.))
-        }
+        b"k" | b"K" => crate::image::cmyk(numbers(args)?),
         _ => return Err(Error::Unsupported),
     }
     .map(|component| component.clamp(0., 1.));

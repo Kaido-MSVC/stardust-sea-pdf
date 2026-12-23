@@ -1420,8 +1420,8 @@ fn p3_image_indexed_decode_masks_and_shared_placements() {
 fn p3_jpeg_xobject_and_inline_scale_and_return_budget_after_fault() {
     use pdfword_engine::content::Event;
 
-    let jpeg = include_bytes!("fixtures/p3-image/half.jpg");
-    let mut content = b"/J Do BI /W 3001 /H 8 /CS /RGB /BPC 8 /F /DCT ID ".to_vec();
+    let jpeg = include_bytes!("fixtures/p3-image/wide.jpg");
+    let mut content = b"/J Do BI /W 4097 /H 8 /CS /RGB /BPC 8 /F /DCT ID ".to_vec();
     content.extend_from_slice(jpeg);
     content.extend_from_slice(b" EI 10 20 1 1 re f");
     let mut pdf = Pdf::new();
@@ -1432,7 +1432,7 @@ fn p3_jpeg_xobject_and_inline_scale_and_return_budget_after_fault() {
     );
     entries.extend([
         (4, pdf.stream(4, &format!("/Length {}", content.len()), &content), 0, 'n'),
-        (5, pdf.stream(5, &format!("/Length {} /Subtype /Image /Width 3001 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", jpeg.len()), jpeg), 0, 'n'),
+        (5, pdf.stream(5, &format!("/Length {} /Subtype /Image /Width 4097 /Height 8 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", jpeg.len()), jpeg), 0, 'n'),
     ]);
     pdf.table(&entries, "/Size 6 /Root 1 0 R");
     let cancel = AtomicBool::new(false);
@@ -1447,16 +1447,66 @@ fn p3_jpeg_xobject_and_inline_scale_and_return_budget_after_fault() {
     else {
         panic!("兩種 JPEG 入口應讀完並保留後續路徑");
     };
-    assert_eq!((xobject.asset.width, xobject.asset.height), (1501, 4));
+    assert_eq!((xobject.asset.width, xobject.asset.height), (2049, 4));
     assert_eq!(xobject.asset.rgba(), inline.asset.rgba());
     assert!(inline.asset.rgba().chunks_exact(4).all(|rgba| {
         rgba.iter()
             .zip([200, 100, 50, 255])
             .all(|(actual, wanted)| actual.abs_diff(wanted) <= 3)
     }));
-    assert_eq!(document.buffer_usage().live, 2 * 1501 * 4 * 4);
+    assert_eq!(document.buffer_usage().live, 2 * 2049 * 4 * 4);
     drop(scene);
     assert_eq!(document.buffer_usage().live, 0);
+}
+
+/// 邊長上限為 4,096。A4 300 DPI 的掃描在此範圍內，不會降低解析度。
+#[test]
+fn p3_images_up_to_4096_keep_their_resolution() {
+    use pdfword_engine::content::Event;
+
+    let half = include_bytes!("fixtures/p3-image/half.jpg").as_slice();
+    let gray = |width: usize| (width, 1, "/ColorSpace /DeviceGray", vec![90; width]);
+    let photo = "/ColorSpace /DeviceRGB /Filter /DCTDecode";
+    for ((width, height, extra, data), expected) in [
+        (gray(4096), Ok(())),
+        (gray(4097), Err(Error::Limit)),
+        ((1, 4096, "/ColorSpace /DeviceGray", vec![90; 4096]), Ok(())),
+        (
+            (1, 4097, "/ColorSpace /DeviceGray", vec![90; 4097]),
+            Err(Error::Limit),
+        ),
+        ((3001, 8, photo, half.to_vec()), Ok(())),
+    ] {
+        let mut pdf = Pdf::new();
+        let mut entries = pdf.pages(
+            CATALOG,
+            PAGES,
+            b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /J 5 0 R >> >> >>",
+        );
+        let head = format!(
+            "/Length {} /Subtype /Image /Width {width} /Height {height} /BitsPerComponent 8 {extra}",
+            data.len()
+        );
+        entries.extend([
+            (4, pdf.stream(4, "/Length 5", b"/J Do"), 0, 'n'),
+            (5, pdf.stream(5, &head, &data), 0, 'n'),
+        ]);
+        pdf.table(&entries, "/Size 6 /Root 1 0 R");
+        let cancel = AtomicBool::new(false);
+        let mut document = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("PDF");
+        let scene = document.read_scene(0);
+        assert_eq!(
+            scene.as_ref().map(drop).map_err(|e| e.code),
+            expected,
+            "{width}×{height}"
+        );
+        if let Ok(scene) = scene {
+            let [Event::Image(image)] = scene.events.as_slice() else {
+                panic!("應有一張圖片");
+            };
+            assert_eq!((image.asset.width, image.asset.height), (width, height));
+        }
+    }
 }
 
 #[test]

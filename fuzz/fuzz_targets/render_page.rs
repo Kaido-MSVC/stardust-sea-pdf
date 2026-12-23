@@ -1,5 +1,5 @@
 #![no_main]
-//! 整頁渲染：描邊、虛線、裁切、透明度與圖片取樣。
+//! 整頁渲染：描邊、虛線、裁切、透明度、圖片取樣、色彩類型與拼接圖片。
 //!
 //! 位元組逐一解讀成繪圖指令，因此幾乎每個輸入都能走到渲染核心，
 //! 不會大多停在語法錯誤。數值涵蓋零、極小、極大與一般座標。
@@ -103,6 +103,19 @@ impl Input<'_> {
                 (0, "q")
             }
             20 => (0, ["/H gs", "/M gs"][usize::from(kind / 24) % 2]),
+            21 if kind >= 192 => {
+                // 兩張相鄰繪製、共用一條邊的圖片。
+                let [x, y, w, h] = [
+                    self.number()?,
+                    self.number()?,
+                    self.number()?,
+                    self.number()?,
+                ];
+                for y in [y, y - h] {
+                    writeln!(out, "q {w} 0 0 {h} {x} {y} cm /X0 Do Q").ok()?;
+                }
+                return Some(());
+            }
             21 => {
                 write!(out, "q ").ok()?;
                 self.numbers(6, out)?;
@@ -132,7 +145,7 @@ fn stream(entries: &str, data: &[u8]) -> Vec<u8> {
     [head.as_bytes(), data, b"\nendstream"].concat()
 }
 
-/// 四種圖片：一般、平滑、外部遮罩與模板。尺寸與像素來自輸入。
+/// 四種圖片：各種色彩、平滑、外部遮罩與模板。尺寸與像素來自輸入。
 fn images(width: u8, height: u8, seed: &[u8]) -> Vec<Vec<u8>> {
     let (w, h) = (usize::from(width % 40) + 1, usize::from(height % 40) + 1);
     let fill = |count: usize| -> Vec<u8> {
@@ -148,8 +161,16 @@ fn images(width: u8, height: u8, seed: &[u8]) -> Vec<Vec<u8>> {
     };
     let rgb = "/BitsPerComponent 8 /ColorSpace /DeviceRGB";
     let gray = "/BitsPerComponent 8 /ColorSpace /DeviceGray";
+    let (space, channels) = [
+        ("/DeviceRGB", 3),
+        ("/DeviceCMYK", 4),
+        ("[/ICCBased 13 0 R]", 4),
+        ("[/Indexed /DeviceCMYK 1 <0040800020C01030>]", 1),
+        ("[/Indexed [/ICCBased 13 0 R] 1 <0040800020C01030>]", 1),
+    ][usize::from(seed.first().copied().unwrap_or(0)) % 5];
+    let direct = format!("/BitsPerComponent 8 /ColorSpace {space}");
     vec![
-        stream(&head(w, h, rgb), &fill(w * h * 3)),
+        stream(&head(w, h, &direct), &fill(w * h * channels)),
         stream(
             &head(w, h, &format!("{rgb} /Interpolate true")),
             &fill(w * h * 3),
@@ -163,6 +184,7 @@ fn images(width: u8, height: u8, seed: &[u8]) -> Vec<Vec<u8>> {
             &head(h, w, &format!("{gray} /Interpolate true")),
             &fill(w * h),
         ),
+        stream("/N 4 /Alternate /DeviceCMYK", &[0; 16]),
     ]
 }
 
@@ -218,8 +240,8 @@ fuzz_target!(|data: &[u8]| {
     if !state.open {
         content.push_str("0 0 m 9 5 l ");
     }
-    // 結尾補上一次描邊與一次圖片，讓短輸入也有輸出。
-    content.push_str("S\nq 9 2 -2 9 8 8 cm /X2 Do Q");
+    // 結尾補上一次描邊與兩張圖片，讓短輸入也有輸出。
+    content.push_str("S\nq 9 2 -2 9 8 8 cm /X2 Do Q q 5 1 0 7 1 1 cm /X0 Do Q");
     content.push_str(&" Q".repeat(state.depth));
     let pdf = document(&content, images(*width, *height, rest));
     let cancel = AtomicBool::new(false);

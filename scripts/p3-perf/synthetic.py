@@ -215,11 +215,67 @@ def masks():
     return pdf("\n".join(out), (410, 290), objects, names)
 
 
+def inks(width, height):
+    """`picture` 換成 CMYK 樣本：三色互補，黑版由左至右加深。"""
+    black = np.broadcast_to(np.linspace(0, 90, width).round().astype(np.uint8), (height, width))
+    return np.dstack([255 - picture(width, height), black])
+
+
+def cmyk_jpeg(ink, inverted):
+    """Adobe 標記的 CMYK JPEG。Pillow 寫入時反相，`inverted` 為假時先反一次抵銷。"""
+    return jpeg(ink if inverted else 255 - ink, "CMYK", subsampling=0)
+
+
+INVERT = "/Decode [1 0 1 0 1 0 1 0]"
+
+
+def spaces():
+    """新支援的色彩類型。每張 300×200，等寬排列。"""
+    rgb, ink = picture(300, 200), inks(300, 200)
+    size, dct = (300, 200), "/Filter /DCTDecode "
+    palette = bytes(range(0, 48))
+    index = np.tile(np.arange(300) * 12 // 300, (200, 1)).astype(np.uint8)
+    objects = [
+        image(size, "[/ICCBased 16 0 R]", rgb.tobytes()),
+        image(size, "[/ICCBased 17 0 R]", rgb[..., 0].tobytes()),
+        image(size, "[/ICCBased 18 0 R]", ink.tobytes()),
+        image(size, "/DeviceCMYK", ink.tobytes()),
+        image(size, "/DeviceCMYK", cmyk_jpeg(ink, False), dct, compress=False),
+        image(size, "/DeviceCMYK", cmyk_jpeg(ink, True), dct + INVERT, compress=False),
+        image(size, "[/ICCBased 16 0 R]", jpeg(rgb), dct, compress=False),
+        image(size, f"[/Indexed /DeviceCMYK 11 <{palette.hex()}>]", index.tobytes()),
+        stream("/N 3 /Alternate /DeviceRGB", b"\0" * 128),
+        stream("/N 1 /Alternate /DeviceGray", b"\0" * 128),
+        stream("/N 4 /Alternate /DeviceCMYK", b"\0" * 128),
+    ]
+    names = {f"X{i}": i + 8 for i in range(8)}
+    content = [at((90, 0, 0, 60, 10 + 100 * (i % 4), 80 - 70 * (i // 4)), f"X{i}") for i in range(8)]
+    return pdf("\n".join(content), (410, 150), objects, names)
+
+
+def strips():
+    """同一張圖切成 10 條橫條與 10 條直條，接縫都不在整數像素上。最右是全黑橫條。"""
+    rgb = picture(300, 200)
+    rows = [image((300, 20), "/DeviceRGB", rgb[i * 20:i * 20 + 20].tobytes()) for i in range(10)]
+    columns = [image((30, 200), "/DeviceRGB", rgb[:, i * 30:i * 30 + 30].tobytes()) for i in range(10)]
+    black = [image((30, 20), "/DeviceGray", bytes(600))]
+    out = [at((120, 0, 0, 7.3, 10.3, 83.1 - 7.3 * (i + 1)), f"X{i}") for i in range(10)]
+    out += [at((11.7, 0, 0, 73, 140.2 + 11.7 * i, 10.1), f"X{i + 10}") for i in range(10)]
+    out += [at((60, 0, 0, 7.3, 270.4, 83.1 - 7.3 * (i + 1)), "X20") for i in range(10)]
+    return pdf("\n".join(out), (340, 95), rows + columns + black)
+
+
 def scan(turn=0.0, mask=False, kind="flate", size=(2100, 2970)):
     """A4 滿版圖片，量測時間與記憶體。"""
     w, h = (2480, 3508) if kind == "jpeg" else size
     rgb = picture(w, h)
-    if kind == "jpeg":
+    if kind == "cmyk-jpeg":
+        w, h = size
+        ink = inks(w, h)
+        objects = [
+            image((w, h), "/DeviceCMYK", cmyk_jpeg(ink, False), "/Filter /DCTDecode", compress=False)
+        ]
+    elif kind == "jpeg":
         objects = [
             stream(
                 f"/Type /XObject /Subtype /Image /Width {w} /Height {h} /BitsPerComponent 8 "
@@ -275,6 +331,11 @@ def types():
         "jpeg-progressive": raw("/DeviceRGB", jpeg(rgb, progressive=True), dct),
         "jpeg-gray": raw("/DeviceGray", jpeg(gray, "L"), dct),
         "jpeg-cmyk": raw("/DeviceCMYK", jpeg(cmyk, "CMYK"), dct),
+        "icc-lab-alternate": raw("[/ICCBased 9 0 R]", rgb.tobytes())
+        + [stream(f"/N 3 /Alternate {lab}", b"\0" * 128)],
+        "icc-mismatch": raw("[/ICCBased 9 0 R]", rgb.tobytes())
+        + [stream("/N 3 /Alternate /DeviceCMYK", b"\0" * 128)],
+        "icc-two": raw("[/ICCBased 9 0 R]", rgb.tobytes()) + [stream("/N 2", b"\0" * 128)],
         "jpeg-icc": raw("[/ICCBased 9 0 R]", jpeg(rgb), dct) + [icc],
         "image-mask": raw("", bits, "/ImageMask true", 1),
         "explicit-mask": raw("/DeviceRGB", rgb.tobytes(), "/Mask 9 0 R")
@@ -327,6 +388,12 @@ def main():
         "7-scan-mask": scan(mask=True),
         "8-scan-turned": scan(turn=0.05),
         "9-scan-largest": scan(turn=0.05, mask=True, size=(3000, 3000)),
+        "a-spaces": spaces(),
+        "b-strips": strips(),
+        # 上限：邊長 4096，每頁連同遮罩 2400 萬像素。
+        "c-limit-mask": scan(turn=0.05, mask=True, size=(3460, 3460)),
+        "d-limit-edge": scan(turn=0.05, size=(4096, 4096)),
+        "e-limit-cmyk-jpeg": scan(kind="cmyk-jpeg", size=(4096, 4096)),
     }
     for folder, files in (("pages", pages), ("types", types())):
         target = root / folder
@@ -335,4 +402,5 @@ def main():
             (target / f"{name}.pdf").write_bytes(data)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -10,6 +10,7 @@ for name, width, height, mode, sampling, progressive in [
     ("gray", 32, 16, "L", 0, False),
     ("rgb", 64, 32, "RGB", 0, False),
     ("half", 3001, 8, "RGB", 1, False),
+    ("wide", 4097, 8, "RGB", 1, False),
     ("progressive", 4096, 2048, "RGB", 2, True),
     ("large", 6000, 6000, "RGB", 2, False),
 ]:

@@ -329,24 +329,206 @@ fn image_failures_discard_the_page() {
     assert!(tiny.is_ok());
 }
 
+/// `ICCBased` 只看通道數。CMYK 沿用向量色彩的簡單公式。
+#[test]
+fn icc_and_cmyk_follow_the_device_formulas() {
+    let ink = [40, 200, 0, 30];
+    let expected = [185, 25, 225, 255];
+    let four = stream("/N 4 /Alternate /DeviceCMYK", &[0; 16]);
+    let three = stream(
+        "/N 3 /Alternate [/CalRGB << /WhitePoint [1 1 1] >>] /Range [0 1 0 1 0 1]",
+        &[0; 16],
+    );
+    let one = stream("/N 1", &[0; 16]);
+    let icc = "[/ICCBased 9 0 R]";
+    let palette = "<00000000 28C8001E>";
+    let raw = ink.to_vec();
+    for (space, data, extra, wanted) in [
+        ("/DeviceCMYK".to_owned(), raw.clone(), &four, expected),
+        (icc.to_owned(), raw, &four, expected),
+        (icc.to_owned(), vec![9, 80, 170], &three, [9, 80, 170, 255]),
+        (icc.to_owned(), vec![77], &one, [77, 77, 77, 255]),
+        (
+            format!("[/Indexed /DeviceCMYK 1 {palette}]"),
+            vec![1],
+            &four,
+            expected,
+        ),
+        (
+            format!("[/Indexed {icc} 1 {palette}]"),
+            vec![1],
+            &four,
+            expected,
+        ),
+    ] {
+        let image = picture(1, 1, &format!("/ColorSpace {space}"), &data);
+        let page = show("16 0 0 16 0 0 cm /X0 Do", &[image, extra.clone()]);
+        assert_eq!(at(&page, 8, 8), wanted, "{space}");
+    }
+    // 向量與圖片得到相同的顏色。
+    let page = show(
+        ".15686275 .78431373 0 .11764706 k 0 0 16 16 re f",
+        &[quarters()],
+    );
+    assert_eq!(at(&page, 8, 8), expected);
+    // 反相的 `Decode` 逐通道作用。
+    let inverted = ink.map(|v: u8| 255 - v);
+    let image = picture(
+        1,
+        1,
+        "/ColorSpace /DeviceCMYK /Decode [1 0 1 0 1 0 1 0]",
+        &inverted,
+    );
+    let page = show("16 0 0 16 0 0 cm /X0 Do", &[image]);
+    assert_eq!(at(&page, 8, 8), expected);
+}
+
+/// 切成多條的全黑圖不留接縫，外框仍依覆蓋面積混合。
+#[test]
+fn strips_share_their_edges() {
+    let black = || gray(1, 1, "", &[0]);
+    let alpha = |page: &Output, x: usize, y: usize| at(page, x, y)[3];
+    let place = |matrices: &[&str]| {
+        let tiles: Vec<_> = matrices
+            .iter()
+            .map(|m| format!("q {m} cm /X0 Do Q\n"))
+            .collect();
+        tiles.concat()
+    };
+    // 橫條、直條，以及轉 90 度的橫條。單位是 pt，等於像素。
+    let rows = place(&[
+        "12 0 0 3.3 2.4 9",
+        "12 0 0 3.3 2.4 5.7",
+        "12 0 0 3.3 2.4 2.4",
+    ]);
+    let columns = place(&[
+        "3.3 0 0 12 2.4 2.4",
+        "3.3 0 0 12 5.7 2.4",
+        "3.3 0 0 12 9 2.4",
+    ]);
+    let turned = place(&[
+        "0 12 -3.3 0 5.7 2.4",
+        "0 12 -3.3 0 9 2.4",
+        "0 12 -3.3 0 12.3 2.4",
+    ]);
+    for (kind, content, vertical) in [
+        ("橫條", &rows, true),
+        ("直條", &columns, false),
+        ("轉向", &turned, false),
+    ] {
+        let page = show(content, &[black()]);
+        for i in 3..12 {
+            let (x, y) = if vertical { (8, i) } else { (i, 8) };
+            assert_eq!(alpha(&page, x, y), 255, "{kind} {i}");
+        }
+        // 起點在 2.4，覆蓋 0.6。
+        let (x, y) = if vertical { (8, 2) } else { (2, 8) };
+        assert_eq!(alpha(&page, x, y), 153, "{kind}");
+    }
+    // 裁切與圖片同框時，裁切邊也要對齊。
+    let clipped = [9., 5.7, 2.4]
+        .map(|y| format!("q 2.4 {y} 12 3.3 re W n 12 0 0 3.3 2.4 {y} cm /X0 Do Q\n"))
+        .concat();
+    let page = show(&clipped, &[black()]);
+    for y in 3..12 {
+        assert_eq!(alpha(&page, 8, y), 255, "裁切 {y}");
+    }
+    // 比一個像素還薄的條仍然補滿。
+    let thin: Vec<_> = (0..30)
+        .map(|i| format!("q 12 0 0 .3 2 {} cm /X0 Do Q\n", 3. + 0.3 * f64::from(i)))
+        .collect();
+    let thin = thin.concat();
+    let page = show(&thin, &[black()]);
+    for y in 3..12 {
+        assert_eq!(alpha(&page, 8, y), 255, "薄條 {y}");
+    }
+}
+
+/// 不符合條件的相鄰圖片維持各自的覆蓋面積。
+#[test]
+fn unrelated_neighbours_keep_their_edges() {
+    let black = || gray(1, 1, "", &[0]);
+    let upper = "q 12 0 0 3.5 2 8.5 cm /X0 Do Q";
+    let seam = |content: &str, objects: &[Vec<u8>]| at(&show(content, objects), 8, 8)[3];
+    let joined = format!("{upper} q 12 0 0 3.5 2 5 cm /X0 Do Q");
+    assert_eq!(seam(&joined, &[black()]), 255);
+    for (kind, content) in [
+        ("半透明", format!("/H gs {joined}")),
+        ("寬度不同", format!("{upper} q 11 0 0 3.5 2 5 cm /X0 Do Q")),
+        ("有間隙", format!("{upper} q 12 0 0 3.4 2 5 cm /X0 Do Q")),
+        ("斜置", format!("{upper} q 12 .3 0 3.5 2 5 cm /X0 Do Q")),
+        (
+            "不相鄰",
+            format!("{upper} 0 0 1 1 re f q 12 0 0 3.5 2 5 cm /X0 Do Q"),
+        ),
+    ] {
+        assert!(seam(&content, &[black()]) < 255, "{kind}");
+    }
+    let masked = [gray(1, 1, "/SMask 9 0 R", &[0]), gray(1, 1, "", &[255])];
+    assert!(seam(&joined, &masked).abs_diff(191) <= 1);
+}
+
 /// 解析端尚未支援的類型在讀取頁面時就拒絕，不會畫成空白。
 #[test]
 fn unsupported_kinds_are_refused() {
-    for (space, extra) in [
-        ("/DeviceCMYK", ""),
-        ("[/ICCBased 9 0 R]", ""),
-        ("[/Indexed /DeviceCMYK 0 <00000000>]", ""),
-        ("[/Separation /Spot /DeviceGray 9 0 R]", ""),
-        ("/DeviceGray", "/Filter /JPXDecode"),
-        ("/DeviceGray", "/Filter /JBIG2Decode"),
-        ("/DeviceGray", "/Filter /CCITTFaxDecode"),
+    let icc = "[/ICCBased 9 0 R]";
+    let plain = "/N 3";
+    let lab = "/N 3 /Alternate [/Lab << /WhitePoint [1 1 1] >>]";
+    for (space, extra, profile, expected) in [
+        (
+            "[/Separation /Spot /DeviceGray 9 0 R]",
+            "",
+            plain,
+            Error::Unsupported,
+        ),
+        (
+            "[/Lab << /WhitePoint [1 1 1] >>]",
+            "",
+            plain,
+            Error::Unsupported,
+        ),
+        (
+            "[/CalRGB << /WhitePoint [1 1 1] >>]",
+            "",
+            plain,
+            Error::Unsupported,
+        ),
+        (
+            "/DeviceGray",
+            "/Filter /JPXDecode",
+            plain,
+            Error::Unsupported,
+        ),
+        (
+            "/DeviceGray",
+            "/Filter /JBIG2Decode",
+            plain,
+            Error::Unsupported,
+        ),
+        (
+            "/DeviceGray",
+            "/Filter /CCITTFaxDecode",
+            plain,
+            Error::Unsupported,
+        ),
+        (icc, "", "/N 2", Error::Unsupported),
+        (icc, "", "", Error::Malformed),
+        (icc, "", lab, Error::Unsupported),
+        (icc, "", "/N 3 /Alternate /DeviceCMYK", Error::Malformed),
+        (icc, "", "/N 4 /Alternate /DeviceRGB", Error::Malformed),
+        (
+            icc,
+            "",
+            "/N 3 /Range [0 100 -128 127 -128 127]",
+            Error::Unsupported,
+        ),
     ] {
         let image = picture(1, 1, &format!("/ColorSpace {space} {extra}"), &[0; 4]);
-        let objects = [image, stream("/N 3", &[0; 16])];
+        let objects = [image, stream(profile, &[0; 16])];
         let bytes = document("16 0 0 16 0 0 cm /X0 Do", 16., &objects);
         let cancel = AtomicBool::new(false);
         let mut doc = PdfDocument::open(&bytes, Parsing::default(), &cancel).expect("PDF");
         let error = doc.read_scene(0).expect_err("應拒絕");
-        assert_eq!(error.code, Error::Unsupported, "{space} {extra}");
+        assert_eq!(error.code, expected, "{space} {extra} {profile}");
     }
 }

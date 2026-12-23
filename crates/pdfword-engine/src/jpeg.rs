@@ -96,7 +96,7 @@ pub(crate) fn decode(
         .checked_add(encoded.len())
         .ok_or(Error::Limit)?;
     let lease = Lease::reserve(&resolver.pool(), reservation)?;
-    let decoded = {
+    let mut decoded = {
         check_cancel(cancel)?;
         let mut decoder = jpeg_decoder::Decoder::new(CheckedReader {
             remaining: encoded,
@@ -131,6 +131,15 @@ pub(crate) fn decode(
     check_cancel(cancel)?;
     if decoded.len() != expected || decoded.capacity() > plan.output_capacity {
         return Err(Error::Limit);
+    }
+    if channels == 4 {
+        // 解碼器一律交出反相的 CMYK，還原成 PDF 定義的樣本值，再由 `Decode` 決定方向。
+        for row in decoded.chunks_mut(w * 4) {
+            check_cancel(cancel)?;
+            for sample in row {
+                *sample = 255 - *sample;
+            }
+        }
     }
     let data = lease.into_pixels(decoded)?;
     check_cancel(cancel)?;

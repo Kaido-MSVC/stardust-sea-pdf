@@ -1,6 +1,7 @@
 //! 圖片取樣，契約見 ADR-019。
 //!
-//! 縮小時取目的像素範圍內的面積平均，放大時依 `Interpolate` 取最近像素或雙線性。
+//! 取目的像素範圍內的面積平均，圖片每格是單一顏色，縮小與放大皆同。
+//! 只有放大且 `Interpolate` 為真時採雙線性。
 //! 顏色先乘上同一位置的遮罩再平均，完全透明處的顏色因此不會滲入邊緣。
 #![expect(
     clippy::many_single_char_names,
@@ -15,9 +16,9 @@ use crate::content::Matrix;
 use crate::image::{Interpolation, Placement};
 use crate::{Error, Result};
 
-/// 每像素跨過的格數超過此值才算縮小。等比例時直接取用原像素。
+/// 每像素跨過的格數超過此值才算縮小，不套用雙線性。
 const SHRINK: f64 = 1. + 1e-9;
-/// 斜置縮小時，每像素至少取樣的條數，以及每格的條數。
+/// 斜置時，每像素至少取樣的條數，以及每格的條數。
 const MIN_LINES: f64 = 4.;
 const LINES_PER_CELL: f64 = 4.;
 
@@ -157,11 +158,11 @@ impl Axis {
 }
 
 enum Plan {
-    /// 每個像素只取中心一點。
+    /// 圖片與遮罩都是雙線性，每個像素取中心一點。
     Center,
-    /// 軸向或直角旋轉的縮小，兩軸各自精確求面積。`turned` 表示圖片橫軸沿裝置縱軸。
+    /// 軸向或直角旋轉，兩軸各自精確求面積。`turned` 表示圖片橫軸沿裝置縱軸。
     Aligned { axes: [Axis; 2], turned: bool },
-    /// 斜置的縮小。在像素範圍內沿圖片橫軸均勻取條，每條精確求長度平均。
+    /// 斜置。在像素範圍內沿圖片橫軸均勻取條，每條精確求長度平均。
     /// `forward` 由單位座標到裝置。另一張格點放大且平滑時，直放的圖片也採用此法。
     Slanted { forward: Matrix },
 }
@@ -219,7 +220,8 @@ impl<'a> Resampler<'a> {
             grid.smooth &= !mask;
         }
         sampler.visible = sampler.visible(pool, meter)?;
-        if color || mask {
+        let smooth = sampler.mask.as_ref().is_none_or(|grid| grid.smooth);
+        if !(sampler.color.smooth && smooth) {
             sampler.plan = sampler.plan(forward, region, pool, meter)?;
         }
         Ok(sampler)
@@ -270,7 +272,7 @@ impl<'a> Resampler<'a> {
         (a * w).hypot(b * h) > SHRINK || (c * w).hypot(d * h) > SHRINK
     }
 
-    /// 縮小時的取樣方式。
+    /// 面積平均的作法。
     fn plan(
         &self,
         forward: Matrix,
@@ -316,19 +318,13 @@ impl<'a> Resampler<'a> {
         let mut starts = ManagedVec::new(pool);
         let mut pieces = ManagedVec::new(pool);
         push(&mut starts, 0, pool)?;
-        let shrinks = |grid: &Grid<'_>| slope.abs() * grid.extent[k] > SHRINK;
         for pixel in first..end {
             let x = coordinate(pixel)?;
             let (p, q) = (slope * x + offset, slope * (x + 1.) + offset);
             let middle = p.midpoint(q).clamp(0., 1.);
             let (from, to) = (p.min(q).max(0.), p.max(q).min(1.));
-            // 沒有縮小的格點固定取像素中心。
-            let area = [
-                shrinks(&self.color),
-                self.mask.as_ref().is_some_and(shrinks),
-            ];
             let before = pieces.len();
-            self.walk(k, [from, to], (area, middle), |piece| {
+            self.walk(k, [from, to], [true; 2], |piece| {
                 meter.pay(1)?;
                 push(&mut pieces, piece, pool)
             })?;
@@ -352,25 +348,25 @@ impl<'a> Resampler<'a> {
 
     /// 將第 `k` 軸上的一段依兩張格點的分界切開。
     ///
-    /// `area` 標示需要切開的格點，其餘固定取 `middle` 所在的格。
+    /// `split` 標示需要切開的格點。其餘是雙線性，由呼叫端另外取值。
     fn walk(
         &self,
         k: usize,
         [mut from, to]: [f64; 2],
-        (area, middle): ([bool; 2], f64),
+        split: [bool; 2],
         mut visit: impl FnMut(Piece) -> Result<()>,
     ) -> Result<()> {
         // 目前所在的格與它的終點。
-        let enter = |grid: &Grid<'_>, area: bool| {
-            if area {
+        let enter = |grid: &Grid<'_>, split: bool| {
+            if split {
                 let cell = grid.cell(k, from);
                 (cell, limit(cell, grid.step[k]))
             } else {
-                (grid.cell(k, middle), f64::INFINITY)
+                (0, f64::INFINITY)
             }
         };
-        let mut color = enter(&self.color, area[0]);
-        let mut mask = (self.mask.as_ref()).map_or((0, f64::INFINITY), |m| enter(m, area[1]));
+        let mut color = enter(&self.color, split[0]);
+        let mut mask = (self.mask.as_ref()).map_or((0, f64::INFINITY), |m| enter(m, split[1]));
         while from < to {
             let next = color.1.min(mask.1).min(to);
             if next > from {
@@ -400,20 +396,21 @@ impl<'a> Resampler<'a> {
 
     /// 裝置像素的顏色，已預乘。像素必須位於建立時的範圍內。
     pub(super) fn pixel(&self, x: usize, y: usize, meter: &mut Meter<'_>) -> Result<Texel> {
-        match &self.plan {
+        let texel = match &self.plan {
             Plan::Center => {
                 meter.pay(1)?;
                 let center = self.unit([x, y], [0.5, 0.5])?;
-                Ok(self.sample(center.map(|v| v.clamp(0., 1.))))
+                self.sample(center.map(|v| v.clamp(0., 1.)))
             }
             Plan::Aligned { axes, turned } => {
                 let [along, down] = if *turned { [y, x] } else { [x, y] };
                 let (columns, rows) = (axes[0].at(along)?, axes[1].at(down)?);
                 meter.pay(columns.len().checked_mul(rows.len()).ok_or(Error::Limit)?)?;
-                Ok(self.average(columns, rows))
+                self.average(columns, rows)
             }
-            Plan::Slanted { forward } => self.scatter(*forward, [x, y], meter),
-        }
+            Plan::Slanted { forward } => self.scatter(*forward, [x, y], meter)?,
+        };
+        Ok(texel.map(|v| v * UNIT))
     }
 
     fn unit(&self, [x, y]: [usize; 2], inside: Point) -> Result<Point> {
@@ -501,7 +498,7 @@ impl<'a> Resampler<'a> {
             let ends = veil.map(|[top, bottom]| [0, 1].map(|k| mix(top[k], bottom[k], down)));
             let mut start = from;
             let mut count = 1;
-            self.walk(0, [from, to], (split, from), |piece| {
+            self.walk(0, [from, to], split, |piece| {
                 count += 1;
                 let place = (start + piece.weight / 2. - left) * width;
                 start += piece.weight;
@@ -584,18 +581,18 @@ impl<'a> Resampler<'a> {
         })
     }
 
-    /// 圖片本身的一格，已乘上色鍵或模板的 alpha。
+    /// 圖片本身的一格，已乘上色鍵或模板的 alpha。範圍 0 至 255，由 `pixel` 統一換算。
     fn texel(&self, index: usize) -> Texel {
         let start = index * 4;
         let Some(&[r, g, b, a]) = self.color.data[start..].first_chunk::<4>() else {
             return [0.; 4];
         };
         if a == 255 {
-            return [r, g, b, a].map(|v| f64::from(v) * UNIT);
+            return [r, g, b, a].map(f64::from);
         }
-        let alpha = f64::from(a) * UNIT;
-        let [r, g, b] = [r, g, b].map(|v| f64::from(v) * UNIT * alpha);
-        [r, g, b, alpha]
+        let shown = f64::from(a) * UNIT;
+        let [r, g, b] = [r, g, b].map(|v| f64::from(v) * shown);
+        [r, g, b, f64::from(a)]
     }
 }
 
