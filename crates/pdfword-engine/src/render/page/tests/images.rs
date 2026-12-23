@@ -196,6 +196,52 @@ fn masks_of_another_size_stay_aligned() {
     assert_eq!(at(&page, 5, 5), [255, 0, 0, 64]);
 }
 
+/// 一張格點縮小、另一張放大且平滑時，縮小的仍取平均，放大的仍平緩變化。
+#[test]
+fn averaging_and_smoothing_combine() {
+    let side = 64;
+    let checker: Vec<u8> = (0..side * side)
+        .map(|i| {
+            if (i % side + i / side) % 2 == 0 {
+                0
+            } else {
+                200
+            }
+        })
+        .collect();
+    let smooth = "/Interpolate true";
+    let ramp = |entries: &str| gray(2, 1, entries, &[0, 240]);
+    // 同一個漸層，直放與斜放一個極小的角度走同一條路徑。
+    for matrix in ["16 0 0 16 0 0", "16 .01 -.01 16 0 0"] {
+        let content = format!("{matrix} cm /X0 Do");
+        // 縮小的圖片配放大的遮罩：顏色是平均灰，透明度平緩上升。
+        let mask = "/SMask 9 0 R";
+        let page = show(&content, &[gray(side, side, mask, &checker), ramp(smooth)]);
+        let row: Vec<_> = (0..16).map(|x| at(&page, x, 8)).collect();
+        for (x, pixel) in row.iter().enumerate().skip(5) {
+            // 透明度低時，還原顏色的捨入誤差較大。
+            assert!(pixel[0].abs_diff(100) <= 3, "{matrix} {x} {pixel:?}");
+        }
+        assert!(row[..15].windows(2).all(|p| p[0][3] <= p[1][3]), "{matrix}");
+        assert!(
+            row[8][3].abs_diff(135) <= 1 && row[14][3] >= 239,
+            "{matrix}"
+        );
+        // 放大的圖片配縮小的遮罩：顏色平緩上升，透明度是平均值。
+        let entries = format!("{mask} {smooth}");
+        let page = show(&content, &[ramp(&entries), gray(side, side, "", &checker)]);
+        for x in 1..15 {
+            let pixel = at(&page, x, 8);
+            let expected = (30 * i32::try_from(x).expect("座標") - 105).clamp(0, 240);
+            assert!(
+                (i32::from(pixel[0]) - expected).abs() <= 2,
+                "{matrix} {x} {pixel:?}"
+            );
+            assert!(pixel[3].abs_diff(100) <= 1, "{matrix} {x} {pixel:?}");
+        }
+    }
+}
+
 #[test]
 fn keys_stencils_and_graphics_state() {
     let keyed = rgb(2, 1, "/Mask [0 0 255 255 0 0]", &[RED, GREEN]);

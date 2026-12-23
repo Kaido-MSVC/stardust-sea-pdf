@@ -20,8 +20,6 @@ const SHRINK: f64 = 1. + 1e-9;
 /// 斜置縮小時，每像素至少取樣的條數，以及每格的條數。
 const MIN_LINES: f64 = 4.;
 const LINES_PER_CELL: f64 = 4.;
-/// 需要雙線性時改為逐點取樣，每軸至少的點數。內插後的顏色變化平緩。
-const MIN_POINTS: f64 = 4.;
 
 /// 8 位元值到 0 至 1 的比例。
 const UNIT: f64 = 1. / 255.;
@@ -33,6 +31,8 @@ pub(super) type Texel = [f64; 4];
 struct Grid<'a> {
     size: [usize; 2],
     extent: [f64; 2],
+    /// 一格的單位長度。
+    step: [f64; 2],
     data: &'a [u8],
     /// 放大時採用雙線性。
     smooth: bool,
@@ -51,9 +51,11 @@ impl<'a> Grid<'a> {
         if data.is_empty() || count != Some(data.len()) {
             return Err(Error::InvalidGeometry);
         }
+        let extent = [coordinate(size[0])?, coordinate(size[1])?];
         Ok(Self {
             size,
-            extent: [coordinate(size[0])?, coordinate(size[1])?],
+            extent,
+            step: extent.map(f64::recip),
             data,
             smooth: interpolation == Interpolation::On,
         })
@@ -68,20 +70,43 @@ impl<'a> Grid<'a> {
         self.cell(1, t) * self.size[0] + self.cell(0, s)
     }
 
+    /// 雙線性的低格、高格與高格的權重。
+    fn tap(&self, k: usize, at: f64) -> (usize, usize, f64) {
+        let x = (at * self.extent[k] - 0.5).max(0.);
+        let low = floor(x).min(self.size[k] - 1);
+        // 不用 `fract`：基準 x86-64 沒有對應指令，會變成函式呼叫。
+        let part = x - u32::try_from(low).map_or(0., f64::from);
+        (low, (low + 1).min(self.size[k] - 1), part.min(1.))
+    }
+
     /// 雙線性的四個格與權重。
     fn taps(&self, at: Point) -> [([usize; 2], f64); 4] {
-        let axis = |k: usize| {
-            let x = (at[k] * self.extent[k] - 0.5).clamp(0., self.extent[k] - 1.);
-            let low = floor(x);
-            (low, (low + 1).min(self.size[k] - 1), x.fract())
-        };
-        let ((l, r, x), (t, b, y)) = (axis(0), axis(1));
+        let ((l, r, x), (t, b, y)) = (self.tap(0, at[0]), self.tap(1, at[1]));
         [
             ([l, t], (1. - x) * (1. - y)),
             ([r, t], x * (1. - y)),
             ([l, b], (1. - x) * y),
             ([r, b], x * y),
         ]
+    }
+
+    /// 單通道格點在一個矩形四角的雙線性值，範圍 0 至 1，依列排列。
+    fn corners(&self, columns: [f64; 2], rows: [f64; 2]) -> [[f64; 2]; 2] {
+        let columns = columns.map(|s| self.tap(0, s));
+        rows.map(|t| {
+            let (top, bottom, y) = self.tap(1, t);
+            let row = |index: usize| &self.data[index * self.size[0]..][..self.size[0]];
+            let (top, bottom) = (row(top), row(bottom));
+            columns.map(|(l, r, x)| {
+                let level = |row: &[u8]| mix(f64::from(row[l]), f64::from(row[r]), x);
+                mix(level(top), level(bottom), y) * UNIT
+            })
+        })
+    }
+
+    /// 單通道格點的雙線性值，範圍 0 至 1。
+    fn blurred(&self, at: Point) -> f64 {
+        self.corners([at[0]; 2], [at[1]; 2])[0][0]
     }
 
     /// 格中心的單位座標。
@@ -137,13 +162,15 @@ enum Plan {
     /// 軸向或直角旋轉的縮小，兩軸各自精確求面積。`turned` 表示圖片橫軸沿裝置縱軸。
     Aligned { axes: [Axis; 2], turned: bool },
     /// 斜置的縮小。在像素範圍內沿圖片橫軸均勻取條，每條精確求長度平均。
-    /// `forward` 由單位座標到裝置。
+    /// `forward` 由單位座標到裝置。另一張格點放大且平滑時，直放的圖片也採用此法。
     Slanted { forward: Matrix },
 }
 
 pub(super) struct Resampler<'a> {
     color: Grid<'a>,
     mask: Option<Grid<'a>>,
+    /// 遮罩比平滑放大的圖片細緻時，圖片每格可見的比例。
+    visible: Option<ManagedVec<u8>>,
     /// 裝置座標到單位座標，第二軸由圖片上緣往下。
     inverse: Matrix,
     plan: Plan,
@@ -180,6 +207,7 @@ impl<'a> Resampler<'a> {
         let mut sampler = Self {
             color,
             mask,
+            visible: None,
             inverse,
             plan: Plan::Center,
         };
@@ -190,10 +218,49 @@ impl<'a> Resampler<'a> {
         if let Some(grid) = &mut sampler.mask {
             grid.smooth &= !mask;
         }
+        sampler.visible = sampler.visible(pool, meter)?;
         if color || mask {
             sampler.plan = sampler.plan(forward, region, pool, meter)?;
         }
         Ok(sampler)
+    }
+
+    /// 只取遮罩的一點無法代表整格，內插時會跳色，因此取整格的平均。
+    fn visible(
+        &self,
+        pool: &Rc<BufferPool>,
+        meter: &mut Meter<'_>,
+    ) -> Result<Option<ManagedVec<u8>>> {
+        let [w, h] = self.color.size;
+        let Some(mask) = &self.mask else {
+            return Ok(None);
+        };
+        if !self.color.smooth || (mask.size[0] <= w && mask.size[1] <= h) {
+            return Ok(None);
+        }
+        // 圖片第 `cell` 格在遮罩上的範圍。
+        let span = |k: usize, cell: usize| {
+            let (from, to) = (cell * mask.size[k], (cell + 1) * mask.size[k]);
+            from / self.color.size[k]..to.div_ceil(self.color.size[k])
+        };
+        let mut shares = ManagedVec::new(pool);
+        for y in 0..h {
+            for x in 0..w {
+                let (rows, columns) = (span(1, y), span(0, x));
+                let count = rows.len() * columns.len();
+                meter.pay(count)?;
+                let sum: usize = rows
+                    .map(|row| {
+                        let row = &mask.data[row * mask.size[0]..][columns.clone()];
+                        row.iter().copied().map(usize::from).sum::<usize>()
+                    })
+                    .sum();
+                // 進位讓稍微可見的格仍有權重。
+                let share = u8::try_from(sum.div_ceil(count)).map_err(|_| Error::Limit)?;
+                push(&mut shares, share, pool)?;
+            }
+        }
+        Ok(Some(shares))
     }
 
     /// 裝置上移動一個像素時，在格點上移動超過一格。
@@ -297,7 +364,7 @@ impl<'a> Resampler<'a> {
         let enter = |grid: &Grid<'_>, area: bool| {
             if area {
                 let cell = grid.cell(k, from);
-                (cell, limit(cell, grid.extent[k]))
+                (cell, limit(cell, grid.step[k]))
             } else {
                 (grid.cell(k, middle), f64::INFINITY)
             }
@@ -317,7 +384,7 @@ impl<'a> Resampler<'a> {
                 if end > next {
                     (cell, end)
                 } else if cell + 1 < grid.size[k] {
-                    (cell + 1, limit(cell + 1, grid.extent[k]))
+                    (cell + 1, limit(cell + 1, grid.step[k]))
                 } else {
                     (cell, f64::INFINITY)
                 }
@@ -368,23 +435,26 @@ impl<'a> Resampler<'a> {
 
     /// 加入一格圖片與一格遮罩重疊的部分。
     fn blend(&self, sum: &mut Texel, [column, row]: [&Piece; 2], weight: f64) {
-        let opacity = self.mask.as_ref().map_or(1., |grid| {
-            f64::from(grid.data[row.mask * grid.size[0] + column.mask]) * UNIT
-        });
+        let opacity = self.opacity([column.mask, row.mask]);
         let texel = self.texel(row.color * self.color.size[0] + column.color);
         add(sum, texel, weight * opacity);
     }
 
     /// 斜置的像素。取樣線與像素的交集是一段區間，沿線的平均沒有取樣誤差。
     fn scatter(&self, forward: Matrix, at: [usize; 2], meter: &mut Meter<'_>) -> Result<Texel> {
-        let mut low = 1_f64;
-        let mut high = 0_f64;
+        let mut low = [1_f64; 2];
+        let mut high = [0_f64; 2];
         for corner in [[0., 0.], [1., 0.], [0., 1.], [1., 1.]] {
-            let [_, t] = self.unit(at, corner)?;
-            low = low.min(t.max(0.));
-            high = high.max(t.min(1.));
+            let corner = self.unit(at, corner)?;
+            for k in 0..2 {
+                low[k] = low[k].min(corner[k].max(0.));
+                high[k] = high[k].max(corner[k].min(1.));
+            }
         }
-        let smooth = self.color.smooth || self.mask.as_ref().is_some_and(|grid| grid.smooth);
+        let ([left, low], [right, high]) = (low, high);
+        let veil = self.mask.as_ref().filter(|grid| grid.smooth);
+        // 平滑的格點都是放大的，不需要依格切開。
+        let split = [!self.color.smooth, veil.is_none()];
         let finest = |k: usize| {
             let mask = self.mask.as_ref().map_or(0., |grid| grid.extent[k]);
             self.color.extent[k].max(mask)
@@ -393,15 +463,23 @@ impl<'a> Resampler<'a> {
         let lines = (cells * LINES_PER_CELL).ceil().max(MIN_LINES);
         let origin = [coordinate(at[0])?, coordinate(at[1])?];
         let [a, b, c, d, e, f] = forward.0;
-        let (mut sum, mut area) = ([0.; 4], 0.);
+        // 斜率為零時倒數不是有限值，由下方的判斷處理。
+        let (across, along) = (a.recip(), b.recip());
+        let (mut sum, mut area, mut shown) = ([0.; 4], 0., 0.);
+        // 放大的遮罩在一個像素內變化平緩，由外接矩形四個角的值內插。
+        let veil = veil.map(|grid| grid.corners([left, right], [low, high]));
+        let width = (right - left).recip();
         let mut line = 0.5;
         while line < lines {
-            meter.pay(1)?;
-            let t = low + (high - low) * line / lines;
+            let down = line / lines;
+            let t = low + (high - low) * down;
             line += 1.;
-            let inside = [(a, c * t + e - origin[0]), (b, d * t + f - origin[1])];
-            let [from, to] = inside.iter().fold([0., 1.], |span, &(slope, offset)| {
-                let ends = [-offset / slope, (1. - offset) / slope];
+            let inside = [
+                (across, c * t + e - origin[0]),
+                (along, d * t + f - origin[1]),
+            ];
+            let [from, to] = inside.iter().fold([0., 1.], |span, &(scale, offset)| {
+                let ends = [-offset * scale, (1. - offset) * scale];
                 if ends.iter().all(|v| v.is_finite()) {
                     meet(span, [ends[0].min(ends[1]), ends[0].max(ends[1])])
                 } else if (0. ..1.).contains(&offset) {
@@ -411,77 +489,99 @@ impl<'a> Resampler<'a> {
                 }
             });
             if from >= to {
+                meter.pay(1)?;
                 continue;
             }
             area += to - from;
-            if smooth {
-                let points = (2. * (to - from) * finest(0)).ceil().max(MIN_POINTS);
-                let mut point = 0.5;
-                while point < points {
-                    meter.pay(1)?;
-                    let s = from + (to - from) * point / points;
-                    add(&mut sum, self.sample([s, t]), (to - from) / points);
-                    point += 1.;
-                }
-            } else {
-                let row = Piece {
-                    color: self.color.cell(1, t),
-                    mask: self.mask.as_ref().map_or(0, |grid| grid.cell(1, t)),
-                    weight: 1.,
+            let row = Piece {
+                color: self.color.cell(1, t),
+                mask: self.mask.as_ref().map_or(0, |grid| grid.cell(1, t)),
+                weight: 1.,
+            };
+            let ends = veil.map(|[top, bottom]| [0, 1].map(|k| mix(top[k], bottom[k], down)));
+            let mut start = from;
+            let mut count = 1;
+            self.walk(0, [from, to], (split, from), |piece| {
+                count += 1;
+                let place = (start + piece.weight / 2. - left) * width;
+                start += piece.weight;
+                let opacity = match ends {
+                    Some([first, last]) => mix(first, last, place),
+                    None => self.opacity([piece.mask, row.mask]),
                 };
-                self.walk(0, [from, to], ([true; 2], from), |piece| {
-                    meter.pay(1)?;
-                    self.blend(&mut sum, [&piece, &row], piece.weight);
-                    Ok(())
-                })?;
-            }
+                if self.color.smooth {
+                    shown += piece.weight * opacity;
+                } else {
+                    let texel = self.texel(row.color * self.color.size[0] + piece.color);
+                    add(&mut sum, texel, piece.weight * opacity);
+                }
+                Ok(())
+            })?;
+            meter.pay(count)?;
+        }
+        let center = self.unit(at, [0.5, 0.5])?.map(|v| v.clamp(0., 1.));
+        if area > 0. && self.color.smooth {
+            // 放大的顏色與一般放大相同，取像素中心。
+            return Ok(self.blurred(center).map(|v| v * shown / area));
         }
         if area > 0. {
             return Ok(sum.map(|v| v / area));
         }
         // 像素只碰到圖片的一角。
-        let center = self.unit(at, [0.5, 0.5])?;
-        Ok(self.sample(center.map(|v| v.clamp(0., 1.))))
+        Ok(self.sample(center))
     }
 
     /// 單位座標一點的顏色，已乘上遮罩。
     fn sample(&self, at: Point) -> Texel {
-        let Some(mask) = &self.mask else {
-            if !self.color.smooth {
-                return self.texel(self.color.index(at));
-            }
-            let mut sum = [0.; 4];
-            for ([x, y], weight) in self.color.taps(at) {
-                add(&mut sum, self.texel(y * self.color.size[0] + x), weight);
-            }
-            return sum;
-        };
-        let opacity = |index: usize| f64::from(mask.data[index]) * UNIT;
-        let shown = if mask.smooth {
-            let taps = mask.taps(at);
-            taps.iter()
-                .map(|([x, y], weight)| opacity(y * mask.size[0] + x) * weight)
-                .sum()
+        let color = if self.color.smooth {
+            self.blurred(at)
         } else {
-            opacity(mask.index(at))
+            self.texel(self.color.index(at))
         };
-        if !self.color.smooth {
-            return self.texel(self.color.index(at)).map(|v| v * shown);
-        }
-        // 顏色依遮罩加權後再內插，透明處的顏色不影響可見的部分。
+        let Some(mask) = &self.mask else {
+            return color;
+        };
+        let shown = if mask.smooth {
+            mask.blurred(at)
+        } else {
+            self.opacity([mask.cell(0, at[0]), mask.cell(1, at[1])])
+        };
+        color.map(|v| v * shown)
+    }
+
+    /// 雙線性的顏色，尚未乘上遮罩。
+    ///
+    /// 各格依遮罩加權後再內插，透明處的顏色不影響可見的部分。
+    fn blurred(&self, at: Point) -> Texel {
         let (mut sum, mut seen, mut plain) = ([0.; 4], 0., [0.; 4]);
         for (cell, weight) in self.color.taps(at) {
-            let texel = self.texel(cell[1] * self.color.size[0] + cell[0]);
-            let local = weight * opacity(mask.index(self.color.center(cell)));
-            add(&mut sum, texel, local);
+            let index = cell[1] * self.color.size[0] + cell[0];
+            let texel = self.texel(index);
             add(&mut plain, texel, weight);
-            seen += local;
+            if let Some(mask) = &self.mask {
+                let share = if let Some(shares) = &self.visible {
+                    f64::from(shares[index]) * UNIT
+                } else {
+                    let [s, t] = self.color.center(cell);
+                    self.opacity([mask.cell(0, s), mask.cell(1, t)])
+                };
+                let local = weight * share;
+                add(&mut sum, texel, local);
+                seen += local;
+            }
         }
         if seen > 0. {
-            sum.map(|v| v / seen * shown)
+            sum.map(|v| v / seen)
         } else {
-            plain.map(|v| v * shown)
+            plain
         }
+    }
+
+    /// 遮罩一格的不透明度。沒有遮罩時為 1。
+    fn opacity(&self, [column, row]: [usize; 2]) -> f64 {
+        self.mask.as_ref().map_or(1., |grid| {
+            f64::from(grid.data[row * grid.size[0] + column]) * UNIT
+        })
     }
 
     /// 圖片本身的一格，已乘上色鍵或模板的 alpha。
@@ -500,8 +600,12 @@ impl<'a> Resampler<'a> {
 }
 
 /// 第 `cell` 格終點的單位座標。
-fn limit(cell: usize, extent: f64) -> f64 {
-    u32::try_from(cell).map_or(f64::INFINITY, |cell| (f64::from(cell) + 1.) / extent)
+fn limit(cell: usize, step: f64) -> f64 {
+    u32::try_from(cell).map_or(f64::INFINITY, |cell| (f64::from(cell) + 1.) * step)
+}
+
+fn mix(from: f64, to: f64, at: f64) -> f64 {
+    from + (to - from) * at
 }
 
 fn meet(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
