@@ -1,4 +1,4 @@
-//! 實線描邊展開，契約見 ADR-019。
+//! 描邊展開，含端點、接角與虛線，契約見 ADR-019。
 //!
 //! 描邊是所有法向線段與接角的聯集。每一小段是兩條法向線段圍成的四邊形，
 //! 相鄰四邊形共用的邊互相抵消，因此平滑處只留下左右兩條偏移線。
@@ -15,21 +15,108 @@ use crate::{Error, Result};
 const MAX_DEPTH: u8 = 24;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::render) enum Cap {
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::render) enum Join {
     Miter,
     Round,
     Bevel,
 }
 
-/// 筆在使用者空間中是圓形，再由 `device` 映射到裝置。
+/// 筆在筆空間中是圓形，再由 `device` 映射到裝置。
+/// 筆空間通常是使用者空間，裝置髮絲線則直接使用裝置空間。
 #[derive(Clone, Copy)]
 pub(in crate::render) struct Pen {
-    /// 路徑座標到使用者空間。
-    pub(in crate::render) to_user: Matrix,
+    /// 路徑座標到筆空間。
+    pub(in crate::render) source: Matrix,
     pub(in crate::render) device: Matrix,
     pub(in crate::render) width: f64,
+    pub(in crate::render) cap: Cap,
     pub(in crate::render) join: Join,
     pub(in crate::render) miter: f64,
+}
+
+/// 虛線間隔與相位，單位為使用者空間。間隔為空表示實線。
+#[derive(Clone, Copy)]
+pub(in crate::render) struct Dash<'a> {
+    pub(in crate::render) lengths: &'a [f64],
+    pub(in crate::render) phase: f64,
+    /// 筆空間到使用者空間，只用來量長度。
+    pub(in crate::render) measure: Matrix,
+}
+
+/// 虛線樣式目前走到的位置。
+#[derive(Clone, Copy)]
+struct Phase {
+    index: usize,
+    /// 目前間隔剩餘的長度。實線為無限大。
+    left: f64,
+    on: bool,
+}
+
+impl Phase {
+    /// 目前間隔是否在接下來的 `rest` 內結束。
+    ///
+    /// 分界與線段端點只差捨入誤差 `near` 時視為落在端點：實段在此結束，
+    /// 下一個實段則從下一段路徑開始，才有正確的方向。
+    fn ends(&self, rest: f64, near: f64) -> bool {
+        self.left < rest - near || self.on && self.left <= rest + near
+    }
+}
+
+impl Dash<'_> {
+    /// 一個完整週期的長度。間隔數為奇數時，實段與空段交換後才重複。
+    fn period(&self) -> f64 {
+        let sum: f64 = self.lengths.iter().sum();
+        if self.lengths.len() % 2 == 0 {
+            sum
+        } else {
+            2. * sum
+        }
+    }
+
+    /// 子路徑起點的樣式位置。
+    fn begin(&self) -> Result<Phase> {
+        let mut at = Phase {
+            index: 0,
+            left: f64::INFINITY,
+            on: true,
+        };
+        if self.lengths.is_empty() {
+            return Ok(at);
+        }
+        let period = self.period();
+        let valid = period > 0. && period.is_finite() && self.phase.is_finite();
+        if !valid || !self.lengths.iter().all(|&v| v >= 0.) {
+            return Err(Error::InvalidGeometry);
+        }
+        let mut rest = self.phase.rem_euclid(period);
+        at.left = self.lengths[0];
+        // 相位恰為零時停在第一個間隔，即使它的長度是零。
+        while rest > 0. && rest >= at.left {
+            rest -= at.left;
+            self.advance(&mut at);
+        }
+        at.left -= rest;
+        Ok(at)
+    }
+
+    fn advance(&self, at: &mut Phase) {
+        at.index = (at.index + 1) % self.lengths.len();
+        at.left = self.lengths[at.index];
+        at.on = !at.on;
+    }
+
+    fn length(&self, from: Point, to: Point) -> f64 {
+        let [a, b, c, d, ..] = self.measure.0;
+        let [x, y] = sub(to, from);
+        (a * x + c * y).hypot(b * x + d * y)
+    }
 }
 
 /// 線上的一點與其左側單位法向量。
@@ -66,37 +153,105 @@ fn turned([x, y]: Point, angle: f64) -> Point {
     [x * cos - y * sin, x * sin + y * cos]
 }
 
+/// 連續畫出的一段：整個子路徑，或虛線的一個實段。
 struct Contour {
     start: Point,
     last: Point,
     /// 第一段起點與最後一段終點的法向。
     ends: Option<[Point; 2]>,
+    /// 由子路徑起點開始。起點的端點形狀要等子路徑結束才能決定。
+    leading: bool,
+}
+
+struct Subpath {
+    start: Point,
+    last: Point,
+    phase: Phase,
+    /// 目前正在畫的一段。
+    dash: Option<Contour>,
+    /// 由子路徑起點開始且已結束的實段，其起點法向。
+    first: Option<Point>,
+    /// 有 `Move` 以外的運算子。
+    drawn: bool,
+    /// 起點落在實段，而且還沒有畫出任何部分。
+    fresh: bool,
+    /// 有方向可循的線段。
+    moved: bool,
+}
+
+/// 直線或曲線，位置以參數 0 至 1 表示。
+#[derive(Clone, Copy)]
+enum Shape {
+    Line { ends: [Point; 2], n: Point },
+    Cubic { points: [Point; 4], floor: f64 },
+}
+
+impl Shape {
+    fn at(&self, t: f64) -> Point {
+        match *self {
+            Self::Line { ends: [a, b], .. } if t < 1. => along(a, sub(b, a), t),
+            Self::Line { ends: [_, b], .. } => b,
+            Self::Cubic { points, .. } => evaluate(points, t),
+        }
+    }
+
+    fn normal(&self, t: f64) -> Point {
+        match *self {
+            Self::Line { n, .. } => n,
+            Self::Cubic { points, floor } => frame(points, t, floor, [0., 1.]).n,
+        }
+    }
+
+    /// 參數 `from` 至 `to` 的部分。
+    fn part(self, from: f64, to: f64) -> Self {
+        if from <= 0. && to >= 1. {
+            return self;
+        }
+        match self {
+            Self::Line { n, .. } => Self::Line {
+                ends: [self.at(from), self.at(to)],
+                n,
+            },
+            Self::Cubic { points, floor } => {
+                let tail = split(points, from)[1];
+                let points = split(tail, (to - from) / (1. - from))[0];
+                Self::Cubic { points, floor }
+            }
+        }
+    }
+}
+
+/// 在 `t` 將三次曲線分為兩段。
+fn split([a, b, c, d]: [Point; 4], t: f64) -> [[Point; 4]; 2] {
+    let mix = |p: Point, q: Point| along(p, sub(q, p), t);
+    let (ab, bc, cd) = (mix(a, b), mix(b, c), mix(c, d));
+    let (abc, bcd) = (mix(ab, bc), mix(bc, cd));
+    let middle = mix(abc, bcd);
+    [[a, ab, abc, middle], [middle, bcd, cd, d]]
 }
 
 struct Stroker<'r, 'a> {
     raster: &'r mut Raster<'a>,
     pen: Pen,
+    dash: Dash<'r>,
     radius: f64,
     /// 相鄰法向允許的最大轉角與其餘弦。
     angle: f64,
     cosine: f64,
 }
 
-/// 將描邊加入點陣器目前的層。開放子路徑的端點都是平端。
+/// 將描邊加入點陣器目前的層。虛線在每個子路徑重新開始。
 pub(in crate::render) fn outline(
     raster: &mut Raster<'_>,
     pen: Pen,
+    dash: Dash<'_>,
     segments: &[PathSegment],
 ) -> Result<()> {
     let radius = pen.width * 0.5;
     let [a, b, c, d, ..] = pen.device.0;
     let reach = radius * (a.hypot(b).hypot(c.hypot(d)));
     // NaN 不落在任何範圍內。
-    if radius <= 0.
-        || !(0. ..=MAX_COORDINATE).contains(&reach)
-        || pen.miter < 1.
-        || pen.miter.is_nan()
-    {
+    if radius <= 0. || !(0. ..=MAX_COORDINATE).contains(&reach) || pen.miter.is_nan() {
         return Err(Error::InvalidGeometry);
     }
     // 半徑 reach 的圓弧每轉 angle，弦高至多為 TOLERANCE。
@@ -105,6 +260,7 @@ pub(in crate::render) fn outline(
     let mut stroker = Stroker {
         raster,
         pen,
+        dash,
         radius,
         angle,
         cosine: angle.cos(),
@@ -114,74 +270,248 @@ pub(in crate::render) fn outline(
 
 impl Stroker<'_, '_> {
     fn path(&mut self, segments: &[PathSegment]) -> Result<()> {
-        let mut contour: Option<Contour> = None;
+        let phase = self.dash.begin()?;
+        let begin = |p| Subpath {
+            start: p,
+            last: p,
+            phase,
+            dash: None,
+            first: None,
+            fresh: phase.on,
+            drawn: false,
+            moved: false,
+        };
+        let map = self.pen.source;
+        let mut current: Option<Subpath> = None;
         for segment in segments {
             self.raster.meter.pay(1)?;
             if let PathSegment::Move(p) = *segment {
-                let start = self.pen.to_user.point(p)?;
-                contour = Some(Contour {
-                    start,
-                    last: start,
-                    ends: None,
-                });
+                if let Some(path) = current.replace(begin(map.point(p)?)) {
+                    self.open(path)?;
+                }
                 continue;
             }
-            let contour = contour.as_mut().ok_or(Error::InvalidGeometry)?;
+            let path = current.as_mut().ok_or(Error::InvalidGeometry)?;
+            path.drawn = true;
             match *segment {
                 PathSegment::Move(_) => {}
-                PathSegment::Line(p) => {
-                    let p = self.pen.to_user.point(p)?;
-                    self.line(contour, p)?;
-                }
+                PathSegment::Line(p) => self.line(path, map.point(p)?)?,
                 PathSegment::Cubic([b, c, d]) => {
-                    let map = self.pen.to_user;
-                    let points = [contour.last, map.point(b)?, map.point(c)?, map.point(d)?];
-                    self.cubic(contour, points)?;
+                    let points = [path.last, map.point(b)?, map.point(c)?, map.point(d)?];
+                    self.cubic(path, points)?;
                 }
                 PathSegment::Close => {
-                    self.line(contour, contour.start)?;
-                    if let Some([first, last]) = contour.ends.take() {
-                        self.join(contour.start, last, first)?;
-                    }
-                    contour.last = contour.start;
+                    self.line(path, path.start)?;
+                    let next = begin(path.start);
+                    self.close(std::mem::replace(path, next))?;
                 }
             }
         }
-        Ok(())
+        current.map_or(Ok(()), |path| self.open(path))
     }
 
     /// 只略過數值雜訊等級的線段。其餘極短線段仍有方向，也會影響接角。
-    fn line(&mut self, contour: &mut Contour, p: Point) -> Result<()> {
+    fn line(&mut self, path: &mut Subpath, p: Point) -> Result<()> {
         let size = p[0].abs().max(p[1].abs());
-        let Some(n) = normal(sub(p, contour.last), 1e-12 * size) else {
+        let Some(n) = normal(sub(p, path.last), 1e-12 * size) else {
             return Ok(());
         };
-        let ends = [contour.last, p].map(|p| Frame { p, n });
-        self.connect(contour, ends)?;
-        self.cap(ends[0], 1)?;
-        self.step(ends[0], ends[1])?;
-        self.cap(ends[1], -1)
+        let ends = [path.last, p];
+        path.last = p;
+        self.travel(path, Shape::Line { ends, n })
     }
 
-    fn cubic(&mut self, contour: &mut Contour, points: [Point; 4]) -> Result<()> {
-        let [a, b, c, d] = points;
+    fn cubic(&mut self, path: &mut Subpath, points: [Point; 4]) -> Result<()> {
         let size = points
             .iter()
             .flatten()
             .fold(0_f64, |size, v| size.max(v.abs()));
         let floor = 1e-12 * size;
-        // 控制點與端點重合時，切線由下一個不重合的控制點決定。
-        let first = [b, c, d].iter().find_map(|&p| normal(sub(p, a), floor));
-        let last = [c, b, a].iter().find_map(|&p| normal(sub(d, p), floor));
-        let (Some(first), Some(last)) = (first, last) else {
+        if tangents(points, floor).is_none() {
+            return Ok(());
+        }
+        path.last = points[3];
+        self.travel(path, Shape::Cubic { points, floor })
+    }
+
+    /// 沿著一段路徑前進，畫出落在實段內的部分。
+    fn travel(&mut self, path: &mut Subpath, shape: Shape) -> Result<()> {
+        path.moved = true;
+        if path.phase.left == f64::INFINITY {
+            return self.draw(path, shape, [0., 1.]);
+        }
+        let count = match shape {
+            Shape::Line { .. } => 1,
+            Shape::Cubic { points, .. } => self.pieces(points)?,
+        };
+        let near = 1e-9 * self.dash.period();
+        let mut mark = 0.;
+        let mut before = (0., shape.at(0.));
+        for i in 1..=count {
+            self.raster.meter.pay(1)?;
+            let t = f64::from(i) / f64::from(count);
+            let p = shape.at(t);
+            let length = self.dash.length(before.1, p);
+            if !length.is_finite() {
+                return Err(Error::InvalidGeometry);
+            }
+            let mut passed = 0.;
+            while length > 0. && path.phase.ends(length - passed, near) {
+                let Phase { left, on, .. } = path.phase;
+                self.raster.meter.pay(1)?;
+                passed = (passed + left).min(length);
+                let cut = before.0 + (t - before.0) * (passed / length);
+                if on {
+                    self.draw(path, shape, [mark, cut])?;
+                    self.finish(path)?;
+                }
+                mark = cut;
+                self.dash.advance(&mut path.phase);
+            }
+            path.phase.left = (path.phase.left - (length - passed)).max(0.);
+            before = (t, p);
+        }
+        if path.phase.on {
+            self.draw(path, shape, [mark, 1.])?;
+        }
+        Ok(())
+    }
+
+    /// 將路徑的一部分接到目前的實段。
+    fn draw(&mut self, path: &mut Subpath, shape: Shape, [from, to]: [f64; 2]) -> Result<()> {
+        let part = shape.part(from, to);
+        let start = part.at(0.);
+        let empty = path.dash.is_none();
+        let contour = path.dash.get_or_insert(Contour {
+            start,
+            last: start,
+            ends: None,
+            leading: path.fresh,
+        });
+        path.fresh = false;
+        let normals = match part {
+            Shape::Line { n, .. } => (to > from).then_some([n, n]),
+            Shape::Cubic { points, floor } => tangents(points, floor),
+        };
+        let Some([a, b]) = normals else {
+            // 零長度的實段沒有面積，只記下方向供端點使用。
+            if empty {
+                let n = shape.normal(from);
+                contour.ends = Some([n, n]);
+            }
             return Ok(());
         };
-        let ends = [Frame { p: a, n: first }, Frame { p: d, n: last }];
+        let ends = [
+            Frame { p: start, n: a },
+            Frame {
+                p: part.at(1.),
+                n: b,
+            },
+        ];
         self.connect(contour, ends)?;
-        self.cap(ends[0], 1)?;
+        match part {
+            Shape::Line { .. } => self.quad(ends[0], ends[1]),
+            Shape::Cubic { points, floor } => self.curve(points, floor, ends),
+        }
+    }
+
+    /// 結束目前的實段並加上端點。
+    fn finish(&mut self, path: &mut Subpath) -> Result<()> {
+        let Some(contour) = path.dash.take() else {
+            return Ok(());
+        };
+        let Some([a, b]) = contour.ends else {
+            return Ok(());
+        };
+        if contour.leading {
+            path.first = Some(a);
+        } else {
+            self.cap(contour.start, a.map(|v| -v))?;
+        }
+        self.cap(contour.last, b)
+    }
+
+    fn open(&mut self, mut path: Subpath) -> Result<()> {
+        self.finish(&mut path)?;
+        match path.first {
+            Some(n) => self.cap(path.start, n.map(|v| -v)),
+            None => self.dot(&path),
+        }
+    }
+
+    /// 閉合處兩側都是實段時以接角相連，否則各自保留端點。
+    fn close(&mut self, mut path: Subpath) -> Result<()> {
+        let ends = path.dash.as_ref().and_then(|c| Some((c.leading, c.ends?)));
+        match (ends, path.first) {
+            (Some((true, [first, last])), _) => self.join(path.start, last, first),
+            (Some((false, [first, last])), Some(next)) => {
+                let start = path.dash.map_or(path.start, |c| c.start);
+                self.cap(start, first.map(|v| -v))?;
+                self.join(path.start, last, next)
+            }
+            _ => {
+                self.finish(&mut path)?;
+                match path.first {
+                    Some(n) => self.cap(path.start, n.map(|v| -v)),
+                    None => self.dot(&path),
+                }
+            }
+        }
+    }
+
+    /// 退化成一點的子路徑沒有方向，只有圓端會畫出圓點。
+    fn dot(&mut self, path: &Subpath) -> Result<()> {
+        if path.moved || !path.drawn || !path.phase.on || self.pen.cap != Cap::Round {
+            return Ok(());
+        }
+        self.cap(path.start, [1., 0.])?;
+        self.cap(path.start, [-1., 0.])
+    }
+
+    /// 端點外側的區域。`n` 是面向外側時的左法向。
+    fn cap(&mut self, p: Point, n: Point) -> Result<()> {
+        match self.pen.cap {
+            Cap::Butt => Ok(()),
+            Cap::Square => {
+                let outer = along(p, [n[1], -n[0]], self.radius);
+                self.quad(Frame { p, n }, Frame { p: outer, n })
+            }
+            Cap::Round => {
+                let left = self.device(along(p, n, self.radius))?;
+                let back = n.map(|v| -v);
+                let mut last = self.device(along(p, back, self.radius))?;
+                self.edge(left, last, 1)?;
+                let count = (std::f64::consts::PI / self.angle).ceil();
+                let mut i = 1.;
+                while i < count {
+                    let n = turned(back, std::f64::consts::PI * i / count);
+                    let next = self.device(along(p, n, self.radius))?;
+                    self.edge(last, next, 1)?;
+                    last = next;
+                    i += 1.;
+                }
+                self.edge(last, left, 1)
+            }
+        }
+    }
+
+    /// 兩條法向線段圍成的完整區域。
+    fn quad(&mut self, a: Frame, b: Frame) -> Result<()> {
+        self.rib(a, 1)?;
+        self.step(a, b)?;
+        self.rib(b, -1)
+    }
+
+    /// 曲線在裝置上的誤差夠小所需的等分數。
+    fn pieces(&self, points: [Point; 4]) -> Result<u32> {
         let [u, v, w, x, ..] = self.pen.device.0;
         let mapped = points.map(|[x0, y0]| [u * x0 + w * y0, v * x0 + x * y0]);
-        let n = pieces(mapped, TOLERANCE * 0.5)?.max(4);
+        Ok(pieces(mapped, TOLERANCE * 0.5)?.max(4))
+    }
+
+    fn curve(&mut self, points: [Point; 4], floor: f64, ends: [Frame; 2]) -> Result<()> {
+        self.rib(ends[0], 1)?;
+        let n = self.pieces(points)?;
         let mut from = (0., ends[0]);
         for i in 1..=n {
             let to = if i == n {
@@ -193,7 +523,7 @@ impl Stroker<'_, '_> {
             self.span(points, floor, from, to, 0)?;
             from = to;
         }
-        self.cap(ends[1], -1)
+        self.rib(ends[1], -1)
     }
 
     /// 與前一段接合，並記錄這一段的兩端。
@@ -271,7 +601,7 @@ impl Stroker<'_, '_> {
     }
 
     /// 整條法向線段。`weight` 為 1 時由左至右。
-    fn cap(&mut self, f: Frame, weight: i32) -> Result<()> {
+    fn rib(&mut self, f: Frame, weight: i32) -> Result<()> {
         let left = self.device(along(f.p, f.n, self.radius))?;
         let right = self.device(along(f.p, f.n, -self.radius))?;
         self.edge(left, right, weight)
@@ -313,13 +643,14 @@ impl Stroker<'_, '_> {
         }
     }
 
-    /// 接角外側的區域。同向與正好反向時沒有面積。
+    /// 接角外側的區域。同向時沒有面積，正好反向時只有圓角有面積。
     fn join(&mut self, p: Point, before: Point, after: Point) -> Result<()> {
         let (turn, cosine) = (cross(before, after), dot(before, after));
-        if turn == 0. {
+        if turn == 0. && (cosine > 0. || self.pen.join != Join::Round) {
             return Ok(());
         }
-        let (weight, side) = if turn > 0. {
+        // 正好反向時，`fan` 的旋轉方向由零的正負號決定。
+        let (weight, side) = if turn.is_sign_positive() {
             (1, -self.radius)
         } else {
             (-1, self.radius)
@@ -348,6 +679,13 @@ impl Stroker<'_, '_> {
         self.edge(last, end, weight)?;
         self.edge(end, center, weight)
     }
+}
+
+/// 曲線兩端的法向。控制點與端點重合時，由下一個不重合的控制點決定。
+fn tangents([a, b, c, d]: [Point; 4], floor: f64) -> Option<[Point; 2]> {
+    let first = [b, c, d].iter().find_map(|&p| normal(sub(p, a), floor))?;
+    let last = [c, b, a].iter().find_map(|&p| normal(sub(d, p), floor))?;
+    Some([first, last])
 }
 
 /// 曲線在 `t` 的位置與法向。速度為零時依序採用加速度與前一個法向。

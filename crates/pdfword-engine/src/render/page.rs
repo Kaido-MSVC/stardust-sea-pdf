@@ -4,7 +4,7 @@
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
-use super::flat::stroke::{self, Join, Pen};
+use super::flat::stroke::{self, Cap, Dash, Join, Pen};
 use super::flat::{Meter, Point, Raster, Run, Window, meet};
 use super::pixel::{Paint, Pixel, straight};
 use crate::buffers::{BufferPool, ManagedVec};
@@ -115,6 +115,63 @@ struct Replay<'a> {
     canvas: Canvas,
 }
 
+/// 路徑與文字共用的描邊參數。
+struct Style<'a> {
+    ctm: Matrix,
+    width: f64,
+    cap: u8,
+    join: u8,
+    miter: f64,
+    dash: &'a [f64],
+    phase: f64,
+}
+
+impl<'a> Style<'a> {
+    /// `map` 是頁面到裝置，`glyph` 是字形到頁面。路徑本身已在頁面座標。
+    fn pen(&self, map: Matrix, glyph: Option<Matrix>) -> Result<(Pen, Dash<'a>)> {
+        const IDENTITY: Matrix = Matrix([1., 0., 0., 1., 0., 0.]);
+        let cap = match self.cap {
+            0 => Cap::Butt,
+            1 => Cap::Round,
+            2 => Cap::Square,
+            _ => return Err(Error::Unsupported),
+        };
+        let join = match self.join {
+            0 => Join::Miter,
+            1 => Join::Round,
+            2 => Join::Bevel,
+            _ => return Err(Error::Unsupported),
+        };
+        let device = map.compose(self.ctm)?;
+        // 線寬零是裝置上最細的線，固定為一像素，筆不隨座標系變形。
+        let hairline = self.width == 0.;
+        // 虛線間隔屬於使用者空間，在裝置空間展開時須換算長度。
+        let measure = if hairline && !self.dash.is_empty() {
+            inverse(device)?
+        } else {
+            IDENTITY
+        };
+        let source = if hairline { map } else { inverse(self.ctm)? };
+        let dash = Dash {
+            lengths: self.dash,
+            phase: self.phase,
+            measure,
+        };
+        let pen = Pen {
+            source: match glyph {
+                Some(glyph) => source.compose(glyph)?,
+                None => source,
+            },
+            device: if hairline { IDENTITY } else { device },
+            width: if hairline { 1. } else { self.width },
+            cap,
+            join,
+            miter: self.miter,
+        };
+        Ok((pen, dash))
+    }
+}
+
 /// 事件的裁切：頁面座標的外接矩形與裁切鏈。
 #[derive(Clone, Copy)]
 struct Clip {
@@ -212,37 +269,19 @@ impl Replay<'_> {
         let Some(color) = path.stroke else {
             return Ok(());
         };
-        let pen = Pen {
-            to_user: inverse(path.stroke_ctm)?,
-            device: map.compose(path.stroke_ctm)?,
+        let style = Style {
+            ctm: path.stroke_ctm,
             width: path.line_width,
-            join: match path.line_join {
-                0 => Join::Miter,
-                1 => Join::Round,
-                2 => Join::Bevel,
-                _ => return Err(Error::Unsupported),
-            },
+            cap: path.line_cap,
+            join: path.line_join,
             miter: path.miter_limit,
+            dash: &path.dash,
+            phase: path.dash_phase,
         };
-        // 本階段只接受表格與框線所需的形狀。其他描邊明確拒絕。
-        let supported = match path.segments[..] {
-            [PathSegment::Move(_), PathSegment::Line(_)] => path.line_cap == 0,
-            [
-                PathSegment::Move(_),
-                PathSegment::Line(_),
-                PathSegment::Line(_),
-                PathSegment::Line(_),
-                PathSegment::Close,
-            ] => true,
-            _ => false,
-        };
-        // 線寬零是裝置髮絲線，另有規則。
-        if !supported || !path.dash.is_empty() || path.line_width == 0. {
-            return Err(Error::Unsupported);
-        }
+        let (pen, dash) = style.pen(map, None)?;
         let paint = Paint::new(color, path.stroke_alpha, path.blend_mode)?;
         self.paint(clip, FillRule::NonZero, paint, |raster| {
-            stroke::outline(raster, pen, &path.segments)
+            stroke::outline(raster, pen, dash, &path.segments)
         })
     }
 
@@ -264,35 +303,31 @@ impl Replay<'_> {
             rect: text.clip,
             node: text.clip_id,
         };
-        if !matches!(text.mode, 0 | 2 | 4) {
-            return Err(Error::Unsupported);
-        }
         let whole = self.map.compose(text.glyph_transform)?;
-        let paint = Paint::new(text.fill, text.fill_alpha, text.blend_mode)?;
-        self.paint(clip, FillRule::NonZero, paint, |raster| {
-            raster.path(outline, |p| whole.point(p))
-        })?;
-        if text.mode != 2 {
+        // 模式 4 至 7 另加裁切，由 Scene 的裁切鏈表示。
+        if matches!(text.mode, 0 | 2 | 4 | 6) {
+            let paint = Paint::new(text.fill, text.fill_alpha, text.blend_mode)?;
+            self.paint(clip, FillRule::NonZero, paint, |raster| {
+                raster.path(outline, |p| whole.point(p))
+            })?;
+        }
+        if !matches!(text.mode, 1 | 2 | 5 | 6) {
             return Ok(());
         }
         let style = &text.stroke_style;
-        if style.join != 0
-            || !style.dash.is_empty()
-            || style.width == 0.
-            || (style.cap != 0 && !closed(outline))
-        {
-            return Err(Error::Unsupported);
-        }
-        let pen = Pen {
-            to_user: inverse(style.ctm)?.compose(text.glyph_transform)?,
-            device: self.map.compose(style.ctm)?,
+        let style = Style {
+            ctm: style.ctm,
             width: style.width,
-            join: Join::Miter,
+            cap: style.cap,
+            join: style.join,
             miter: style.miter,
+            dash: &style.dash,
+            phase: style.phase,
         };
+        let (pen, dash) = style.pen(self.map, Some(text.glyph_transform))?;
         let paint = Paint::new(text.stroke, text.stroke_alpha, text.blend_mode)?;
         self.paint(clip, FillRule::NonZero, paint, |raster| {
-            stroke::outline(raster, pen, outline)
+            stroke::outline(raster, pen, dash, outline)
         })
     }
 
@@ -419,14 +454,6 @@ fn diagonal(segments: &[PathSegment]) -> Option<[Point; 2]> {
     };
     let sides = [[a[0], c[1]], [c[0], a[1]]];
     (returned && ([b, d] == sides || [d, b] == sides)).then_some([a, c])
-}
-
-/// 每個子路徑都以 `Close` 結束。
-fn closed(segments: &[PathSegment]) -> bool {
-    let ends = segments
-        .windows(2)
-        .all(|pair| !matches!(pair[1], PathSegment::Move(_)) || pair[0] == PathSegment::Close);
-    ends && segments.last() == Some(&PathSegment::Close)
 }
 
 #[expect(clippy::many_single_char_names, reason = "係數沿用 PDF 仿射矩陣記號")]

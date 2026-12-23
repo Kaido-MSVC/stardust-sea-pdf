@@ -1,4 +1,4 @@
-use super::stroke::{Join, Pen, outline};
+use super::stroke::{Cap, Dash, Join, Pen, outline};
 use super::*;
 use crate::content::Matrix;
 use FillRule::{EvenOdd, NonZero};
@@ -6,7 +6,14 @@ use PathSegment::{Close, Cubic, Line, Move};
 
 const ID: Matrix = Matrix([1., 0., 0., 1., 0., 0.]);
 const VIEW: Window = [0., 0., 32., 32.];
+const SOLID: Dash<'_> = Dash {
+    lengths: &[],
+    phase: 0.,
+    measure: ID,
+};
 type Image = [[u8; 32]; 32];
+
+mod dashes;
 
 fn ready() -> AtomicBool {
     AtomicBool::new(false)
@@ -40,9 +47,10 @@ fn image(path: &[PathSegment], rule: FillRule, window: Window) -> Image {
 
 fn pen(width: f64, join: Join, miter: f64) -> Pen {
     Pen {
-        to_user: ID,
+        source: ID,
         device: ID,
         width,
+        cap: Cap::Butt,
         join,
         miter,
     }
@@ -51,7 +59,7 @@ fn pen(width: f64, join: Join, miter: f64) -> Pen {
 fn stroked(path: &[PathSegment], pen: Pen) -> Image {
     draw(VIEW, |raster| {
         raster.layer(NonZero)?;
-        outline(raster, pen, path)
+        outline(raster, pen, SOLID, path)
     })
     .expect("描邊")
 }
@@ -271,9 +279,10 @@ fn random_strokes_match_the_exact_core() {
         let mine = stroked(
             &path,
             Pen {
-                to_user: inverse,
+                source: inverse,
                 device: user,
                 width,
+                cap: Cap::Butt,
                 join: Join::Miter,
                 miter,
             },
@@ -383,7 +392,7 @@ fn cancellation_limits_and_invalid_coordinates() {
         let mut runs = ManagedVec::new(&pool);
         raster
             .layer(NonZero)
-            .and_then(|()| outline(&mut raster, pen(3., Join::Miter, 10.), &path))
+            .and_then(|()| outline(&mut raster, pen(3., Join::Miter, 10.), SOLID, &path))
             .and_then(|()| raster.render(VIEW, &mut runs))
     };
     assert_eq!(run(1 << 20, 4096, 1 << 20, false), Ok(()));
@@ -406,13 +415,18 @@ fn cancellation_limits_and_invalid_coordinates() {
         for path in [&path[..], &curve] {
             let stroke = draw(VIEW, |raster| {
                 raster.layer(NonZero)?;
-                outline(raster, pen(3., Join::Miter, 10.), path)
+                outline(raster, pen(3., Join::Miter, 10.), SOLID, path)
             });
             assert!(stroke.is_err(), "描邊 {bad}");
         }
         let stroke = draw(VIEW, |raster| {
             raster.layer(NonZero)?;
-            outline(raster, pen(bad, Join::Miter, 10.), &square(2., 2., 9., 9.))
+            outline(
+                raster,
+                pen(bad, Join::Miter, 10.),
+                SOLID,
+                &square(2., 2., 9., 9.),
+            )
         });
         assert!(stroke.is_err(), "線寬 {bad}");
     }

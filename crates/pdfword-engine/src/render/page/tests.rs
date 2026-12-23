@@ -57,11 +57,11 @@ fn document(content: &str, side: f64, objects: &[Vec<u8>]) -> Vec<u8> {
         out.extend(body);
         out.extend(b"\nendobj\n");
     }
-    let (xref, size) = (out.len(), bodies.len() + 1);
+    let (xref, count) = (out.len(), bodies.len() + 1);
     out.extend(
         format!(
-            "xref\n0 {size}\n0000000000 65535 f \n{entries}trailer\n\
-             << /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+            "xref\n0 {count}\n0000000000 65535 f \n{entries}trailer\n\
+             << /Size {count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
         )
         .bytes(),
     );
@@ -147,7 +147,7 @@ fn fills_holes_and_clips() {
 }
 
 #[test]
-fn strokes_keep_supported_shapes_and_refuse_the_rest() {
+fn strokes_cover_lines_and_frames() {
     let line = draw("2 w 2 8 m 14 8 l S");
     assert_eq!([6, 7, 8, 9].map(|y| at(&line, 8, y)[3]), [0, 255, 255, 0]);
     assert_eq!([1, 2].map(|x| at(&line, x, 8)[3]), [0, 255]);
@@ -159,20 +159,64 @@ fn strokes_keep_supported_shapes_and_refuse_the_rest() {
     let round = draw("2 w 1 j 3 3 10 10 re S");
     // 單位圓的四分之一是 0.7854。
     assert_eq!(at(&round, 2, 2)[3], 200);
+    // 前一個事件已畫出，整頁仍須捨棄並指出失敗的事件。
+    let page = drawn(
+        "0 0 4 4 re f 2 8 m 14 8 l S",
+        16,
+        PRODUCT,
+        &AtomicBool::new(false),
+        |scene| {
+            if let Some(Event::Path(path)) = scene.events.last_mut() {
+                path.line_cap = 3;
+            }
+        },
+    );
+    assert_eq!(page, Err((Error::Unsupported, Some(1))));
+}
+
+#[test]
+fn hairlines_stay_one_pixel_wide() {
+    // 頁面放大四倍，線寬零仍是一像素，並且不隨座標系變形。
     for content in [
-        "[2] 0 d 2 8 m 14 8 l S",
-        "1 J 2 8 m 14 8 l S",
-        "0 w 2 8 m 14 8 l S",
-        "2 8 m 8 8 l 14 9 l S",
-        "2 2 m 4 9 9 4 9 9 c S",
-        "BT /F 160 Tf 1 Tr <0001> Tj ET",
-        "BT /F 160 Tf 2 Tr 1 j <0001> Tj ET",
-        "BT /F 160 Tf 2 Tr [1] 0 d <0001> Tj ET",
-        "q 9 0 0 9 1 1 cm BI /W 1 /H 1 /BPC 8 /CS /G ID W EI Q",
+        "0 w 0 8.125 m 16 8.125 l S",
+        "q 1 0 0 9 0 0 cm 0 w 0 .9028 m 16 .9028 l S Q",
     ] {
-        // 前一個事件已畫出，整頁仍須捨棄並指出失敗的事件。
-        let page = draw(&format!("0 0 4 4 re f {content}"));
-        assert_eq!(page, Err((Error::Unsupported, Some(1))), "{content}");
+        let page = drawn(content, 64, PRODUCT, &AtomicBool::new(false), |_| {}).expect("頁面");
+        let ink: u32 = (0..64).map(|y| u32::from(page[y * 64 + 30][3])).sum();
+        assert!(ink.abs_diff(255) <= 1, "{content}：{ink}");
+    }
+    // 虛線間隔仍以使用者空間計算：2 pt 為 8 像素。
+    let page = drawn(
+        "0 w [2] 0 d 0 8.125 m 16 8.125 l S",
+        64,
+        PRODUCT,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .expect("頁面");
+    let ink = |x: usize| (0..64).any(|y| page[y * 64 + x][3] > 200);
+    assert_eq!([1, 7, 8, 15, 16].map(ink), [true, true, false, false, true]);
+}
+
+#[test]
+fn text_modes_stroke_fill_and_clip() {
+    let glyph =
+        |mode: u8| format!("1 0 0 rg 0 0 1 RG 2 w BT /F 120 Tf {mode} Tr 2 2 Td <0001> Tj ET");
+    let page = |mode| draw(&glyph(mode)).expect("頁面");
+    let (fill, stroke, both) = (page(0), page(1), page(2));
+    assert!(!stroke.contains(&[255, 0, 0, 255]) && stroke.contains(&[0, 0, 255, 255]));
+    assert_ne!(stroke, both);
+    // 模式 4 至 6 的墨色與 0 至 2 相同，另外裁切後面的內容。
+    for (mode, expected) in [(4, &fill), (5, &stroke), (6, &both)] {
+        assert_eq!(&page(mode), expected);
+        let clipped = draw(&format!("{} 0 1 0 rg 0 0 16 16 re f", glyph(mode))).expect("頁面");
+        for ((after, before), fill) in clipped.iter().zip(expected).zip(&fill) {
+            match fill[3] {
+                0 => assert_eq!(after, before, "裁切之外不變"),
+                255 => assert_eq!(after, &[0, 255, 0, 255], "裁切之內全部蓋過"),
+                _ => {}
+            }
+        }
     }
 }
 
