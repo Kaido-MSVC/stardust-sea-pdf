@@ -4,6 +4,7 @@
 pub mod convert;
 pub mod extract;
 pub mod fonts;
+pub mod jpg;
 pub mod layout;
 pub mod model;
 pub mod output;

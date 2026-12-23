@@ -19,6 +19,7 @@ pdfword-engine = { path = "crates/pdfword-engine" }
 quick-xml = "=0.41.0"
 flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 rawzip = "=0.5.3"
+jpeg-encoder = { version = "=0.6.1", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

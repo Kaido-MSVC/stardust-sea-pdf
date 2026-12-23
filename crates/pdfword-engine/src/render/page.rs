@@ -65,6 +65,16 @@ pub(crate) struct Canvas {
 }
 
 impl Canvas {
+    /// 第 `y` 列疊在白底上的 RGB。像素已預乘 alpha，因此只需補上缺少的白色。
+    pub(crate) fn over_white(&self, y: usize) -> Option<impl Iterator<Item = [u8; 3]> + '_> {
+        let start = y.checked_mul(self.width)?;
+        let row = self.pixels.get(start..start.checked_add(self.width)?)?;
+        Some(row.iter().map(|&[r, g, b, a]| {
+            let white = 255 - a;
+            [r, g, b].map(|level| level.saturating_add(white))
+        }))
+    }
+
     /// 由上而下逐列交付直通 alpha 的 RGBA8。
     pub(crate) fn rows(
         self,

@@ -214,6 +214,11 @@ impl Image {
         self.canvas.work
     }
 
+    /// 第 `y` 列疊在白底上的 RGB，由上往下編號。超出範圍時為 `None`。
+    pub fn over_white(&self, y: usize) -> Option<impl Iterator<Item = [u8; 3]> + '_> {
+        self.canvas.over_white(y)
+    }
+
     /// 由上而下逐列交付直通 alpha 的 RGBA8。
     ///
     /// # Errors

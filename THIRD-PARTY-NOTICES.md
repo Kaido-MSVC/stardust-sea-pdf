@@ -6,6 +6,9 @@ The PDF reader also uses skrifa for embedded font outlines. read-fonts is used
 through skrifa's raw interface. The PDF reader uses jpeg-decoder 0.3.2
 with local changes documented in ADR-003 and ADR-004. The upstream
 license files are retained under vendor/jpeg-decoder and the MIT option applies.
+The application uses jpeg-encoder 0.6.1 for JPG output, licensed under
+(MIT OR Apache-2.0) AND IJG. The MIT option applies together with the IJG notice below.
+This software is based in part on the work of the Independent JPEG Group.
 The versions below are locked for the Windows x64 MSVC workspace. The
 copyright notices come from the licenses shipped with those crate versions.
 
@@ -14,6 +17,9 @@ copyright notices come from the licenses shipped with those crate versions.
 ```text
 jpeg-decoder 0.3.2
 Copyright (c) 2016 The jpeg-decoder Developers
+
+jpeg-encoder 0.6.1 (MIT option)
+Copyright (c) 2021 Volker Ströbel <volkerstroebel@mysurdity.de>
 
 flate2 1.1.10
 Copyright (c) 2014-2026 Alex Crichton
@@ -70,6 +76,67 @@ EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+## IJG
+
+This applies to the forward DCT in jpeg-encoder 0.6.1, which was ported from mozjpeg
+to Rust. The notice is reproduced from that source file.
+
+~~~text
+Ported from mozjpeg to rust
+
+This file was part of the Independent JPEG Group's software:
+Copyright (C) 1991-1996, Thomas G. Lane.
+libjpeg-turbo Modifications:
+Copyright (C) 2015, 2020, D. R. Commander.
+
+Conditions of distribution and use:
+In plain English:
+
+1. We don't promise that this software works.  (But if you find any bugs,
+   please let us know!)
+2. You can use this software for whatever you want.  You don't have to pay us.
+3. You may not pretend that you wrote this software.  If you use it in a
+   program, you must acknowledge somewhere in your documentation that
+   you've used the IJG code.
+
+In legalese:
+
+The authors make NO WARRANTY or representation, either express or implied,
+with respect to this software, its quality, accuracy, merchantability, or
+fitness for a particular purpose.  This software is provided "AS IS", and you,
+its user, assume the entire risk as to its quality and accuracy.
+
+This software is copyright (C) 1991-2020, Thomas G. Lane, Guido Vollbeding.
+All Rights Reserved except as specified below.
+
+Permission is hereby granted to use, copy, modify, and distribute this
+software (or portions thereof) for any purpose, without fee, subject to these
+conditions:
+(1) If any part of the source code for this software is distributed, then this
+README file must be included, with this copyright and no-warranty notice
+unaltered; and any additions, deletions, or changes to the original files
+must be clearly indicated in accompanying documentation.
+(2) If only executable code is distributed, then the accompanying
+documentation must state that "this software is based in part on the work of
+the Independent JPEG Group".
+(3) Permission for use of this software is granted only if the user accepts
+full responsibility for any undesirable consequences; the authors accept
+NO LIABILITY for damages of any kind.
+
+These conditions apply to any software derived from or based on the IJG code,
+not just to the unmodified library.  If you use our work, you ought to
+acknowledge us.
+
+Permission is NOT granted for the use of any IJG author's name or company name
+in advertising or publicity relating to this software or products derived from
+it.  This software may be referred to only as "the Independent JPEG Group's
+software".
+
+We specifically permit and encourage the use of this software as the basis of
+commercial products, provided that all warranty or liability claims are
+assumed by the product vendor.
+~~~
 
 ## 0BSD
 

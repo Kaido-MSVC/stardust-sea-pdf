@@ -1,9 +1,9 @@
 """逐頁渲染的時間與峰值工作集量測（Windows）。
 
-用法：py -3 run.py <pdfword-cli.exe> <PDF 資料夾> <輸出資料夾> [輪數=3] [DPI=144,200,300]
+用法：py -3 run.py <pdfword-cli.exe> <PDF 資料夾> <輸出資料夾> [輪數=3] [DPI=144,200,300] [jpg]
 
 每份 PDF 各跑一個程序。圖片寫入 <輸出資料夾>/<DPI>/<輪>/<檔案索引>/page-*.png，
-統計寫入 <輸出資料夾>/<DPI>.json。檔案只以排序後的索引代稱，不記錄檔名。
+統計寫入 <輸出資料夾>/<DPI>.json。最後加上 jpg 時改量 --jpg 的預設品質。檔案只以排序後的索引代稱，不記錄檔名。
 """
 
 import ctypes
@@ -45,7 +45,7 @@ def run(command):
     return spent, info.peak, log.decode("utf8", "replace")
 
 
-def measure(exe, files, out, rounds, dpi):
+def measure(exe, files, out, rounds, dpi, command):
     shutil.rmtree(out / dpi, ignore_errors=True)
     rows, pages, failed = [], {}, {}
     for turn in range(rounds):
@@ -53,7 +53,7 @@ def measure(exe, files, out, rounds, dpi):
             folder = out / dpi / str(turn) / str(index)
             folder.mkdir(parents=True)
             spent, peak, log = run(
-                [exe, "--render-candidate", str(path), str(folder), "--dpi", dpi]
+                [exe, command, str(path), str(folder), "--dpi", dpi]
             )
             found = [(int(n), int(w), *map(float, t)) for n, w, *t in PAGE.findall(log)]
             rows.append({"round": turn, "file": index, "s": spent, "peak": peak, "pages": found})
@@ -86,8 +86,9 @@ def main():
     exe = str(Path(exe).resolve())
     rounds = int(rest[0]) if rest else 3
     files = sorted(p for p in Path(source).iterdir() if p.suffix.lower() == ".pdf")
+    command = "--jpg" if rest[2:] == ["jpg"] else "--render-candidate"
     for dpi in (rest[1] if len(rest) > 1 else "144,200,300").split(","):
-        measure(exe, files, Path(out), rounds, dpi)
+        measure(exe, files, Path(out), rounds, dpi, command)
 
 
 main()

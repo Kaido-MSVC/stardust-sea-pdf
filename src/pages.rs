@@ -1,14 +1,16 @@
-//! 明確選用的頁面圖片輸出，使用候選渲染流程。
+//! 頁面圖片輸出，使用候選渲染流程。JPG 是產品輸出，PNG 供驗收。
 
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use pdfword_engine::candidate::{Dpi, Page};
+use pdfword_engine::candidate::{Dpi, Image, Page};
 use pdfword_engine::document::PdfDocument;
 use pdfword_engine::{Error, Limits};
 
+use crate::jpg::{self, Quality};
 use crate::output;
 use crate::png::Encoder;
 
@@ -17,6 +19,18 @@ use crate::png::Encoder;
 pub struct Outcome {
     pub pages: usize,
     pub failed: usize,
+}
+
+/// 一頁無法寫出時的處理方式。
+enum Stop {
+    /// 只放棄這一頁。
+    Page(String),
+    /// 停止處理其餘頁面。
+    All(String),
+}
+
+fn unwritable(error: &io::Error) -> String {
+    format!("無法寫入（{}）", error.kind())
 }
 
 /// 將每頁寫成 `page-0001.png` 等檔案，並逐頁回報結果與耗時。
@@ -31,9 +45,82 @@ pub fn render(
     folder: &Path,
     dpi: Dpi,
     cancel: &AtomicBool,
-    mut report: impl Write,
+    report: impl Write,
 ) -> Result<Outcome, String> {
-    let write = |e: io::Error| format!("無法寫入（{}）", e.kind());
+    each(bytes, folder, dpi, cancel, report, |image, number, _| {
+        let write = |e: io::Error| Stop::All(unwritable(&e));
+        let mut encoder = Encoder::new(image.size()).map_err(write)?;
+        let mut failure = None;
+        image
+            .rows(cancel, |row| {
+                encoder.row(row).map_err(|e| {
+                    failure = Some(e);
+                    Error::Render
+                })
+            })
+            .map_err(|code| {
+                failure
+                    .take()
+                    .map_or_else(|| Stop::All(format!("輸出失敗（{code:?}）")), write)
+            })?;
+        let target = folder.join(format!("page-{number:04}.png"));
+        output::commit(&target, cancel, |file| encoder.finish(file)).map_err(write)
+    })
+}
+
+/// 將每頁寫成「`stem`-頁碼.jpg」，並逐頁回報結果與耗時。
+///
+/// 頁碼至少三位數，依總頁數補零。無法渲染、目標已存在或寫入失敗的頁面只回報頁碼與原因，
+/// 其餘頁面照常處理。
+///
+/// # Errors
+///
+/// 文件無法開啟、取消，或無法回報。單頁失敗計入 [`Outcome::failed`]。
+pub fn export(
+    bytes: &[u8],
+    folder: &Path,
+    stem: &OsStr,
+    (dpi, quality): (Dpi, Quality),
+    cancel: &AtomicBool,
+    report: impl Write,
+) -> Result<Outcome, String> {
+    each(
+        bytes,
+        folder,
+        dpi,
+        cancel,
+        report,
+        |image, number, total| {
+            output::commit(&folder.join(name(stem, number, total)), cancel, |file| {
+                jpg::write(&image, dpi, quality, cancel, file)
+            })
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::Interrupted => Stop::All("已取消".into()),
+                io::ErrorKind::AlreadyExists => Stop::Page("檔案已存在，未覆寫".into()),
+                _ => Stop::Page(unwritable(&error)),
+            })
+        },
+    )
+}
+
+/// 「檔名-頁碼.jpg」。頁碼至少三位數，依總頁數補零。
+fn name(stem: &OsStr, number: usize, total: usize) -> OsString {
+    let digits = total.to_string().len().max(3);
+    let mut name = stem.to_owned();
+    name.push(format!("-{number:0digits$}.jpg"));
+    name
+}
+
+/// 依序解析並渲染每一頁，交給 `save` 寫出。`save` 另收到頁碼與總頁數。
+fn each(
+    bytes: &[u8],
+    folder: &Path,
+    dpi: Dpi,
+    cancel: &AtomicBool,
+    mut report: impl Write,
+    mut save: impl FnMut(Image, usize, usize) -> Result<(), Stop>,
+) -> Result<Outcome, String> {
+    let write = |e: io::Error| unwritable(&e);
     if !folder.is_dir() {
         return Err("輸出資料夾不存在".into());
     }
@@ -61,22 +148,15 @@ pub fn render(
         };
         let start = Instant::now();
         let ([width, height], blanks, work) = (image.size(), image.substitutions(), image.work());
-        let mut encoder = Encoder::new([width, height]).map_err(write)?;
-        let mut failure = None;
-        image
-            .rows(cancel, |row| {
-                encoder.row(row).map_err(|e| {
-                    failure = Some(e);
-                    Error::Render
-                })
-            })
-            .map_err(|code| {
-                failure
-                    .take()
-                    .map_or_else(|| format!("輸出失敗（{code:?}）"), write)
-            })?;
-        let target = folder.join(format!("page-{number:04}.png"));
-        output::commit(&target, cancel, |file| encoder.finish(file)).map_err(write)?;
+        match save(image, number, outcome.pages) {
+            Ok(()) => {}
+            Err(Stop::All(reason)) => return Err(reason),
+            Err(Stop::Page(reason)) => {
+                outcome.failed += 1;
+                writeln!(report, "第 {number} 頁未輸出：{reason}").map_err(write)?;
+                continue;
+            }
+        }
         writeln!(
             report,
             "第 {number} 頁 {width}×{height}，替代空白 {blanks}，工作量 {work}，\
@@ -91,54 +171,4 @@ pub fn render(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    struct Folder(std::path::PathBuf);
-    impl Folder {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("pdfword-{name}-{}", std::process::id()));
-            fs::create_dir(&path).expect("測試資料夾");
-            Self(path)
-        }
-    }
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    const TEXT: &[u8] =
-        include_bytes!("../crates/pdfword-engine/tests/fixtures/p3-font/vertical.pdf");
-
-    #[test]
-    fn pages_are_written_once_and_never_overwritten() {
-        let folder = Folder::new("pages");
-        let cancel = AtomicBool::new(false);
-        let mut log = Vec::new();
-        let outcome = render(TEXT, &folder.0, Dpi::D144, &cancel, &mut log).expect("輸出");
-        assert_eq!(
-            (outcome.pages, outcome.failed),
-            (1, 0),
-            "{}",
-            String::from_utf8_lossy(&log)
-        );
-        let target = folder.0.join("page-0001.png");
-        let first = fs::read(&target).expect("PNG");
-        assert!(first.starts_with(b"\x89PNG"));
-        assert!(render(TEXT, &folder.0, Dpi::D144, &cancel, &mut log).is_err());
-        assert_eq!(fs::read(&target).expect("PNG"), first);
-        assert_eq!(fs::read_dir(&folder.0).expect("資料夾").count(), 1);
-    }
-
-    #[test]
-    fn cancellation_and_missing_folders_write_nothing() {
-        let folder = Folder::new("cancelled");
-        let cancel = AtomicBool::new(true);
-        assert!(render(TEXT, &folder.0, Dpi::D144, &cancel, Vec::new()).is_err());
-        assert_eq!(fs::read_dir(&folder.0).expect("資料夾").count(), 0);
-        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-        assert!(render(TEXT, &folder.0.join("none"), Dpi::D144, &cancel, Vec::new()).is_err());
-    }
-}
+mod tests;

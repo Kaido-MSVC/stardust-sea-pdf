@@ -9,26 +9,54 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
+use pdfword::jpg::Quality;
+use pdfword::pages::{self, Outcome};
 use pdfword_engine::candidate::Dpi;
 use pdfword_engine::document::PdfDocument;
 use pdfword_engine::{Limits, MAX_INPUT_BYTES};
 
-const USAGE: &str = "用法：pdfword-cli --inspect <PDF 路徑>\n      pdfword-cli --convert <PDF 路徑> <DOCX 路徑>\n      pdfword-cli --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300]（驗收用，逐頁輸出 PNG，預設 144）";
+const USAGE: &str = "用法：pdfword-cli --inspect <PDF 路徑>\n      pdfword-cli --convert <PDF 路徑> <DOCX 路徑>\n      pdfword-cli --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300]（驗收用，逐頁輸出 PNG，預設 144）\n      pdfword-cli --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100]（逐頁輸出 JPG，預設 144 DPI、品質 90）";
 
-/// 解析輸出資料夾之後的參數。沒有參數時採用預設值，無法辨識時為 `None`。
-fn resolution(rest: &[OsString]) -> Option<Dpi> {
-    match rest {
-        [] => Some(Dpi::default()),
-        [name, value] if name == "--dpi" => Dpi::ALL
-            .into_iter()
-            .find(|dpi| *value == *dpi.value().to_string()),
-        _ => None,
+/// 輸出資料夾之後的參數。
+#[derive(Debug, PartialEq, Eq)]
+struct Options {
+    dpi: Dpi,
+    quality: Option<Quality>,
+}
+
+/// 沒有指定的參數為 `None` 或預設值。重複、缺值或無法辨識時整體為 `None`。
+fn options(rest: &[OsString]) -> Option<Options> {
+    let (mut dpi, mut quality) = (None, None);
+    for pair in rest.chunks(2) {
+        let [name, value] = pair else {
+            return None;
+        };
+        if name == "--dpi" && dpi.is_none() {
+            let found = Dpi::ALL
+                .into_iter()
+                .find(|dpi| *value == *dpi.value().to_string());
+            dpi = Some(found?);
+        } else if name == "--quality" && quality.is_none() {
+            let number = value.to_str()?;
+            let parsed: u8 = number.parse().ok()?;
+            // 只接受一般寫法，例如不接受 `+90` 與 `090`。
+            if number != parsed.to_string() {
+                return None;
+            }
+            quality = Some(Quality::new(parsed)?);
+        } else {
+            return None;
+        }
     }
+    Some(Options {
+        dpi: dpi.unwrap_or_default(),
+        quality,
+    })
 }
 
 /// 任何一頁未能輸出都以失敗結束。
-fn render_pages(input: &[u8], folder: &Path, dpi: Dpi, cancel: &AtomicBool) -> ExitCode {
-    match pdfword::pages::render(input, folder, dpi, cancel, io::stdout().lock()) {
+fn finish(result: Result<Outcome, String>) -> ExitCode {
+    match result {
         Ok(outcome) if outcome.failed == 0 => ExitCode::SUCCESS,
         Ok(outcome) => {
             eprintln!("{} 頁中有 {} 頁未輸出", outcome.pages, outcome.failed);
@@ -49,10 +77,12 @@ fn main() -> ExitCode {
     };
     let rest: Vec<_> = args.collect();
     let render = command == "--render-candidate" && output.is_some();
-    let dpi = resolution(&rest);
+    let export = command == "--jpg" && output.is_some();
+    let options = options(&rest);
     if !((command == "--inspect" && output.is_none())
         || (command == "--convert" && output.is_some() && rest.is_empty())
-        || (render && dpi.is_some()))
+        || (render && options.as_ref().is_some_and(|o| o.quality.is_none()))
+        || (export && options.is_some()))
     {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -60,7 +90,7 @@ fn main() -> ExitCode {
 
     let mut input = Vec::new();
     let read_limit = u64::try_from(MAX_INPUT_BYTES + 1).expect("128 MiB 加一可表示為 u64");
-    if let Err(error) = File::open(path).and_then(|file| {
+    if let Err(error) = File::open(&path).and_then(|file| {
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "需要一般檔案"));
         }
@@ -72,9 +102,16 @@ fn main() -> ExitCode {
 
     let cancel = AtomicBool::new(false);
     if let Some(output) = output {
-        if command == "--render-candidate" {
-            let dpi = dpi.unwrap_or_default();
-            return render_pages(&input, Path::new(&output), dpi, &cancel);
+        let folder = Path::new(&output);
+        if let Some(Options { dpi, quality }) = options.filter(|_| render || export) {
+            let report = io::stdout().lock();
+            return finish(if render {
+                pages::render(&input, folder, dpi, &cancel, report)
+            } else {
+                let stem = Path::new(&path).file_stem().unwrap_or_default();
+                let style = (dpi, quality.unwrap_or_default());
+                pages::export(&input, folder, stem, style, &cancel, report)
+            });
         }
         let result = pdfword::convert::prepare(&input, &cancel).and_then(|(pages, size)| {
             pdfword::output::commit_docx(Path::new(&output), &pages, size, &cancel)
@@ -118,20 +155,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolution_accepts_only_listed_values() {
+    fn options_accept_only_listed_values() {
         let parse = |rest: &[&str]| {
             let rest: Vec<_> = rest.iter().map(OsString::from).collect();
-            resolution(&rest)
+            options(&rest).map(|o| (o.dpi, o.quality))
         };
-        assert_eq!(parse(&[]), Some(Dpi::D144));
-        assert_eq!(parse(&["--dpi", "200"]), Some(Dpi::D200));
-        assert_eq!(parse(&["--dpi", "300"]), Some(Dpi::D300));
+        let quality = |value| Quality::new(value);
+        assert_eq!(parse(&[]), Some((Dpi::D144, None)));
+        assert_eq!(parse(&["--dpi", "200"]), Some((Dpi::D200, None)));
+        assert_eq!(parse(&["--dpi", "300"]), Some((Dpi::D300, None)));
+        assert_eq!(parse(&["--quality", "1"]), Some((Dpi::D144, quality(1))));
+        assert_eq!(
+            parse(&["--quality", "100", "--dpi", "300"]),
+            Some((Dpi::D300, quality(100)))
+        );
         for bad in [
             &["--dpi"][..],
             &["--dpi", "96"],
             &["--dpi", "0144"],
             &["200"],
             &["--dpi", "200", "x"],
+            &["--dpi", "200", "--dpi", "200"],
+            &["--quality"],
+            &["--quality", "0"],
+            &["--quality", "101"],
+            &["--quality", "090"],
+            &["--quality", "+90"],
+            &["--quality", "高"],
+            &["--quality", "90", "--quality", "90"],
         ] {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
