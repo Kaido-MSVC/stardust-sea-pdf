@@ -5,23 +5,39 @@ use crate::Limits as Parsing;
 use crate::content::BlendMode;
 use crate::document::PdfDocument;
 
+mod lines;
+
 const FONT: &[u8] = include_bytes!("../../../tests/fixtures/p3-font/test.ttf");
 
-/// 16×16 pt 的單頁文件，字型為 `/F`，字碼 1 是三角形，透明度狀態為 `/H` 與 `/M`。
+/// 16×16 pt 的單頁文件。
 fn pdf(content: &str) -> Vec<u8> {
-    let stream = |data: &[u8]| {
-        let head = format!("<< /Length {} >>\nstream\n", data.len());
-        [head.as_bytes(), data, b"\nendstream"].concat()
-    };
+    document(content, 16., &[])
+}
+
+fn stream(entries: &str, data: &[u8]) -> Vec<u8> {
+    let head = format!("<< {entries} /Length {} >>\nstream\n", data.len());
+    [head.as_bytes(), data, b"\nendstream"].concat()
+}
+
+/// 正方形單頁文件，字型為 `/F`，字碼 1 是三角形，透明度狀態為 `/H` 與 `/M`。
+///
+/// `objects` 由物件 8 起編號，依序命名為 `/X0`、`/X1`。
+fn document(content: &str, side: f64, objects: &[Vec<u8>]) -> Vec<u8> {
     let plain = |text: &str| text.as_bytes().to_vec();
-    let bodies = [
+    let mut names = String::new();
+    for index in 0..objects.len() {
+        write!(names, "/X{index} {} 0 R ", index + 8).expect("寫入字串");
+    }
+    let mut bodies = vec![
         plain("<< /Type /Catalog /Pages 2 0 R >>"),
         plain("<< /Type /Pages /Count 1 /Kids [3 0 R] >>"),
-        plain(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 16 16] /Contents 4 0 R /Resources << \
-             /Font << /F 5 0 R >> /ExtGState << /H << /ca .5 /CA .5 >> /M << /BM /Multiply >> >> >> >>",
-        ),
-        stream(content.as_bytes()),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {side} {side}] /Contents 4 0 R \
+             /Resources << /Font << /F 5 0 R >> /XObject << {names}>> /ExtGState << \
+             /H << /ca .5 /CA .5 >> /M << /BM /Multiply >> >> >> >>"
+        )
+        .into_bytes(),
+        stream("", content.as_bytes()),
         plain(
             "<< /Type /Font /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H \
              /DescendantFonts [6 0 R] >>",
@@ -30,8 +46,9 @@ fn pdf(content: &str) -> Vec<u8> {
             "<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor \
              << /FontFile2 7 0 R >> >>",
         ),
-        stream(FONT),
+        stream("", FONT),
     ];
+    bodies.extend_from_slice(objects);
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut entries = String::new();
     for (index, body) in bodies.iter().enumerate() {
@@ -40,11 +57,11 @@ fn pdf(content: &str) -> Vec<u8> {
         out.extend(body);
         out.extend(b"\nendobj\n");
     }
-    let xref = out.len();
+    let (xref, size) = (out.len(), bodies.len() + 1);
     out.extend(
         format!(
-            "xref\n0 8\n0000000000 65535 f \n{entries}trailer\n<< /Size 8 /Root 1 0 R >>\n\
-             startxref\n{xref}\n%%EOF\n"
+            "xref\n0 {size}\n0000000000 65535 f \n{entries}trailer\n\
+             << /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
         )
         .bytes(),
     );
@@ -53,7 +70,6 @@ fn pdf(content: &str) -> Vec<u8> {
 
 type Output = std::result::Result<Vec<[u8; 4]>, (Error, Option<usize>)>;
 
-#[expect(clippy::panic_in_result_fn, reason = "測試輔助函式順帶檢查資源歸還")]
 /// 渲染後確認暫存全數歸還。`edit` 可在渲染前改動 Scene。
 fn drawn(
     content: &str,
@@ -62,9 +78,20 @@ fn drawn(
     cancel: &AtomicBool,
     edit: impl FnOnce(&mut Scene),
 ) -> Output {
-    let bytes = pdf(content);
+    opened(&pdf(content), side, limits, cancel, edit)
+}
+
+#[expect(clippy::panic_in_result_fn, reason = "測試輔助函式順帶檢查資源歸還")]
+/// 渲染整份文件的第一頁，`side` 為輸出邊長。
+fn opened(
+    bytes: &[u8],
+    side: usize,
+    limits: Limits,
+    cancel: &AtomicBool,
+    edit: impl FnOnce(&mut Scene),
+) -> Output {
     let ready = AtomicBool::new(false);
-    let mut doc = PdfDocument::open(&bytes, Parsing::default(), &ready).expect("PDF");
+    let mut doc = PdfDocument::open(bytes, Parsing::default(), &ready).expect("PDF");
     let mut scene = doc.read_scene(0).expect("Scene");
     edit(&mut scene);
     let pool = doc.pool();
