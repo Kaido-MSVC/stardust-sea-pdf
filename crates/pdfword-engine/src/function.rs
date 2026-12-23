@@ -133,6 +133,29 @@ impl Function {
         Self::nested(resolver, value, 0, &mut MAX_PARTS.clone())
     }
 
+    /// 單一函式，或各提供一個輸出的函式陣列。
+    pub(crate) fn parse_set(resolver: &mut Resolver<'_>, value: &Value) -> Result<Vec<Self>> {
+        let array = match value {
+            Value::Ref(id) => {
+                let object = resolver.dereference(*id)?;
+                (!object.has_stream()).then_some(object.value)
+            }
+            _ => None,
+        };
+        let Value::Array(items) = array.as_deref().unwrap_or(value) else {
+            return Ok(vec![Self::parse(resolver, value)?]);
+        };
+        if items.is_empty() || items.len() > MAX_COMPONENTS {
+            return Err(Error::Malformed);
+        }
+        let mut parts = MAX_PARTS;
+        let mut set = Vec::new();
+        for item in items {
+            push(&mut set, Self::nested(resolver, item, 0, &mut parts)?)?;
+        }
+        Ok(set)
+    }
+
     fn nested(
         resolver: &mut Resolver<'_>,
         value: &Value,

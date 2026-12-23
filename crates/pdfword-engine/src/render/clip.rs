@@ -1021,6 +1021,7 @@ fn mask_with<T>(
     for &id in chain[..len].iter().rev() {
         build.tick()?;
         match &scene.clips[id].shape {
+            ClipShape::Stroke(_) | ClipShape::Mask(_) => return Err(Error::Unsupported),
             ClipShape::Path(path) => {
                 let mut data = Contours::new(pool, path.fill_rule);
                 let source = source.map(|source| (source, scene, Owner::Clip(id)));

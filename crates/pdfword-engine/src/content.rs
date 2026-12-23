@@ -10,8 +10,14 @@ use crate::font::{Font, with_value};
 use crate::render::numeric::{Id, State, Trace};
 use crate::syntax::number::Number;
 use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, cancelled, push, required};
+use crate::syntax::resolver::Object;
 use crate::syntax::resolver::{Resolver, printable};
 use crate::{Cluster, Error, Geometry, Limits, Mapping, Result, Source};
+
+mod pattern;
+
+pub use pattern::{Gradient, Group, Outline, Shade, Shading, SoftMask, StrokeClip, Tile};
+use pattern::{MaskRequest, Painting, Pattern};
 
 /// 以 PDF 欄向量慣例表示的仿射矩陣。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -104,6 +110,20 @@ pub enum BlendMode {
     #[default]
     Normal,
     Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 }
 
 /// 共用且由文件預算管理的虛線間隔。
@@ -270,6 +290,14 @@ pub enum Event {
     TextClip(Rc<TextClip>),
     /// 來源頁面中的圖片放置。
     Image(crate::image::Placement),
+    /// 以漸層塗滿裁切範圍。
+    Shade(Shade),
+    /// 以重複圖樣塗滿裁切範圍。
+    Tile(Tile),
+    /// 透明群組的開頭，內容緊接在後。
+    Group(Group),
+    /// 圖樣或軟遮罩的內容，只供其他事件引用。值是內容之後第一個事件的索引。
+    Hidden(usize),
 }
 
 /// 文字物件結束時套用的裁切輪廓索引。
@@ -288,6 +316,10 @@ impl TextClip {
 pub enum ClipShape {
     Path(ClipPath),
     Text(Rc<TextClip>),
+    /// 描邊的範圍。
+    Stroke(StrokeClip),
+    /// [`Scene::masks`] 的索引。
+    Mask(usize),
 }
 
 /// 路徑裁切保留原始曲線、子路徑和繞行規則。
@@ -317,6 +349,7 @@ pub struct Scene {
     pub geometry: Geometry,
     pub events: Vec<Event>,
     pub clips: Vec<ClipNode>,
+    pub masks: Vec<SoftMask>,
     /// 缺少輪廓的字型說明，供錯誤訊息使用，列出的種類有上限。
     pub missing: Vec<String>,
 }
@@ -407,10 +440,14 @@ struct Graphics {
     /// `d1` 字形的顏色由外部決定，內部的顏色運算子不生效。
     uncolored: bool,
     transform: Matrix,
+    /// 目前內容串流的初始座標系，圖樣矩陣以此為準。
+    base: Matrix,
     fill: [f64; 3],
     stroke: [f64; 3],
     fill_space: CurrentSpace,
     stroke_space: CurrentSpace,
+    fill_pattern: Option<Pattern>,
+    stroke_pattern: Option<Pattern>,
     width: f64,
     cap: u8,
     join: u8,
@@ -421,6 +458,8 @@ struct Graphics {
     text: TextStyle,
     clip: Option<[f64; 4]>,
     clip_id: Option<usize>,
+    /// 軟遮罩，為 [`Scene::masks`] 的索引。
+    mask: Option<usize>,
     fill_alpha: f64,
     stroke_alpha: f64,
     exact: State,
@@ -432,10 +471,13 @@ impl Default for Graphics {
             glyph_path: false,
             uncolored: false,
             transform: Matrix::IDENTITY,
+            base: Matrix::IDENTITY,
             fill: [0.; 3],
             stroke: [0.; 3],
             fill_space: CurrentSpace::Device(Space::Gray),
             stroke_space: CurrentSpace::Device(Space::Gray),
+            fill_pattern: None,
+            stroke_pattern: None,
             width: 1.,
             cap: 0,
             join: 0,
@@ -446,6 +488,7 @@ impl Default for Graphics {
             text: TextStyle::default(),
             clip: None,
             clip_id: None,
+            mask: None,
             fill_alpha: 1.,
             stroke_alpha: 1.,
             exact: State::default(),
@@ -619,6 +662,8 @@ pub(crate) struct Interpreter<'r, 'pdf> {
     page: u32,
     events: Vec<Event>,
     clips: Vec<ClipNode>,
+    masks: Vec<SoftMask>,
+    painting: Painting,
     missing: Vec<String>,
     fonts: HashMap<ObjectRef, Rc<Font>>,
     images: HashMap<crate::image::CacheKey, Rc<crate::image::ImageAsset>>,
@@ -639,6 +684,14 @@ pub(crate) struct Interpreter<'r, 'pdf> {
 /// 一頁色彩換算的步數上限。主要限制反覆執行的分色函式。
 const MAX_TINT_WORK: usize = 1 << 28;
 
+fn pay(total: &mut usize, work: usize) -> Result<()> {
+    *total = total.saturating_add(work);
+    if *total > MAX_TINT_WORK {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
 type Spans = [(usize, ObjectRef)];
 
 #[derive(Clone, Copy)]
@@ -658,6 +711,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             page,
             events: Vec::new(),
             clips: Vec::new(),
+            masks: Vec::new(),
+            painting: Painting::default(),
             missing: Vec::new(),
             fonts: HashMap::new(),
             images: HashMap::new(),
@@ -708,6 +763,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             geometry,
             events: std::mem::take(&mut self.events),
             clips: std::mem::take(&mut self.clips),
+            masks: std::mem::take(&mut self.masks),
             missing: std::mem::take(&mut self.missing),
         })
     }
@@ -819,6 +875,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         if self.events.len() + self.clips.len() >= 500_000 {
             return Err(Error::Limit);
         }
+        self.tally(&event);
         self.trace.record(state, data);
         push(&mut self.events, event)
     }
@@ -851,6 +908,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 g.exact.ctm = self.trace.compose(g.exact.ctm, local);
                 Ok(())
             }
+            b"sh" => self.paint_shading(only(args)?.name()?, resources, &frame.graphics),
             b"Do" => self.xobject(resources, only(args)?.name()?, &frame.graphics, source),
             b"gs" => self.ext_state(resources, only(args)?.name()?, &mut frame.graphics),
             b"g" | b"G" | b"rg" | b"RG" | b"k" | b"K" | b"cs" | b"CS" | b"sc" | b"SC" | b"scn"
@@ -933,12 +991,13 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         if matches!(op, b"s" | b"b" | b"b*") {
             path.trace(PathSegment::Close, &[])?;
         }
-        let old_clip = (g.clip, g.clip_id);
-        let exact = g.exact;
+        let visible = op != b"n" && !path.pieces.is_empty();
+        let old = visible.then(|| g.clone());
         if let Some(rule) = path.clip {
             self.path_clip(g, &path, rule)?;
         }
-        if op != b"n" && !path.pieces.is_empty() {
+        // 繪製使用裁切生效前的狀態。
+        if let Some(g) = old {
             let stroke =
                 matches!(op, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*").then_some(g.stroke);
             let fill = (!matches!(op, b"S" | b"s")).then_some((
@@ -949,7 +1008,10 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                     FillRule::NonZero
                 },
             ));
-            let event = Event::Path(Path {
+            let clip_id = self.masked_clip(&g)?;
+            let patterned = (fill.is_some() && g.fill_pattern.is_some())
+                || (stroke.is_some() && g.stroke_pattern.is_some());
+            let event = Path {
                 source,
                 stroke_ctm: g.transform,
                 blend_mode: g.blend_mode,
@@ -963,12 +1025,16 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 miter_limit: g.miter,
                 dash: g.dash.clone(),
                 dash_phase: g.phase,
-                clip: old_clip.0,
-                clip_id: old_clip.1,
+                clip: g.clip,
+                clip_id,
                 fill_alpha: g.fill_alpha,
                 stroke_alpha: g.stroke_alpha,
-            });
-            self.event(event, exact, &path.exact)?;
+            };
+            if patterned {
+                self.patterned_path(event, &g)?;
+            } else {
+                self.event(Event::Path(event), g.exact, &path.exact)?;
+            }
         }
         Ok(())
     }
@@ -988,16 +1054,9 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         if required(dict, b"Subtype")?.name()? == b"Image" {
             return self.place_image(resources, &object, graphics, source);
         }
-        let id = object.id;
-        if self.active_forms.contains(&id) {
-            return Err(Error::Malformed);
-        }
-        if self.active_forms.len() >= self.limits.form_depth.min(32) {
-            return Err(Error::Limit);
-        }
-        if required(dict, b"Subtype")?.name()? != b"Form" || dict.contains_key(b"Group".as_slice())
-        {
-            return Err(Error::Unsupported);
+        let subtype = required(dict, b"Subtype")?.name()?;
+        if subtype != b"Form" {
+            return Err(self.resolver.unsupported_name("外部物件", subtype));
         }
         let mut graphics = graphics.clone();
         if let Some(value) = dict.get(b"Matrix".as_slice()) {
@@ -1014,7 +1073,30 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         let mut rectangle = PathBuilder::default();
         rectangle.rectangle(graphics.transform, [l, b, r - l, t - b], exact)?;
         self.path_clip(&mut graphics, &rectangle, FillRule::NonZero)?;
-        let value = dict.get(b"Resources".as_slice());
+        graphics.base = graphics.transform;
+        match dict.get(b"Group".as_slice()) {
+            Some(group) => self.group(group, &object, resources, graphics),
+            None => self.nested_stream(&object, Some(resources), graphics, StreamKind::Content),
+        }
+    }
+
+    /// 執行表單、圖樣或字形的內容串流。沒有自己的資源時使用 `fallback`。
+    fn nested_stream(
+        &mut self,
+        object: &Object<'pdf>,
+        fallback: Option<&Dict>,
+        graphics: Graphics,
+        kind: StreamKind,
+    ) -> Result<()> {
+        let id = object.id;
+        if self.active_forms.contains(&id) {
+            return Err(Error::Malformed);
+        }
+        if self.active_forms.len() >= self.limits.form_depth.min(32) {
+            return Err(Error::Limit);
+        }
+        let empty = Dict::new();
+        let value = object.value.dict()?.get(b"Resources".as_slice());
         let direct = value
             .map(|v| self.resolver.direct_value(v))
             .transpose()?
@@ -1024,18 +1106,12 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             .or(value)
             .map(Value::dict)
             .transpose()?
-            .unwrap_or(resources);
-        let data = self.resolver.decode(&object)?;
+            .or(fallback)
+            .unwrap_or(&empty);
+        let data = self.resolver.decode(object)?;
         self.invocations = self.invocations.checked_add(1).ok_or(Error::Limit)?;
         push(&mut self.active_forms, id)?;
-        let done = self.stream(
-            &data,
-            &[(0, id)],
-            local,
-            graphics,
-            self.invocations,
-            StreamKind::Content,
-        );
+        let done = self.stream(&data, &[(0, id)], local, graphics, self.invocations, kind);
         self.active_forms.pop();
         done
     }
@@ -1132,6 +1208,10 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             .and_then(|area| area.checked_add(asset.mask_pixels))
             .filter(|&area| area <= remaining)
             .ok_or(Error::Limit)?;
+        if asset.stencil && graphics.fill_pattern.is_some() {
+            return Err(self.resolver.unsupported("以圖樣填色的圖片遮罩"));
+        }
+        let clip_id = self.masked_clip(graphics)?;
         let transform = graphics.transform;
         let corners = [
             transform.point([0., 1.])?,
@@ -1146,7 +1226,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             transform,
             corners,
             clip: graphics.clip,
-            clip_id: graphics.clip_id,
+            clip_id,
             alpha: graphics.fill_alpha,
             interpolate,
             blend_mode: graphics.blend_mode,
@@ -1158,6 +1238,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
 
     fn ext_state(&mut self, resources: &Dict, name: &[u8], graphics: &mut Graphics) -> Result<()> {
         let trace = &mut self.trace;
+        // 遮罩內容的解譯需要整個直譯器，先取出字典。
+        let mut mask = None;
         resource(
             self.resolver,
             resources,
@@ -1175,8 +1257,15 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                                         blend_mode(resolver, value)
                                     })?;
                             }
-                            b"SMask" if matches!(val.name(), Ok(b"None")) => {}
-                            b"SMask" => return Err(resolver.unsupported("軟遮罩")),
+                            b"SMask" => {
+                                mask = Some(with_value(resolver, val, |resolver, value| {
+                                    if matches!(value.name(), Ok(b"None")) {
+                                        Ok(None)
+                                    } else {
+                                        MaskRequest::parse(resolver, value.dict()?).map(Some)
+                                    }
+                                })?);
+                            }
                             // 疊印、半色調與裝置校正不影響螢幕輸出的意義。
                             b"Type" | b"SA" | b"AIS" | b"TK" | b"OP" | b"op" | b"OPM" | b"SM"
                             | b"FL" | b"RI" | b"HT" | b"BG" | b"BG2" | b"UCR" | b"UCR2" => {}
@@ -1202,7 +1291,13 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                     Ok(())
                 })
             },
-        )
+        )?;
+        match mask {
+            Some(Some(request)) => graphics.mask = Some(self.soft_mask(request, graphics)?),
+            Some(None) => graphics.mask = None,
+            None => {}
+        }
+        Ok(())
     }
 }
 
@@ -1215,11 +1310,29 @@ fn blend_mode(resolver: &Resolver<'_>, value: &Value) -> Result<BlendMode> {
     let mut first = None;
     for name in names {
         let name = name.name()?;
-        match name {
-            b"Normal" | b"Compatible" => return Ok(BlendMode::Normal),
-            b"Multiply" => return Ok(BlendMode::Multiply),
-            _ => first = first.or(Some(name)),
-        }
+        let mode = match name {
+            b"Normal" | b"Compatible" => BlendMode::Normal,
+            b"Multiply" => BlendMode::Multiply,
+            b"Screen" => BlendMode::Screen,
+            b"Overlay" => BlendMode::Overlay,
+            b"Darken" => BlendMode::Darken,
+            b"Lighten" => BlendMode::Lighten,
+            b"ColorDodge" => BlendMode::ColorDodge,
+            b"ColorBurn" => BlendMode::ColorBurn,
+            b"HardLight" => BlendMode::HardLight,
+            b"SoftLight" => BlendMode::SoftLight,
+            b"Difference" => BlendMode::Difference,
+            b"Exclusion" => BlendMode::Exclusion,
+            b"Hue" => BlendMode::Hue,
+            b"Saturation" => BlendMode::Saturation,
+            b"Color" => BlendMode::Color,
+            b"Luminosity" => BlendMode::Luminosity,
+            _ => {
+                first = first.or(Some(name));
+                continue;
+            }
+        };
+        return Ok(mode);
     }
     Err(resolver.unsupported_name("混合模式", first.ok_or(Error::Malformed)?))
 }
@@ -1447,6 +1560,26 @@ impl Interpreter<'_, '_> {
                 }
                 (None, color)
             }
+            _ if matches!(args.last(), Some(Value::Name(_))) => {
+                let space = if stroke {
+                    &graphics.stroke_space
+                } else {
+                    &graphics.fill_space
+                };
+                let CurrentSpace::Named(space) = space else {
+                    return Err(Error::Malformed);
+                };
+                let ColorSpace::Pattern(base) = &**space else {
+                    return Err(Error::Malformed);
+                };
+                let pattern = self.select_pattern(base.as_ref(), args, resources, graphics.base)?;
+                if stroke {
+                    graphics.stroke_pattern = Some(pattern);
+                } else {
+                    graphics.fill_pattern = Some(pattern);
+                }
+                return Ok(());
+            }
             _ => {
                 let space = if stroke {
                     &graphics.stroke_space
@@ -1458,8 +1591,10 @@ impl Interpreter<'_, '_> {
         };
         let color = color.map(|component| component.clamp(0., 1.));
         let slot = if stroke {
+            graphics.stroke_pattern = None;
             (&mut graphics.stroke_space, &mut graphics.stroke)
         } else {
+            graphics.fill_pattern = None;
             (&mut graphics.fill_space, &mut graphics.fill)
         };
         if let Some(space) = space {
@@ -1490,11 +1625,7 @@ impl Interpreter<'_, '_> {
     }
 
     fn pay_tint(&mut self, space: &ColorSpace) -> Result<()> {
-        self.tint_work = self.tint_work.saturating_add(space.cost());
-        if self.tint_work > MAX_TINT_WORK {
-            return Err(Error::Limit);
-        }
-        Ok(())
+        pay(&mut self.tint_work, space.cost())
     }
 
     fn components(&mut self, space: &CurrentSpace, args: &[Value]) -> Result<[f64; 3]> {
@@ -1502,19 +1633,19 @@ impl Interpreter<'_, '_> {
             CurrentSpace::Device(Space::Gray) => numbers::<1>(args).map(|[level]| [level; 3]),
             CurrentSpace::Device(Space::Rgb) => numbers(args),
             CurrentSpace::Device(Space::Cmyk) => numbers(args).map(cmyk),
-            CurrentSpace::Named(space) => {
-                if matches!(**space, ColorSpace::Pattern(_)) {
-                    return Err(self.resolver.unsupported("圖樣"));
-                }
-                self.pay_tint(space)?;
-                let mut levels = [0.; crate::function::MAX_COMPONENTS];
-                let levels = levels.get_mut(..args.len()).ok_or(Error::Malformed)?;
-                for (level, value) in levels.iter_mut().zip(args) {
-                    *level = value.number()?;
-                }
-                space.rgb(levels)
-            }
+            CurrentSpace::Named(space) => self.levels(space, args),
         }
+    }
+
+    /// 將分量換算為 RGB。
+    fn levels(&mut self, space: &ColorSpace, args: &[Value]) -> Result<[f64; 3]> {
+        self.pay_tint(space)?;
+        let mut levels = [0.; crate::function::MAX_COMPONENTS];
+        let levels = levels.get_mut(..args.len()).ok_or(Error::Malformed)?;
+        for (level, value) in levels.iter_mut().zip(args) {
+            *level = value.number()?;
+        }
+        space.rgb(levels)
     }
 }
 
@@ -1659,7 +1790,7 @@ impl Interpreter<'_, '_> {
         let after = self.events.get_mut(first..).ok_or(Error::Malformed)?;
         let mut text = after.iter_mut().filter_map(|event| match event {
             Event::Text(text) => Some(text),
-            Event::Path(_) | Event::TextClip(_) | Event::Image(_) => None,
+            _ => None,
         });
         let Some(original) = text.next() else {
             return if replacement.is_empty() {
@@ -2087,7 +2218,7 @@ impl Interpreter<'_, '_> {
             if outline.is_none() && synthetic_blank.is_none() && font.type3.is_none() {
                 self.note_missing(font)?;
             }
-            let event = Event::Text(Text {
+            let event = Text {
                 char_proc: font.type3.is_some(),
                 stroke_style: graphics.text_stroke(),
                 blend_mode: graphics.blend_mode,
@@ -2104,15 +2235,23 @@ impl Interpreter<'_, '_> {
                 fill: graphics.fill,
                 stroke: graphics.stroke,
                 clip: graphics.clip,
-                clip_id: graphics.clip_id,
+                clip_id: self.masked_clip(graphics)?,
                 fill_alpha: graphics.fill_alpha,
                 stroke_alpha: graphics.stroke_alpha,
-            });
+            };
             let data = crate::render::numeric::text_data(text.exact_matrix, &graphics.exact, exact);
-            self.event(event, graphics.exact, &data)?;
+            // Type 3 的顏色由字形內容使用。
+            if font.type3.is_none()
+                && (graphics.fill_pattern.is_some() || graphics.stroke_pattern.is_some())
+            {
+                self.patterned_text(event, graphics, &data)?;
+            } else {
+                self.event(Event::Text(event), graphics.exact, &data)?;
+            }
             if font.type3.is_some() && mode != 3 {
                 let mut local = graphics.clone();
                 local.transform = glyph_transform;
+                local.base = glyph_transform;
                 local.glyph_path = true;
                 if let Some(type3) = &font.type3 {
                     local.exact.ctm =
@@ -2153,14 +2292,6 @@ impl Interpreter<'_, '_> {
                 .ok_or(Error::Malformed)?
                 .reference()
         })?;
-        let object = self.resolver.dereference(id)?;
-        let id = object.id;
-        if self.active_forms.contains(&id) {
-            return Err(Error::Malformed);
-        }
-        if self.active_forms.len() >= self.limits.form_depth.min(32) {
-            return Err(Error::Limit);
-        }
         let resources = dict.get(b"Resources".as_slice());
         let direct = resources
             .map(|value| self.resolver.direct_value(value))
@@ -2172,19 +2303,8 @@ impl Interpreter<'_, '_> {
             .map(Value::dict)
             .transpose()?
             .unwrap_or(fallback);
-        let data = self.resolver.decode(&object)?;
-        self.invocations = self.invocations.checked_add(1).ok_or(Error::Limit)?;
-        push(&mut self.active_forms, id)?;
-        let result = self.stream(
-            &data,
-            &[(0, id)],
-            local,
-            graphics,
-            self.invocations,
-            StreamKind::CharProc,
-        );
-        self.active_forms.pop();
-        result
+        let object = self.resolver.dereference(id)?;
+        self.nested_stream(&object, Some(local), graphics, StreamKind::CharProc)
     }
 }
 

@@ -68,6 +68,10 @@ impl<'a> Meter<'a> {
         Ok(())
     }
 
+    pub(super) fn cancel_flag(&self) -> &'a AtomicBool {
+        self.cancel
+    }
+
     /// 整頁剩餘的工作量。
     pub(super) fn left(&self) -> usize {
         self.page
@@ -145,6 +149,11 @@ impl<'a> Raster<'a> {
             hulls: [EMPTY; MAX_LAYERS],
             layers: 0,
         }
+    }
+
+    /// 是否還沒有任何一層。
+    pub(super) fn is_empty(&self) -> bool {
+        self.layers == 0
     }
 
     pub(super) fn clear(&mut self) {
@@ -532,7 +541,7 @@ pub(super) fn coordinate(value: usize) -> Result<f64> {
     clippy::cast_sign_loss,
     reason = "先確認位於 0 至 65536"
 )]
-fn cell(value: f64) -> Result<usize> {
+pub(super) fn cell(value: f64) -> Result<usize> {
     if (0. ..=65536.).contains(&value) {
         Ok(value as usize)
     } else {

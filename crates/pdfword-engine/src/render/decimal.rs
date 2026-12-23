@@ -564,7 +564,8 @@ pub(crate) fn audit(input: &RenderScene, dims: [usize; 2]) -> Result<(usize, f64
                 .fold(true, |known, (id, value)| {
                     compare(Some(id), value, 1.) & known
                 }),
-            Event::TextClip(_) => true,
+            // 其餘事件沒有交給精確核心的座標。
+            _ => true,
         };
         missing += usize::from(!known);
     }

@@ -91,7 +91,14 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
                 append_text(&projection, text, &mut page)?;
                 previous_text = Some(text);
             }
-            Event::TextClip(_) | Event::Image(_) => return Err(Error::Unsupported),
+            // 內容緊接在後，且結果與沒有群組相同。
+            Event::Group(group) if group.direct => {}
+            Event::TextClip(_)
+            | Event::Image(_)
+            | Event::Shade(_)
+            | Event::Tile(_)
+            | Event::Group(_)
+            | Event::Hidden(_) => return Err(Error::Unsupported),
             Event::Path(path) => {
                 previous_text = None;
                 if path.blend_mode != pdfword_engine::content::BlendMode::Normal
@@ -373,6 +380,7 @@ mod tests {
         let scene = Scene {
             geometry,
             clips: Vec::new(),
+            masks: Vec::new(),
             missing: Vec::new(),
             events: vec![
                 Event::Text(make_text(source)),

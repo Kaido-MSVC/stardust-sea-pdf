@@ -2348,6 +2348,9 @@ mod replay_tests {
     fn replay_event_details(event: &crate::content::Event) {
         use crate::content::{Event, PathSegment};
         match event {
+            Event::Shade(_) | Event::Tile(_) | Event::Group(_) | Event::Hidden(_) => {
+                println!("{event:?}");
+            }
             Event::Path(path) => {
                 let cubics = path
                     .segments

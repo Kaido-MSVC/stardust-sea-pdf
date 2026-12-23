@@ -10,11 +10,15 @@ use super::pixel::{Paint, Pixel, straight};
 use super::resample::Resampler;
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::content::{
-    BlendMode, ClipShape, Event, FillRule, Matrix, Path, PathSegment, Scene, Text,
+    BlendMode, ClipNode, ClipShape, Event, FillRule, Matrix, Outline, Path, PathSegment, Scene,
+    Text, TextStroke,
 };
 use crate::image::Placement;
 use crate::syntax::object::cancelled;
 use crate::{Error, Geometry, Result, Rotation};
+use layer::{Layer, Mask, Masks, masked};
+
+mod layer;
 
 /// 輸出邊長上限，單位為像素。
 pub(crate) const MAX_SIDE: u32 = 4096;
@@ -124,12 +128,25 @@ struct Replay<'a> {
     scene: &'a Scene,
     pool: &'a Rc<BufferPool>,
     map: Matrix,
-    size: [usize; 2],
-    /// 整張畫布的裝置座標範圍。
+    /// 目前圖層的裝置座標範圍。
     whole: Window,
+    /// 整張畫布的裝置座標範圍。
+    page: Window,
     raster: Raster<'a>,
     runs: ManagedVec<Run>,
-    canvas: Canvas,
+    /// 目前繪製的圖層。
+    layer: Layer,
+    depth: usize,
+    masks: Masks,
+    /// 目前事件的軟遮罩。
+    applied: Option<Rc<Mask>>,
+    /// 還能因圖樣重放的事件數。
+    replays: usize,
+    /// 合成群組時的一列背景。
+    row: ManagedVec<Pixel>,
+    /// 正在處理的事件，供失敗時回報。
+    current: usize,
+    substitutions: usize,
 }
 
 /// 路徑與文字共用的描邊參數。
@@ -189,6 +206,20 @@ impl<'a> Style<'a> {
     }
 }
 
+impl<'a> From<&'a TextStroke> for Style<'a> {
+    fn from(style: &'a TextStroke) -> Self {
+        Self {
+            ctm: style.ctm,
+            width: style.width,
+            cap: style.cap,
+            join: style.join,
+            miter: style.miter,
+            dash: &style.dash,
+            phase: style.phase,
+        }
+    }
+}
+
 /// 事件的裁切：頁面座標的外接矩形與裁切鏈。
 #[derive(Clone, Copy)]
 struct Clip {
@@ -227,45 +258,63 @@ fn run(
         Meter::new(limits.page, limits.paint, cancel),
         limits.edges,
     );
-    let mut pixels = ManagedVec::new(pool);
-    let count = width.checked_mul(height).ok_or(Error::Limit)?;
-    pixels.reserve_total(count)?;
-    while pixels.len() < count {
-        cancelled(cancel)?;
-        pixels.resize(count.min(pixels.len() + 65536), [0; 4])?;
-    }
+    let layer = Layer::new([0; 2], size, pool, cancel)?;
     raster.meter.next();
     let mut replay = Replay {
         scene,
         pool,
         map,
-        size,
         whole,
+        page: whole,
         raster,
         runs: ManagedVec::new(pool),
-        canvas: Canvas {
-            pixels,
-            width,
-            substitutions: 0,
-            work: 0,
-        },
+        layer,
+        depth: 0,
+        masks: Masks::new(),
+        applied: None,
+        replays: layer::REPLAYS,
+        row: ManagedVec::new(pool),
+        current: 0,
+        substitutions: 0,
     };
-    for (index, event) in scene.events.iter().enumerate() {
-        replay.event(index, event).map_err(|code| Failure {
+    if let Err(code) = replay.span(0, scene.events.len()) {
+        return Err(Failure {
             code,
-            event: Some(index),
-        })?;
+            event: Some(replay.current),
+        });
     }
     cancelled(cancel)?;
-    replay.canvas.work = limits.page - replay.raster.meter.left();
-    Ok(replay.canvas)
+    Ok(Canvas {
+        width,
+        substitutions: replay.substitutions,
+        work: limits.page - replay.raster.meter.left(),
+        pixels: replay.layer.pixels,
+    })
 }
 
 impl Replay<'_> {
     fn event(&mut self, index: usize, event: &Event) -> Result<()> {
+        let node = match event {
+            Event::Text(text) => text.clip_id,
+            Event::Path(path) => path.clip_id,
+            Event::Image(placement) => placement.clip_id,
+            Event::Shade(shade) => shade.clip_id,
+            Event::Tile(tile) => tile.clip_id,
+            Event::TextClip(_) | Event::Group(_) | Event::Hidden(_) => None,
+        };
+        // 遮罩只會是鏈的最前端。算遮罩會用到填色核心，必須在建立路徑之前完成。
+        self.applied = match node.and_then(|id| self.scene.clips.get(id)) {
+            Some(ClipNode {
+                shape: ClipShape::Mask(id),
+                ..
+            }) => Some(self.mask(*id)?),
+            _ => None,
+        };
         match event {
-            // 只影響後續事件的裁切，後續事件的裁切鏈已包含它。
-            Event::TextClip(_) => Ok(()),
+            // 文字裁切已在後續事件的裁切鏈中，可直接繪製的群組由後續事件繪製。
+            Event::TextClip(_) | Event::Group(_) | Event::Hidden(_) => Ok(()),
+            Event::Shade(shade) => self.shade(shade),
+            Event::Tile(tile) => self.tile(tile),
             Event::Path(path) => self.path(path),
             Event::Text(text) => self.text(text),
             Event::Image(placement) => self.image(index, placement),
@@ -309,7 +358,7 @@ impl Replay<'_> {
         }
         // 未嵌入空白沒有墨色，文字位移已在 Scene 結算。逐件計數供回報。
         if text.outline.is_none() && text.synthetic_blank.is_some() {
-            self.canvas.substitutions += 1;
+            self.substitutions += 1;
             return Ok(());
         }
         // 缺少輪廓不能推定為空白。已取得且零段的輪廓才沒有墨色。
@@ -332,16 +381,7 @@ impl Replay<'_> {
         if !matches!(text.mode, 1 | 2 | 5 | 6) {
             return Ok(());
         }
-        let style = &text.stroke_style;
-        let style = Style {
-            ctm: style.ctm,
-            width: style.width,
-            cap: style.cap,
-            join: style.join,
-            miter: style.miter,
-            dash: &style.dash,
-            phase: style.phase,
-        };
+        let style = Style::from(&text.stroke_style);
         let (pen, dash) = style.pen(self.map, Some(text.glyph_transform))?;
         let paint = Paint::new(text.stroke, text.stroke_alpha, text.blend_mode)?;
         self.paint(clip, FillRule::NonZero, paint, |raster| {
@@ -351,7 +391,7 @@ impl Replay<'_> {
 
     /// 可參與拼接的圖片在裝置上的範圍 `[左, 上, 右, 下]`。
     #[expect(clippy::many_single_char_names, reason = "係數沿用 PDF 仿射矩陣記號")]
-    fn tile(&self, event: Option<&Event>) -> Option<Window> {
+    fn piece(&self, event: Option<&Event>) -> Option<Window> {
         let Some(Event::Image(placement)) = event else {
             return None;
         };
@@ -379,12 +419,12 @@ impl Replay<'_> {
     /// 回傳原範圍與對齊後的範圍。沒有共用邊時為 `None`。
     fn seams(&self, index: usize) -> Option<[Window; 2]> {
         let events = &self.scene.events;
-        let own = self.tile(events.get(index))?;
+        let own = self.piece(events.get(index))?;
         let mut snapped = own;
         let mut shared = false;
         let near = |a: f64, b: f64| (a - b).abs() <= SEAM;
         for other in [index.checked_sub(1), index.checked_add(1)] {
-            let Some(other) = other.and_then(|i| self.tile(events.get(i))) else {
+            let Some(other) = other.and_then(|i| self.piece(events.get(i))) else {
                 continue;
             };
             for axis in [0, 1] {
@@ -428,7 +468,26 @@ impl Replay<'_> {
                 raster.path(&square, |p| forward.point(p))
             })?;
         }
-        let Some(region) = self.runs.iter().fold(None, |region, run| {
+        let Some(region) = self.extent() else {
+            return Ok(());
+        };
+        let meter = &mut self.raster.meter;
+        let maps = [forward, inverse];
+        let source = Resampler::new(placement, maps, region, self.pool, meter)?;
+        for run in self.runs.iter() {
+            let mask = self.applied.as_deref();
+            self.layer.blend(run.y, [run.start, run.end], |x| {
+                let texel = source.pixel(x, run.y, meter)?;
+                let paint = Paint::premultiplied(texel, placement.alpha, placement.blend_mode)?;
+                Ok(Some((paint, masked(run.alpha, mask, x, run.y))))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// `runs` 的外接像素範圍 `[左, 上, 右, 下]`。
+    fn extent(&self) -> Option<[usize; 4]> {
+        self.runs.iter().fold(None, |region, run| {
             let [l, t, r, b] = region.unwrap_or([run.start, run.y, run.end, run.y + 1]);
             Some([
                 l.min(run.start),
@@ -436,26 +495,7 @@ impl Replay<'_> {
                 r.max(run.end),
                 b.max(run.y + 1),
             ])
-        }) else {
-            return Ok(());
-        };
-        let meter = &mut self.raster.meter;
-        let maps = [forward, inverse];
-        let source = Resampler::new(placement, maps, region, self.pool, meter)?;
-        for run in self.runs.iter() {
-            let row = run.y.checked_mul(self.size[0]).ok_or(Error::Limit)?;
-            for x in run.start..run.end {
-                let texel = source.pixel(x, run.y, meter)?;
-                let paint = Paint::premultiplied(texel, placement.alpha, placement.blend_mode)?;
-                let pixel = self
-                    .canvas
-                    .pixels
-                    .get_mut(row + x)
-                    .ok_or(Error::InvalidGeometry)?;
-                *pixel = paint.over(*pixel, run.alpha);
-            }
-        }
-        Ok(())
+        })
     }
 
     /// 建立填色層與裁切層，將交集存入 `runs`。每次呼叫使用一份工作量上限。
@@ -512,22 +552,8 @@ impl Replay<'_> {
         self.cover(clip, rule, build)?;
         for run in self.runs.iter() {
             self.raster.meter.pay(1 + run.end - run.start)?;
-            let row = run.y.checked_mul(self.size[0]).ok_or(Error::Limit)?;
-            let pixels = self
-                .canvas
-                .pixels
-                .get_mut(row + run.start..row + run.end)
-                .ok_or(Error::InvalidGeometry)?;
-            // 區間內的目的像素多半相同，沿用上一次的結果。
-            let mut last = None;
-            for pixel in pixels {
-                let result = match last {
-                    Some((before, result)) if before == *pixel => result,
-                    _ => paint.over(*pixel, run.alpha),
-                };
-                last = Some((*pixel, result));
-                *pixel = result;
-            }
+            let mask = self.applied.as_deref();
+            self.layer.fill(run, paint, mask)?;
         }
         Ok(())
     }
@@ -564,6 +590,23 @@ impl Replay<'_> {
                         self.raster.path(path.segments(), |p| map.point(p))?;
                     }
                 }
+                ClipShape::Stroke(clip) => {
+                    let (glyph, segments) = match &clip.outline {
+                        Outline::Path(path) => (None, path.segments()),
+                        Outline::Glyph(index) => {
+                            let Some(Event::Text(text)) = scene.events.get(*index) else {
+                                return Err(Error::InvalidGeometry);
+                            };
+                            let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
+                            (Some(text.glyph_transform), outline.segments())
+                        }
+                    };
+                    let (pen, dash) = Style::from(&clip.style).pen(map, glyph)?;
+                    self.raster.layer(FillRule::NonZero)?;
+                    stroke::outline(&mut self.raster, pen, dash, segments)?;
+                }
+                // 已在事件開始時算好。
+                ClipShape::Mask(_) => {}
                 ClipShape::Text(clip) => {
                     self.raster.layer(FillRule::NonZero)?;
                     for &index in clip.glyph_events() {

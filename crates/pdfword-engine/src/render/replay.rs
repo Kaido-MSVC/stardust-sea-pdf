@@ -429,6 +429,9 @@ impl Replay<'_> {
         match event {
             // TextClip 僅往後影響裁切，後續事件的 clip_id 已保存生效時間。
             Event::TextClip(_) => Ok(()),
+            Event::Shade(_) | Event::Tile(_) | Event::Group(_) | Event::Hidden(_) => {
+                Err(Error::Unsupported)
+            }
             Event::Path(path) => {
                 let clip = Clip {
                     rect: path.clip,

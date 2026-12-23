@@ -25,6 +25,8 @@ pub struct ImageAsset {
     pub(crate) mask_pixels: usize,
     /// 每一格都不透明，沒有遮罩、色鍵或模板。
     pub(crate) opaque: bool,
+    /// 以目前填色塗上的模板。
+    pub(crate) stencil: bool,
     rgba: ManagedVec<u8>,
     pub(crate) external: Option<ExternalMask>,
 }
@@ -416,6 +418,7 @@ impl ImageSpec {
             height: self.height,
             mask_pixels: 0,
             opaque: matches!(kind, Kind::Color) && self.mask_key.is_none(),
+            stencil: matches!(kind, Kind::Stencil),
             external: None,
             rgba,
         })

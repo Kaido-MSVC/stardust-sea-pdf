@@ -66,6 +66,7 @@ fn composite(source: Premul, destination: Premul, factor: Q, mode: BlendMode) ->
                 .mul(uncovered_destination)?
                 .add(behind)?
                 .add(src.mul(dst)?)?,
+            _ => return Err(crate::Error::Unsupported),
         };
     }
     out[3] = u.add(v.mul(uncovered_source)?)?;

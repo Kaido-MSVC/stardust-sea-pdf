@@ -6,6 +6,7 @@ use crate::content::BlendMode;
 use crate::document::PdfDocument;
 
 mod color;
+mod effects;
 mod images;
 mod lines;
 
@@ -29,7 +30,15 @@ fn document(content: &str, side: f64, objects: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// 與 [`document`] 相同，另加頁面資源字典的項目。
+///
+/// `extra` 若有 `ExtGState`，其項目併入既有的狀態。
 fn resourced(content: &str, side: f64, extra: &str, objects: &[Vec<u8>]) -> Vec<u8> {
+    const STATES: &str = "/ExtGState << /H << /ca .5 /CA .5 >> /M << /BM /Multiply >>";
+    let extra = if extra.contains("/ExtGState <<") {
+        extra.replacen("/ExtGState <<", STATES, 1)
+    } else {
+        format!("{extra} {STATES} >>")
+    };
     let plain = |text: &str| text.as_bytes().to_vec();
     let mut names = String::new();
     for index in 0..objects.len() {
@@ -40,8 +49,7 @@ fn resourced(content: &str, side: f64, extra: &str, objects: &[Vec<u8>]) -> Vec<
         plain("<< /Type /Pages /Count 1 /Kids [3 0 R] >>"),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {side} {side}] /Contents 4 0 R \
-             /Resources << {extra} /Font << /F 5 0 R >> /XObject << {names}>> /ExtGState << \
-             /H << /ca .5 /CA .5 >> /M << /BM /Multiply >> >> >> >>"
+             /Resources << {extra} /Font << /F 5 0 R >> /XObject << {names}>> >> >>"
         )
         .into_bytes(),
         stream("", content.as_bytes()),
