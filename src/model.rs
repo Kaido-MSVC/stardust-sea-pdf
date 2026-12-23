@@ -1,5 +1,6 @@
 //! 與 `PDFium` 無關的頁面資料模型。座標單位為 pt，原點在頁面左上角，y 向下。
 
+/// 左上角與右下角座標組成的矩形。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Rect {
     pub x0: f32,
@@ -9,6 +10,7 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// 由任意兩個對角建立，自動排序座標。
     pub fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
         Rect {
             x0: x0.min(x1),
@@ -17,21 +19,33 @@ impl Rect {
             y1: y0.max(y1),
         }
     }
+
+    /// 寬度。
     pub fn width(&self) -> f32 {
         self.x1 - self.x0
     }
+
+    /// 高度。
     pub fn height(&self) -> f32 {
         self.y1 - self.y0
     }
+
+    /// 面積。
     pub fn area(&self) -> f32 {
         self.width() * self.height()
     }
+
+    /// 中心的 x 座標。
     pub fn cx(&self) -> f32 {
         f32::midpoint(self.x0, self.x1)
     }
+
+    /// 中心的 y 座標。
     pub fn cy(&self) -> f32 {
         f32::midpoint(self.y0, self.y1)
     }
+
+    /// 同時包含兩者的最小矩形。
     #[must_use]
     pub fn union(&self, o: &Rect) -> Rect {
         Rect {
@@ -41,6 +55,8 @@ impl Rect {
             y1: self.y1.max(o.y1),
         }
     }
+
+    /// 點是否落在矩形內。
     pub fn contains_point(&self, x: f32, y: f32) -> bool {
         x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
     }
@@ -53,6 +69,7 @@ impl Rect {
     }
 }
 
+/// 一個字元及其位置與樣式。
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -73,6 +90,7 @@ pub struct Glyph {
     pub underline: bool,
 }
 
+/// 以 PNG 保存的圖片。
 #[derive(Debug, Clone)]
 pub struct ImageItem {
     pub bbox: Rect,
@@ -91,6 +109,7 @@ pub struct Ruling {
 }
 
 impl Ruling {
+    /// 水平線，兩端自動排序。
     pub fn horizontal(y: f32, xa: f32, xb: f32) -> Self {
         Ruling {
             x0: xa.min(xb),
@@ -99,6 +118,8 @@ impl Ruling {
             y1: y,
         }
     }
+
+    /// 垂直線，兩端自動排序。
     pub fn vertical(x: f32, ya: f32, yb: f32) -> Self {
         Ruling {
             x0: x,
@@ -107,6 +128,8 @@ impl Ruling {
             y1: ya.max(yb),
         }
     }
+
+    /// 水平延伸是否大於垂直延伸。
     pub fn is_horizontal(&self) -> bool {
         (self.y1 - self.y0).abs() < (self.x1 - self.x0).abs()
     }
@@ -120,6 +143,7 @@ pub struct VectorShape {
     pub rect_only: bool,
 }
 
+/// 版面分析前的頁面內容。
 #[derive(Debug, Clone, Default)]
 pub struct PageData {
     pub width: f32,
@@ -133,6 +157,7 @@ pub struct PageData {
 
 // ---- 版面分析結果 ----
 
+/// 段落對齊方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     Left,
@@ -141,6 +166,7 @@ pub enum Align {
     Justify,
 }
 
+/// 樣式相同的一段文字。
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -158,6 +184,7 @@ pub struct Run {
     pub tab: bool,
 }
 
+/// 一個段落。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Paragraph {
     pub runs: Vec<Run>,
@@ -175,6 +202,7 @@ pub struct Paragraph {
 }
 
 impl Paragraph {
+    /// 串接所有文字，定位點以 `\t` 表示。
     pub fn text(&self) -> String {
         self.runs
             .iter()
@@ -183,6 +211,7 @@ impl Paragraph {
     }
 }
 
+/// 表格儲存格的垂直合併狀態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VMerge {
     None,
@@ -190,6 +219,7 @@ pub enum VMerge {
     Continue,
 }
 
+/// 表格儲存格。
 #[derive(Debug, Clone)]
 pub struct Cell {
     pub col_span: usize,
@@ -199,12 +229,14 @@ pub struct Cell {
     pub paragraphs: Vec<Paragraph>,
 }
 
+/// 表格列。
 #[derive(Debug, Clone)]
 pub struct Row {
     pub height: f32,
     pub cells: Vec<Cell>,
 }
 
+/// 表格。
 #[derive(Debug, Clone)]
 pub struct Table {
     pub bbox: Rect,
@@ -212,6 +244,7 @@ pub struct Table {
     pub rows: Vec<Row>,
 }
 
+/// 頁面上的一個區塊。
 #[derive(Debug, Clone)]
 pub enum Block {
     Paragraph(Paragraph),
@@ -219,6 +252,7 @@ pub enum Block {
     Image(ImageItem),
 }
 
+/// 一頁分析後的版面，可寫成 DOCX。
 #[derive(Debug, Clone)]
 pub struct PageLayout {
     pub width: f32,

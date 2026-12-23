@@ -3,6 +3,11 @@ name = "stardust-sea-pdf"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+description = "Pure-Rust PDF to JPG and editable DOCX converter"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["pdf", "docx", "jpeg", "converter"]
 publish = false
 
 [workspace]
@@ -13,6 +18,8 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/Kaido-MSVC/stardust-sea-pdf"
 
 [dependencies]
 stardust-sea-pdf-engine = { path = "crates/stardust-sea-pdf-engine" }

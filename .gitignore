@@ -1,1 +1,14 @@
 /target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/coverage/
+
+# 本機驗收資料與測試輸出，內含私人文件，不得提交
+/acceptance-evidence/
+/test-output/
+
+.ruff_cache/
+__pycache__/
+.vscode/
+.idea/

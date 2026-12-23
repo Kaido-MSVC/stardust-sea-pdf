@@ -52,7 +52,7 @@ fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
 /// # Errors
 ///
 /// 內容超出可表示範圍、已取消，或寫入／封裝失敗。
-pub fn write_docx<W: Write>(
+pub(crate) fn write_docx<W: Write>(
     pages: &[PageLayout],
     body_size: f32,
     out: W,

@@ -19,6 +19,7 @@ pub struct FileStructure {
     pub startxref: usize,
 }
 
+/// 檔案標頭或結尾的錯誤。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StructureError {
     Cancelled,

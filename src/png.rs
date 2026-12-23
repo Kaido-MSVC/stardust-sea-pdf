@@ -7,7 +7,7 @@ use flate2::{Compression, Crc};
 
 /// 逐列接收像素，完成後一次寫出。
 #[derive(Debug)]
-pub struct Encoder {
+pub(crate) struct Encoder {
     size: [u32; 2],
     stride: usize,
     rows: u32,
@@ -18,7 +18,7 @@ impl Encoder {
     /// # Errors
     ///
     /// 寬或高為零或超出 PNG 的整數範圍。
-    pub fn new(size: [usize; 2]) -> io::Result<Self> {
+    pub(crate) fn new(size: [usize; 2]) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "圖片尺寸無效");
         let [width, height] = size.map(|v| i32::try_from(v).ok().filter(|v| *v > 0));
         let width = width.ok_or_else(invalid)?.unsigned_abs();
@@ -36,7 +36,7 @@ impl Encoder {
     /// # Errors
     ///
     /// 列寬不符或列數過多。
-    pub fn row(&mut self, row: &[u8]) -> io::Result<()> {
+    pub(crate) fn row(&mut self, row: &[u8]) -> io::Result<()> {
         if row.len() != self.stride || self.rows == self.size[1] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -54,7 +54,7 @@ impl Encoder {
     /// # Errors
     ///
     /// 列數不足或寫入失敗。
-    pub fn finish(self, mut out: impl Write) -> io::Result<()> {
+    pub(crate) fn finish(self, mut out: impl Write) -> io::Result<()> {
         if self.rows != self.size[1] {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "圖片列數不足"));
         }

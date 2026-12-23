@@ -1,14 +1,73 @@
-//! Stardust Sea PDF 的相容轉換應用層。
+//! 純 Rust 的 PDF 轉換函式庫：逐頁輸出 JPG，或轉成可編輯的 DOCX。
+//!
+//! 早期版本，介面仍可能變動。支援範圍與限制見專案的 README。
+//!
+//! # 範例
+//!
+//! 將每頁寫成「`photo-001.jpg`」等檔案：
+//!
+//! ```
+//! use std::sync::atomic::AtomicBool;
+//! use stardust_sea_pdf::engine::candidate::Dpi;
+//! use stardust_sea_pdf::{jpg::Quality, pages};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let pdf = include_bytes!("../crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/vertical.pdf");
+//! # let folder = std::env::temp_dir().join(format!("stardust-sea-pdf-doc-jpg-{}", std::process::id()));
+//! # std::fs::create_dir_all(&folder)?;
+//! let cancel = AtomicBool::new(false);
+//! let quality = Quality::new(90).ok_or("品質為 1 至 100")?;
+//! let mut log = Vec::new();
+//! let outcome = pages::export(pdf, &folder, "photo".as_ref(), (Dpi::D144, quality), &cancel, &mut log)?;
+//! assert_eq!(outcome.failed, 0);
+//! assert!(folder.join("photo-001.jpg").is_file());
+//! # std::fs::remove_dir_all(&folder)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! 轉成 DOCX：
+//!
+//! ```
+//! use std::sync::atomic::AtomicBool;
+//! use stardust_sea_pdf::{convert, output};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let pdf = include_bytes!("../crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/vertical.pdf");
+//! # let folder = std::env::temp_dir().join(format!("stardust-sea-pdf-doc-docx-{}", std::process::id()));
+//! # std::fs::create_dir_all(&folder)?;
+//! # let target = folder.join("out.docx");
+//! let cancel = AtomicBool::new(false);
+//! let (pages, font_size) = convert::prepare(pdf, &cancel)?;
+//! output::commit_docx(&target, &pages, font_size, &cancel)?;
+//! assert!(target.is_file());
+//! # std::fs::remove_dir_all(&folder)?;
+//! # Ok(())
+//! # }
+//! ```
 #![forbid(unsafe_code)]
 
 pub mod convert;
-pub mod extract;
-pub mod fonts;
+mod fonts;
 pub mod jpg;
-pub mod layout;
 pub mod model;
 pub mod output;
 pub mod pages;
-pub mod png;
+mod png;
+mod writer;
+
+/// 編譯 README 的範例。
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
+/// PDF 解析與渲染引擎。
+pub use stardust_sea_pdf_engine as engine;
+
+// 轉換流程的內部階段，不屬於穩定介面。
+#[doc(hidden)]
+pub mod extract;
+#[doc(hidden)]
+pub mod layout;
+#[doc(hidden)]
 pub mod raw_page;
-pub mod writer;

@@ -18,26 +18,43 @@ pub mod syntax;
 
 pub use buffers::{BufferUsage, MAX_MANAGED_BYTES};
 
+/// 可接受的輸入檔案上限（128 MiB）。
 pub const MAX_INPUT_BYTES: usize = 128 << 20;
 
+/// 引擎的錯誤種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
+    /// 文件已加密。
     Password,
+    /// 呼叫端要求取消。
     Cancelled,
+    /// 無法配置記憶體，附上用途。
     Allocation(&'static str),
+    /// 結構或內容不符合規格。
     Malformed,
+    /// 合法但尚未支援的功能。
     Unsupported,
+    /// 超過資源上限。
     Limit,
+    /// 無法繪製或輸出。
     Render,
+    /// 頁框、旋轉或座標無效。
     InvalidGeometry,
+    /// 頁面索引超出範圍。
     PageIndex,
 }
+
+/// 引擎的結果型別。
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// 投影到可編輯文件的模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
     Compatibility,
     Original,
 }
+
+/// 順時針的頁面旋轉角度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rotation {
     R0,
@@ -45,6 +62,8 @@ pub enum Rotation {
     R180,
     R270,
 }
+
+/// 頁面的可見範圍、單位與旋轉。
 #[derive(Debug, Clone, Copy)]
 pub struct Geometry {
     /// 套用 `UserUnit` 前的媒體框與裁切框交集。
@@ -88,6 +107,7 @@ impl Geometry {
     }
 }
 
+/// 頁面物件在 PDF 內的來源位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Source {
     pub page: u32,
@@ -97,6 +117,8 @@ pub struct Source {
     pub op: u32,
     pub offset: u32,
 }
+
+/// 文字內容的來源。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mapping {
     ToUnicode,
@@ -105,6 +127,8 @@ pub enum Mapping {
     Generated,
     Unknown,
 }
+
+/// 一個字碼及其文字與前進寬度。
 #[derive(Debug)]
 pub struct Cluster {
     pub source: Option<Source>,
@@ -114,6 +138,8 @@ pub struct Cluster {
     pub mapping: Mapping,
     pub advance_pt: f64,
 }
+
+/// 一個 Unicode 純量及其所屬群組。
 #[derive(Debug, PartialEq, Eq)]
 pub struct Scalar {
     pub index: usize,
@@ -148,14 +174,23 @@ pub fn scalar_index(groups: &[Cluster], max: usize) -> Result<Vec<Scalar>> {
     }
     Ok(out)
 }
+
+/// 單一文件的資源上限。預設值適合一般文件。
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
+    /// 輸入位元組數。
     pub input: usize,
+    /// 頁數，不超過 4,096。
     pub pages: usize,
+    /// 單一串流解碼後的位元組數。
     pub stream: usize,
+    /// 整份文件解碼後的累計位元組數。
     pub expanded: usize,
+    /// 每頁的內容運算子數。
     pub ops_per_page: usize,
+    /// 表單與圖樣的巢狀深度，不超過 32。
     pub form_depth: usize,
+    /// 間接參照與頁面樹的深度，不超過 64。
     pub ref_depth: usize,
     /// 同時存活的受管緩衝區上限，超過 [`MAX_MANAGED_BYTES`] 時以該值為準。
     pub buffers: usize,
@@ -174,6 +209,8 @@ impl Default for Limits {
         }
     }
 }
+
+/// 整份文件的解碼用量。
 #[derive(Debug)]
 pub struct Budget {
     limits: Limits,
@@ -181,6 +218,7 @@ pub struct Budget {
     encoded: usize,
 }
 impl Budget {
+    /// 以指定上限建立尚未使用的預算。
     pub fn new(limits: Limits) -> Self {
         Self {
             limits,
@@ -220,7 +258,10 @@ impl Budget {
         Ok(())
     }
 }
+
+/// 可替換的 PDF 引擎。
 pub trait Engine {
+    /// 開啟後的文件。
     type Doc<'a>: Document
     where
         Self: 'a;
@@ -234,17 +275,26 @@ pub trait Engine {
         cancel: &AtomicBool,
     ) -> Result<Self::Doc<'a>>;
 }
+
+/// 已開啟的文件。
 pub trait Document {
+    /// 讀取後的頁面。
     type Page: Page;
+    /// 頁數。
     fn page_count(&self) -> usize;
     /// # Errors
     ///
     /// 頁面索引無效、無法讀取頁面，或已取消。
     fn read(&mut self, index: usize, request: Request, cancel: &AtomicBool) -> Result<Self::Page>;
 }
+
+/// 已讀取的頁面。
 pub trait Page {
+    /// 頁面的繪製內容。
     type Scene;
+    /// 點陣輸出。
     type Raster;
+    /// 取得頁面的繪製內容。
     fn scene(&self) -> &Self::Scene;
     /// # Errors
     ///

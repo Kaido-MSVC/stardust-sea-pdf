@@ -18,6 +18,7 @@ use crate::syntax::xref::MAX_ENTRIES;
 use crate::syntax::{self, FileStructure, ObjectRef, StructureError};
 use crate::{BufferUsage, Error, Geometry, Limits, Result, Rotation};
 
+/// 讀取失敗時所在的階段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Header,
@@ -26,6 +27,7 @@ pub enum Stage {
     Contents,
 }
 
+/// 讀取失敗的原因與位置。
 #[derive(Debug)]
 pub struct ReadError {
     pub stage: Stage,
@@ -89,6 +91,7 @@ impl Resources {
     }
 }
 
+/// 一頁的頁框、資源與內容串流。
 #[derive(Debug)]
 pub struct PageSpec {
     pub object: ObjectRef,
@@ -103,6 +106,7 @@ pub struct PageSpec {
 }
 
 impl PageSpec {
+    /// 資源字典的項目數。
     pub fn resource_count(&self) -> usize {
         self.resources
             .as_ref()
@@ -110,11 +114,13 @@ impl PageSpec {
             .map_or(0, Dict::len)
     }
 
+    /// 內容串流的物件編號，依繪製順序排列。
     pub fn contents(&self) -> &[ObjectRef] {
         &self.contents
     }
 }
 
+/// 已開啟的 PDF。共用上限、快取與取消旗標。
 #[derive(Debug)]
 pub struct PdfDocument<'a> {
     structure: FileStructure,
@@ -198,10 +204,12 @@ impl<'a> PdfDocument<'a> {
         })
     }
 
+    /// 檔案版本與 `startxref` 位移。
     pub fn structure(&self) -> FileStructure {
         self.structure
     }
 
+    /// 依順序列出所有頁面。
     pub fn pages(&self) -> &[PageSpec] {
         &self.pages
     }

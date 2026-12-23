@@ -1,7 +1,7 @@
 //! PDF 字型名稱 → Word 字型（西文、東亞）。
 
 /// 對應結果：(西文字型, 東亞字型)
-pub fn map_font(pdf_name: &str) -> (String, String) {
+pub(crate) fn map_font(pdf_name: &str) -> (String, String) {
     let base = base_name(pdf_name);
     let key: String = base
         .to_ascii_lowercase()
@@ -79,8 +79,8 @@ pub fn map_font(pdf_name: &str) -> (String, String) {
     (latin, DEFAULT_EAST_ASIA.to_string())
 }
 
-pub const DEFAULT_LATIN: &str = "Calibri";
-pub const DEFAULT_EAST_ASIA: &str = "新細明體";
+pub(crate) const DEFAULT_LATIN: &str = "Calibri";
+pub(crate) const DEFAULT_EAST_ASIA: &str = "新細明體";
 
 /// 去掉樣式字尾（-Bold、,Italic、PSMT 等）
 fn base_name(name: &str) -> String {

@@ -14,6 +14,7 @@ const MAX_TOKENS: usize = 1_000_000;
 const MAX_SYNTAX_BYTES: usize = 128 << 20;
 const MAX_STRING_BYTES: usize = 8 << 20;
 
+/// 間接物件的編號與世代。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObjectRef {
     pub number: u32,

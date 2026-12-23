@@ -37,7 +37,7 @@ P2-1 Windows 回歸通過。49 項含既有 46 項及共用串流、前瞻計數
 ## P1 交接查核
 
 - 啟動時 `main` 的 HEAD 為 `93906dda3ca9608f5905b6f8a9329d83a1a24f10`，工作樹乾淨，沒有設定 Git 遠端。與 P1 候選版 `b924744` 相比，僅三份驗收文件有差異。產品程式、測試、相依鎖定及驗收腳本與候選版相同。
-- P1 最終為 PASS／GO。舊 NO-GO 指向 2026-12-12 當時未完成的正式 Quick 或候選版跨平台驗收。依 12 月 12 日生效的專案政策，正式 Quick 為選用項目。12 月 13 日在候選版補齊 Ubuntu 離線回歸，原始日誌列出 25 項單元、21 項整合及 `P1_UBUNTU_EXIT=0`。日誌 SHA-256 為 `692a7ccb24f99bfa97d1d3ba8432dfca1ae2130c35d9e5da32412c213cdbfe29`，與交接報告一致。 [最終驗收](BASELINE.md) · [P1 交接報告](../Stardust%20Sea%20PDF%20-%20P1%20交接/P1%20清理與階段交接報告.md)
+- P1 最終為 PASS／GO。舊 NO-GO 指向 2026-12-12 當時未完成的正式 Quick 或候選版跨平台驗收。依 12 月 12 日生效的專案政策，正式 Quick 為選用項目。12 月 13 日在候選版補齊 Ubuntu 離線回歸，原始日誌列出 25 項單元、21 項整合及 `P1_UBUNTU_EXIT=0`。日誌 SHA-256 為 `692a7ccb24f99bfa97d1d3ba8432dfca1ae2130c35d9e5da32412c213cdbfe29`，與交接報告一致。 [最終驗收](BASELINE.md) · P1 交接報告（倉庫外的本機文件）
 - 現有 workspace 使用 Rust 2024 Edition，MSRV 1.85.0。Windows x64 MSVC 目前預設 Rust 1.100.1，已安裝 1.85.0、cargo-audit 0.22.2 及 cargo-fuzz 0.13.2。唯一直接第三方產品相依為純 Rust 後端的 `flate2 1.1.10`，根套件只依賴本機引擎。兩個自有入口均宣告 `forbid(unsafe_code)`。
 
 ## e99bc0c 的歷史阻塞與提案
