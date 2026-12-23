@@ -1,15 +1,17 @@
-//! 私有整頁重放。任何模組回傳錯誤時捨棄畫布。
+//! 精確核心的整頁重放，只供測試取得真值。任何模組回傳錯誤時捨棄畫布。
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::content::{BlendMode, Event, FillRule, Matrix, PathSegment, Scene, Text};
 use crate::syntax::object::cancelled;
-use crate::{Error, Geometry, Result, Rotation};
+use crate::{Error, Result};
 
 use super::blend::{self, Premul};
 use super::clip::{self, Clip, Proof, Target};
 use super::coverage::Rational as Q;
+pub(crate) use super::page::Failure;
+use super::page::device;
 use super::sample::{Sampler, Transform};
 use super::source::{Precision, Source};
 use super::stroke::section;
@@ -93,29 +95,6 @@ impl Canvas {
         }
         cancelled(cancel)
     }
-}
-
-#[expect(clippy::many_single_char_names, reason = "頁框沿用 PDF 座標記號")]
-fn device(geometry: Geometry, width: usize, height: usize) -> Result<Matrix> {
-    let [l, b, r, t] = geometry.visible;
-    // 重用正式 Geometry 的範圍檢查。用目的尺寸決定每個方向的點到像素比例。
-    geometry.display([l, b])?;
-    let unit = geometry.unit;
-    let (horizontal, vertical, coefficients) = match geometry.rotation {
-        Rotation::R0 => (r - l, t - b, [1., 0., 0., -1., -l, t]),
-        Rotation::R90 => (t - b, r - l, [0., 1., 1., 0., -b, -l]),
-        Rotation::R180 => (r - l, t - b, [-1., 0., 0., 1., r, -b]),
-        Rotation::R270 => (t - b, r - l, [0., -1., -1., 0., t, r]),
-    };
-    let width = f64::from(u32::try_from(width).map_err(|_| Error::Limit)?);
-    let height = f64::from(u32::try_from(height).map_err(|_| Error::Limit)?);
-    let x = unit * (width / (horizontal * unit));
-    let y = unit * (height / (vertical * unit));
-    if !x.is_finite() || !y.is_finite() || x <= 0. || y <= 0. {
-        return Err(Error::InvalidGeometry);
-    }
-    let [a, b, c, d, e, f] = coefficients;
-    Ok(Matrix([a * x, b * y, c * x, d * y, e * x, f * y]))
 }
 
 #[derive(Clone, Copy)]
@@ -566,19 +545,6 @@ impl Replay<'_> {
             SourceKind::Image,
             |x, y| sampler.covered(x, y),
         )
-    }
-}
-
-/// 失敗位置只保留 Scene 索引，不包含文件正文。
-#[derive(Debug)]
-pub(crate) struct Failure {
-    pub(crate) code: Error,
-    pub(crate) event: Option<usize>,
-}
-
-impl From<Error> for Failure {
-    fn from(code: Error) -> Self {
-        Self { code, event: None }
     }
 }
 

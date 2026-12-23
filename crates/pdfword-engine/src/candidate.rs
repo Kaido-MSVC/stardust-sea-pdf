@@ -1,6 +1,6 @@
-//! 帶來源頁面渲染的候選入口，供端到端驗收及效能比較。
+//! 頁面渲染的候選入口，供端到端驗收及效能比較。
 //!
-//! 只交付已取得完整證明的頁面。無法證明或超出額度時回報原因，不改用其他精度的流程。
+//! 含尚未支援的內容或超出資源上限時回報原因，不輸出殘缺畫面，也不改用其他核心。
 //! 正式預設輸出尚未使用此入口。
 
 use std::fmt;
@@ -8,12 +8,35 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::BufferPool;
+use crate::content::Scene;
 use crate::document::{PdfDocument, ReadError};
-use crate::render::{decimal::RenderScene, replay};
+use crate::render::page;
 use crate::{Error, Geometry, Result, Rotation};
 
-/// 輸出長邊上限，單位為像素。
-const MAX_SIDE: f64 = 4096.;
+/// 輸出解析度，單位為每英寸像素數。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Dpi {
+    #[default]
+    D144,
+    D200,
+    D300,
+}
+
+impl Dpi {
+    /// 所有可選的解析度，由低至高。
+    pub const ALL: [Self; 3] = [Self::D144, Self::D200, Self::D300];
+
+    /// 每英寸像素數。
+    #[must_use]
+    pub fn value(self) -> u16 {
+        match self {
+            Self::D144 => 144,
+            Self::D200 => 200,
+            Self::D300 => 300,
+        }
+    }
+}
 
 /// 失敗的階段與位置，不含文件內容。
 #[derive(Debug)]
@@ -23,7 +46,9 @@ pub enum Failure {
     Scene(ReadError),
     /// 頁框無法換算為輸出尺寸。
     Size(Error),
-    /// 指定事件無法在額度內取得證明。沒有事件時為整頁限制。
+    /// 指定解析度下的長邊超過上限。不會自動縮小。
+    Oversize { dpi: Dpi, longest: f64 },
+    /// 指定事件無法渲染。沒有事件時為整頁限制。
     Render { code: Error, event: Option<usize> },
 }
 
@@ -34,8 +59,19 @@ impl Failure {
         let code = match self {
             Self::Scene(error) => error.code,
             Self::Size(code) | Self::Render { code, .. } => *code,
+            Self::Oversize { .. } => return false,
         };
         code == Error::Cancelled
+    }
+}
+
+fn reason(code: Error) -> &'static str {
+    match code {
+        Error::Unsupported => "尚未支援的內容",
+        Error::Limit => "超過資源上限",
+        Error::InvalidGeometry => "座標或數值無效",
+        Error::Cancelled => "已取消",
+        _ => "內部錯誤",
     }
 }
 
@@ -44,11 +80,19 @@ impl fmt::Display for Failure {
         match self {
             Self::Scene(error) => error.fmt(f),
             Self::Size(code) => write!(f, "頁框無效（{code:?}）"),
-            Self::Render {
-                code,
-                event: Some(event),
-            } => write!(f, "事件 {event} 渲染失敗（{code:?}）"),
-            Self::Render { code, event: None } => write!(f, "整頁渲染失敗（{code:?}）"),
+            Self::Oversize { dpi, longest } => write!(
+                f,
+                "{} DPI 時長邊為 {longest:.0} 像素，超過上限 {}，請改用較低的 DPI",
+                dpi.value(),
+                page::MAX_SIDE
+            ),
+            Self::Render { code, event } => {
+                match event {
+                    Some(event) => write!(f, "事件 {event} ")?,
+                    None => f.write_str("整頁")?,
+                }
+                write!(f, "渲染失敗：{}（{code:?}）", reason(*code))
+            }
         }
     }
 }
@@ -57,21 +101,21 @@ impl std::error::Error for Failure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Scene(error) => Some(error),
-            Self::Size(_) | Self::Render { .. } => None,
+            Self::Size(_) | Self::Oversize { .. } | Self::Render { .. } => None,
         }
     }
 }
 
 /// 已解析但尚未渲染的頁面。
 pub struct Page {
-    scene: RenderScene,
+    scene: Scene,
     size: [usize; 2],
     pool: Rc<BufferPool>,
 }
 
-/// 已完成證明的頁面像素。
+/// 已完成渲染的頁面像素。
 pub struct Image {
-    canvas: replay::Canvas,
+    canvas: page::Canvas,
     size: [usize; 2],
     pool: Rc<BufferPool>,
 }
@@ -92,40 +136,46 @@ impl fmt::Debug for Image {
     }
 }
 
-/// 以頁寬兩倍計算輸出尺寸，長邊不超過 4096 像素。
-fn dimensions(geometry: Geometry) -> Result<[usize; 2]> {
+/// 依解析度計算輸出尺寸。長邊超過上限時拒絕，不自動縮小。
+fn dimensions(geometry: Geometry, dpi: Dpi) -> std::result::Result<[usize; 2], Failure> {
     let [left, bottom, right, top] = geometry.visible;
-    let mut points = [
-        (right - left) * geometry.unit,
-        (top - bottom) * geometry.unit,
-    ];
+    let scale = f64::from(dpi.value()) / 72. * geometry.unit;
+    let mut sides = [(right - left) * scale, (top - bottom) * scale];
     if matches!(geometry.rotation, Rotation::R90 | Rotation::R270) {
-        points.swap(0, 1);
+        sides.swap(0, 1);
     }
-    if !points.iter().all(|v| v.is_finite() && *v > 0.) {
-        return Err(Error::InvalidGeometry);
+    if !sides.iter().all(|v| v.is_finite() && *v > 0.) {
+        return Err(Failure::Size(Error::InvalidGeometry));
     }
-    let scale = (MAX_SIDE / points[0].max(points[1])).min(2.);
+    let sides = sides.map(|v| v.round().max(1.));
+    let longest = sides[0].max(sides[1]);
+    if longest > f64::from(page::MAX_SIDE) {
+        return Err(Failure::Oversize { dpi, longest });
+    }
     #[expect(
         clippy::as_conversions,
         clippy::cast_sign_loss,
         clippy::cast_possible_truncation,
         reason = "已限制於 1 至 4096"
     )]
-    let size = points.map(|v| (v * scale).round().clamp(1., MAX_SIDE) as usize);
+    let size = sides.map(|v| v as usize);
     Ok(size)
 }
 
 impl Page {
-    /// 解析一頁並保留座標的數值來源。
+    /// 解析一頁並決定輸出尺寸。
     ///
     /// # Errors
     ///
-    /// 頁碼超出範圍、內容無法解析、超限或取消。
-    pub fn read(doc: &mut PdfDocument<'_>, index: usize) -> std::result::Result<Self, Failure> {
+    /// 頁碼超出範圍、內容無法解析、輸出尺寸過大、超限或取消。
+    pub fn read(
+        doc: &mut PdfDocument<'_>,
+        index: usize,
+        dpi: Dpi,
+    ) -> std::result::Result<Self, Failure> {
         let pool = doc.pool();
-        let scene = RenderScene::read(doc, index).map_err(Failure::Scene)?;
-        let size = dimensions(scene.parts().0.geometry).map_err(Failure::Size)?;
+        let scene = doc.read_scene(index).map_err(Failure::Scene)?;
+        let size = dimensions(scene.geometry, dpi)?;
         Ok(Self { scene, size, pool })
     }
 
@@ -133,11 +183,10 @@ impl Page {
     ///
     /// # Errors
     ///
-    /// 含尚未支援或無法證明的內容、超出額度，或取消。
+    /// 含尚未支援的內容、超出資源上限，或取消。
     pub fn render(&self, cancel: &AtomicBool) -> std::result::Result<Image, Failure> {
-        let settings = replay::Settings::product(self.size);
-        let canvas = replay::render_scene(&self.scene, settings, &self.pool, cancel)
-            .map_err(|replay::Failure { code, event }| Failure::Render { code, event })?;
+        let canvas = page::render(&self.scene, self.size, &self.pool, cancel)
+            .map_err(|page::Failure { code, event }| Failure::Render { code, event })?;
         Ok(Image {
             canvas,
             size: self.size,
@@ -159,10 +208,10 @@ impl Image {
         self.canvas.substitutions
     }
 
-    /// 以精確座標重算後才確定的遮罩數。
+    /// 這一頁用去的工作量，供核對資源上限的餘裕。
     #[must_use]
-    pub fn rechecks(&self) -> usize {
-        self.canvas.rechecks
+    pub fn work(&self) -> usize {
+        self.canvas.work
     }
 
     /// 由上而下逐列交付直通 alpha 的 RGBA8。
@@ -188,19 +237,43 @@ mod tests {
     }
 
     #[test]
-    fn output_size_follows_the_product_rule() {
+    fn output_size_follows_the_resolution() {
         let a4 = [0., 0.028, 595.275, 841.889];
-        for (visible, unit, rotation, size) in [
-            (a4, 1., Rotation::R0, [1191, 1684]),
-            (a4, 1., Rotation::R90, [1684, 1191]),
-            ([0., 0., 3000., 1500.], 1., Rotation::R0, [4096, 2048]),
-            ([0., 0., 100., 50.], 2., Rotation::R180, [400, 200]),
+        for (visible, unit, rotation, dpi, size) in [
+            (a4, 1., Rotation::R0, Dpi::D144, [1191, 1684]),
+            (a4, 1., Rotation::R90, Dpi::D144, [1684, 1191]),
+            (a4, 1., Rotation::R0, Dpi::D200, [1654, 2339]),
+            (a4, 1., Rotation::R0, Dpi::D300, [2480, 3508]),
+            (
+                [0., 0., 100., 50.],
+                2.,
+                Rotation::R180,
+                Dpi::D144,
+                [400, 200],
+            ),
+            (
+                [0., 0., 2048., 1e-3],
+                1.,
+                Rotation::R0,
+                Dpi::D144,
+                [4096, 1],
+            ),
         ] {
-            assert_eq!(dimensions(geometry(visible, unit, rotation)), Ok(size));
+            let result = dimensions(geometry(visible, unit, rotation), dpi);
+            assert_eq!(result.expect("尺寸"), size);
         }
+        let empty = dimensions(geometry([0., 0., 0., 50.], 1., Rotation::R0), Dpi::D144);
+        assert!(matches!(empty, Err(Failure::Size(Error::InvalidGeometry))));
+    }
+
+    #[test]
+    fn oversize_pages_are_refused_instead_of_shrunk() {
+        let page = geometry([0., 0., 3000., 1500.], 1., Rotation::R0);
+        let error = dimensions(page, Dpi::D144).expect_err("過大");
+        assert!(!error.is_cancelled());
         assert_eq!(
-            dimensions(geometry([0., 0., 0., 50.], 1., Rotation::R0)),
-            Err(Error::InvalidGeometry)
+            error.to_string(),
+            "144 DPI 時長邊為 6000 像素，超過上限 4096，請改用較低的 DPI"
         );
     }
 }

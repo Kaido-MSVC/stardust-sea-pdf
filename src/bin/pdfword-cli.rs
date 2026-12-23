@@ -2,20 +2,33 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
+use pdfword_engine::candidate::Dpi;
 use pdfword_engine::document::PdfDocument;
 use pdfword_engine::{Limits, MAX_INPUT_BYTES};
 
-const USAGE: &str = "用法：pdfword-cli --inspect <PDF 路徑>\n      pdfword-cli --convert <PDF 路徑> <DOCX 路徑>\n      pdfword-cli --render-candidate <PDF 路徑> <既有資料夾>（驗收用，逐頁輸出 PNG）";
+const USAGE: &str = "用法：pdfword-cli --inspect <PDF 路徑>\n      pdfword-cli --convert <PDF 路徑> <DOCX 路徑>\n      pdfword-cli --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300]（驗收用，逐頁輸出 PNG，預設 144）";
+
+/// 解析輸出資料夾之後的參數。沒有參數時採用預設值，無法辨識時為 `None`。
+fn resolution(rest: &[OsString]) -> Option<Dpi> {
+    match rest {
+        [] => Some(Dpi::default()),
+        [name, value] if name == "--dpi" => Dpi::ALL
+            .into_iter()
+            .find(|dpi| *value == *dpi.value().to_string()),
+        _ => None,
+    }
+}
 
 /// 任何一頁未能輸出都以失敗結束。
-fn render_pages(input: &[u8], folder: &Path, cancel: &AtomicBool) -> ExitCode {
-    match pdfword::pages::render(input, folder, cancel, io::stdout().lock()) {
+fn render_pages(input: &[u8], folder: &Path, dpi: Dpi, cancel: &AtomicBool) -> ExitCode {
+    match pdfword::pages::render(input, folder, dpi, cancel, io::stdout().lock()) {
         Ok(outcome) if outcome.failed == 0 => ExitCode::SUCCESS,
         Ok(outcome) => {
             eprintln!("{} 頁中有 {} 頁未輸出", outcome.pages, outcome.failed);
@@ -30,14 +43,16 @@ fn render_pages(input: &[u8], folder: &Path, cancel: &AtomicBool) -> ExitCode {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    let (Some(command), Some(path), output, None) =
-        (args.next(), args.next(), args.next(), args.next())
-    else {
+    let (Some(command), Some(path), output) = (args.next(), args.next(), args.next()) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    let rest: Vec<_> = args.collect();
+    let render = command == "--render-candidate" && output.is_some();
+    let dpi = resolution(&rest);
     if !((command == "--inspect" && output.is_none())
-        || ((command == "--convert" || command == "--render-candidate") && output.is_some()))
+        || (command == "--convert" && output.is_some() && rest.is_empty())
+        || (render && dpi.is_some()))
     {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -58,7 +73,8 @@ fn main() -> ExitCode {
     let cancel = AtomicBool::new(false);
     if let Some(output) = output {
         if command == "--render-candidate" {
-            return render_pages(&input, Path::new(&output), &cancel);
+            let dpi = dpi.unwrap_or_default();
+            return render_pages(&input, Path::new(&output), dpi, &cancel);
         }
         let result = pdfword::convert::prepare(&input, &cancel).and_then(|(pages, size)| {
             pdfword::output::commit_docx(Path::new(&output), &pages, size, &cancel)
@@ -93,6 +109,31 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolution_accepts_only_listed_values() {
+        let parse = |rest: &[&str]| {
+            let rest: Vec<_> = rest.iter().map(OsString::from).collect();
+            resolution(&rest)
+        };
+        assert_eq!(parse(&[]), Some(Dpi::D144));
+        assert_eq!(parse(&["--dpi", "200"]), Some(Dpi::D200));
+        assert_eq!(parse(&["--dpi", "300"]), Some(Dpi::D300));
+        for bad in [
+            &["--dpi"][..],
+            &["--dpi", "96"],
+            &["--dpi", "0144"],
+            &["200"],
+            &["--dpi", "200", "x"],
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?}");
         }
     }
 }

@@ -20,7 +20,7 @@ impl Matrix {
     const IDENTITY: Self = Self([1., 0., 0., 1., 0., 0.]);
 
     #[expect(clippy::many_single_char_names, reason = "係數沿用 PDF 仿射矩陣記號")]
-    fn compose(self, local: Self) -> Result<Self> {
+    pub(crate) fn compose(self, local: Self) -> Result<Self> {
         let [a, b, c, d, e, f] = self.0;
         let [u, v, w, x, y, z] = local.0;
         let matrix = [
@@ -76,8 +76,10 @@ pub struct GlyphOutline {
     pub advance: Option<f64>,
     pub(crate) segments: crate::buffers::ManagedVec<PathSegment>,
     /// 座標與字型輪廓在任一軸的最大差距，單位為字型單位。
+    #[cfg_attr(not(test), expect(dead_code, reason = "精確核心專用"))]
     pub(crate) error: f64,
     /// 座標的真值是否為 1/384 的整數倍。
+    #[cfg_attr(not(test), expect(dead_code, reason = "精確核心專用"))]
     pub(crate) lattice: bool,
 }
 

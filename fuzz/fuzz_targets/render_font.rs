@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use libfuzzer_sys::fuzz_target;
 use pdfword_engine::Limits;
-use pdfword_engine::candidate::Page;
+use pdfword_engine::candidate::{Dpi, Page};
 use pdfword_engine::document::PdfDocument;
 
 const FAMILY: &str = "DFKaiSho-SB";
@@ -128,7 +128,7 @@ fuzz_target!(|data: &[u8]| {
     let pdf = document(&font, content);
     let cancel = AtomicBool::new(false);
     let mut doc = PdfDocument::open(&pdf, Limits::default(), &cancel).expect("合成文件有效");
-    if let Ok(page) = Page::read(&mut doc, 0) {
+    if let Ok(page) = Page::read(&mut doc, 0, Dpi::D144) {
         if let Ok(image) = page.render(&cancel) {
             let [width, height] = image.size();
             let mut bytes = 0;

@@ -1,0 +1,453 @@
+//! 整頁重放。以 f64 填色核心與整數混色依繪製順序完成一頁，契約見 ADR-019。
+//!
+//! 任何事件失敗時捨棄整張畫布，不改用其他核心。
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+
+use super::flat::stroke::{self, Join, Pen};
+use super::flat::{Meter, Point, Raster, Run, Window, meet};
+use super::pixel::{Paint, Pixel, straight};
+use crate::buffers::{BufferPool, ManagedVec};
+use crate::content::{ClipShape, Event, FillRule, Matrix, Path, PathSegment, Scene, Text};
+use crate::syntax::object::cancelled;
+use crate::{Error, Geometry, Result, Rotation};
+
+/// 輸出邊長上限，單位為像素。
+pub(crate) const MAX_SIDE: u32 = 4096;
+/// 單次填色或描邊的邊數上限。十頁 300 DPI 實測最大 9,662。
+const MAX_EDGES: usize = 1 << 17;
+/// 單次填色或描邊的工作量上限。十頁 300 DPI 實測最大 23,426,082。
+const PAINT_WORK: usize = 1 << 28;
+/// 整頁的工作量上限。十頁 300 DPI 實測最大 134,272,167。
+const PAGE_WORK: usize = 1 << 31;
+
+/// 資源上限。測試以較小的值驗證拒絕。
+#[derive(Clone, Copy)]
+struct Limits {
+    edges: usize,
+    paint: usize,
+    page: usize,
+}
+
+const PRODUCT: Limits = Limits {
+    edges: MAX_EDGES,
+    paint: PAINT_WORK,
+    page: PAGE_WORK,
+};
+
+/// 失敗位置只保留 Scene 索引，不包含文件正文。
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub(crate) code: Error,
+    pub(crate) event: Option<usize>,
+}
+
+impl From<Error> for Failure {
+    fn from(code: Error) -> Self {
+        Self { code, event: None }
+    }
+}
+
+/// 已完成的頁面，像素為預乘 alpha。
+pub(crate) struct Canvas {
+    pixels: ManagedVec<Pixel>,
+    width: usize,
+    /// 以無墨色替代、沒有原始輪廓的文字事件數。
+    pub(crate) substitutions: usize,
+    /// 這一頁用去的工作量。
+    pub(crate) work: usize,
+}
+
+impl Canvas {
+    /// 由上而下逐列交付直通 alpha 的 RGBA8。
+    pub(crate) fn rows(
+        self,
+        pool: &Rc<BufferPool>,
+        cancel: &AtomicBool,
+        mut sink: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        cancelled(cancel)?;
+        let mut row = ManagedVec::new(pool);
+        row.resize(self.width.checked_mul(4).ok_or(Error::Limit)?, 0_u8)?;
+        for source in self.pixels.chunks_exact(self.width) {
+            cancelled(cancel)?;
+            for (&pixel, output) in source.iter().zip(row.chunks_exact_mut(4)) {
+                output.copy_from_slice(&straight(pixel));
+            }
+            sink(&row)?;
+        }
+        cancelled(cancel)
+    }
+}
+
+#[expect(clippy::many_single_char_names, reason = "頁框沿用 PDF 座標記號")]
+/// 頁面座標到裝置像素的映射，只含縮放、翻轉與直角旋轉。
+pub(super) fn device(geometry: Geometry, width: usize, height: usize) -> Result<Matrix> {
+    let [l, b, r, t] = geometry.visible;
+    // 重用正式 Geometry 的範圍檢查。用目的尺寸決定每個方向的點到像素比例。
+    geometry.display([l, b])?;
+    let unit = geometry.unit;
+    let (horizontal, vertical, coefficients) = match geometry.rotation {
+        Rotation::R0 => (r - l, t - b, [1., 0., 0., -1., -l, t]),
+        Rotation::R90 => (t - b, r - l, [0., 1., 1., 0., -b, -l]),
+        Rotation::R180 => (r - l, t - b, [-1., 0., 0., 1., r, -b]),
+        Rotation::R270 => (t - b, r - l, [0., -1., -1., 0., t, r]),
+    };
+    let width = f64::from(u32::try_from(width).map_err(|_| Error::Limit)?);
+    let height = f64::from(u32::try_from(height).map_err(|_| Error::Limit)?);
+    let x = unit * (width / (horizontal * unit));
+    let y = unit * (height / (vertical * unit));
+    if !x.is_finite() || !y.is_finite() || x <= 0. || y <= 0. {
+        return Err(Error::InvalidGeometry);
+    }
+    let [a, b, c, d, e, f] = coefficients;
+    Ok(Matrix([a * x, b * y, c * x, d * y, e * x, f * y]))
+}
+
+struct Replay<'a> {
+    scene: &'a Scene,
+    map: Matrix,
+    size: [usize; 2],
+    /// 整張畫布的裝置座標範圍。
+    whole: Window,
+    raster: Raster<'a>,
+    runs: ManagedVec<Run>,
+    canvas: Canvas,
+}
+
+/// 事件的裁切：頁面座標的外接矩形與裁切鏈。
+#[derive(Clone, Copy)]
+struct Clip {
+    rect: Option<[f64; 4]>,
+    node: Option<usize>,
+}
+
+pub(crate) fn render(
+    scene: &Scene,
+    size: [usize; 2],
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> std::result::Result<Canvas, Failure> {
+    run(scene, size, PRODUCT, pool, cancel)
+}
+
+fn run(
+    scene: &Scene,
+    size: [usize; 2],
+    limits: Limits,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> std::result::Result<Canvas, Failure> {
+    let [width, height] = size;
+    let mut whole = [0.; 4];
+    for (slot, pixels) in whole[2..].iter_mut().zip(size) {
+        let pixels = u32::try_from(pixels).map_err(|_| Error::Limit)?;
+        if !(1..=MAX_SIDE).contains(&pixels) {
+            return Err(Error::Limit.into());
+        }
+        *slot = f64::from(pixels);
+    }
+    let map = device(scene.geometry, width, height)?;
+    let mut raster = Raster::new(
+        pool,
+        Meter::new(limits.page, limits.paint, cancel),
+        limits.edges,
+    );
+    let mut pixels = ManagedVec::new(pool);
+    let count = width.checked_mul(height).ok_or(Error::Limit)?;
+    pixels.reserve_total(count)?;
+    while pixels.len() < count {
+        cancelled(cancel)?;
+        pixels.resize(count.min(pixels.len() + 65536), [0; 4])?;
+    }
+    raster.meter.next();
+    let mut replay = Replay {
+        scene,
+        map,
+        size,
+        whole,
+        raster,
+        runs: ManagedVec::new(pool),
+        canvas: Canvas {
+            pixels,
+            width,
+            substitutions: 0,
+            work: 0,
+        },
+    };
+    for (index, event) in scene.events.iter().enumerate() {
+        replay.event(event).map_err(|code| Failure {
+            code,
+            event: Some(index),
+        })?;
+    }
+    cancelled(cancel)?;
+    replay.canvas.work = limits.page - replay.raster.meter.left();
+    Ok(replay.canvas)
+}
+
+impl Replay<'_> {
+    fn event(&mut self, event: &Event) -> Result<()> {
+        match event {
+            // 只影響後續事件的裁切，後續事件的裁切鏈已包含它。
+            Event::TextClip(_) => Ok(()),
+            Event::Path(path) => self.path(path),
+            Event::Text(text) => self.text(text),
+            Event::Image(_) => Err(Error::Unsupported),
+        }
+    }
+
+    fn path(&mut self, path: &Path) -> Result<()> {
+        let clip = Clip {
+            rect: path.clip,
+            node: path.clip_id,
+        };
+        let map = self.map;
+        if let Some((color, rule)) = path.fill {
+            let paint = Paint::new(color, path.fill_alpha, path.blend_mode)?;
+            self.paint(clip, rule, paint, |raster| {
+                raster.path(&path.segments, |p| map.point(p))
+            })?;
+        }
+        let Some(color) = path.stroke else {
+            return Ok(());
+        };
+        let pen = Pen {
+            to_user: inverse(path.stroke_ctm)?,
+            device: map.compose(path.stroke_ctm)?,
+            width: path.line_width,
+            join: match path.line_join {
+                0 => Join::Miter,
+                1 => Join::Round,
+                2 => Join::Bevel,
+                _ => return Err(Error::Unsupported),
+            },
+            miter: path.miter_limit,
+        };
+        // 本階段只接受表格與框線所需的形狀。其他描邊明確拒絕。
+        let supported = match path.segments[..] {
+            [PathSegment::Move(_), PathSegment::Line(_)] => path.line_cap == 0,
+            [
+                PathSegment::Move(_),
+                PathSegment::Line(_),
+                PathSegment::Line(_),
+                PathSegment::Line(_),
+                PathSegment::Close,
+            ] => true,
+            _ => false,
+        };
+        // 線寬零是裝置髮絲線，另有規則。
+        if !supported || !path.dash.is_empty() || path.line_width == 0. {
+            return Err(Error::Unsupported);
+        }
+        let paint = Paint::new(color, path.stroke_alpha, path.blend_mode)?;
+        self.paint(clip, FillRule::NonZero, paint, |raster| {
+            stroke::outline(raster, pen, &path.segments)
+        })
+    }
+
+    fn text(&mut self, text: &Text) -> Result<()> {
+        if text.char_proc || matches!(text.mode, 3 | 7) {
+            return Ok(());
+        }
+        // 未嵌入空白沒有墨色，文字位移已在 Scene 結算。逐件計數供回報。
+        if text.outline.is_none() && text.synthetic_blank.is_some() {
+            self.canvas.substitutions += 1;
+            return Ok(());
+        }
+        // 缺少輪廓不能推定為空白。已取得且零段的輪廓才沒有墨色。
+        let outline = text.outline.as_ref().ok_or(Error::Unsupported)?.segments();
+        if outline.is_empty() {
+            return Ok(());
+        }
+        let clip = Clip {
+            rect: text.clip,
+            node: text.clip_id,
+        };
+        if !matches!(text.mode, 0 | 2 | 4) {
+            return Err(Error::Unsupported);
+        }
+        let whole = self.map.compose(text.glyph_transform)?;
+        let paint = Paint::new(text.fill, text.fill_alpha, text.blend_mode)?;
+        self.paint(clip, FillRule::NonZero, paint, |raster| {
+            raster.path(outline, |p| whole.point(p))
+        })?;
+        if text.mode != 2 {
+            return Ok(());
+        }
+        let style = &text.stroke_style;
+        if style.join != 0
+            || !style.dash.is_empty()
+            || style.width == 0.
+            || (style.cap != 0 && !closed(outline))
+        {
+            return Err(Error::Unsupported);
+        }
+        let pen = Pen {
+            to_user: inverse(style.ctm)?.compose(text.glyph_transform)?,
+            device: self.map.compose(style.ctm)?,
+            width: style.width,
+            join: Join::Miter,
+            miter: style.miter,
+        };
+        let paint = Paint::new(text.stroke, text.stroke_alpha, text.blend_mode)?;
+        self.paint(clip, FillRule::NonZero, paint, |raster| {
+            stroke::outline(raster, pen, outline)
+        })
+    }
+
+    /// 建立填色層與裁切層，再將交集疊到畫布。每次呼叫使用一份工作量上限。
+    fn paint<'s>(
+        &'s mut self,
+        clip: Clip,
+        rule: FillRule,
+        paint: Paint,
+        build: impl FnOnce(&mut Raster<'_>) -> Result<()> + 's,
+    ) -> Result<()> {
+        self.raster.meter.next();
+        self.raster.clear();
+        self.raster.layer(rule)?;
+        build(&mut self.raster)?;
+        let window = self.clip(clip)?;
+        self.raster.render(window, &mut self.runs)?;
+        for run in self.runs.iter() {
+            self.raster.meter.pay(1 + run.end - run.start)?;
+            let row = run.y.checked_mul(self.size[0]).ok_or(Error::Limit)?;
+            let pixels = self
+                .canvas
+                .pixels
+                .get_mut(row + run.start..row + run.end)
+                .ok_or(Error::InvalidGeometry)?;
+            // 區間內的目的像素多半相同，沿用上一次的結果。
+            let mut last = None;
+            for pixel in pixels {
+                let result = match last {
+                    Some((before, result)) if before == *pixel => result,
+                    _ => paint.over(*pixel, run.alpha),
+                };
+                last = Some((*pixel, result));
+                *pixel = result;
+            }
+        }
+        Ok(())
+    }
+
+    /// 軸對齊的矩形裁切併入視窗，其餘各成一層。
+    fn clip(&mut self, clip: Clip) -> Result<Window> {
+        let mut window = self.whole;
+        if let Some([l, b, r, t]) = clip.rect {
+            if ![l, b, r, t].iter().all(|v| v.is_finite()) {
+                return Err(Error::InvalidGeometry);
+            }
+            // 空矩形不可因重新排序座標而變成有面積。
+            if !(l < r && b < t) {
+                return Ok([0.; 4]);
+            }
+            window = meet(window, self.rectangle([l, b], [r, t])?);
+        }
+        let scene = self.scene;
+        let mut next = clip.node;
+        while let Some(id) = next {
+            self.raster.meter.pay(1)?;
+            let node = scene.clips.get(id).ok_or(Error::InvalidGeometry)?;
+            if node.parent.is_some_and(|parent| parent >= id) {
+                return Err(Error::InvalidGeometry);
+            }
+            next = node.parent;
+            let map = self.map;
+            match &node.shape {
+                ClipShape::Path(path) => {
+                    if let Some([a, b]) = diagonal(path.segments()) {
+                        window = meet(window, self.rectangle(a, b)?);
+                    } else {
+                        self.raster.layer(path.fill_rule)?;
+                        self.raster.path(path.segments(), |p| map.point(p))?;
+                    }
+                }
+                ClipShape::Text(clip) => {
+                    self.raster.layer(FillRule::NonZero)?;
+                    for &index in clip.glyph_events() {
+                        let Some(Event::Text(text)) = scene.events.get(index) else {
+                            return Err(Error::InvalidGeometry);
+                        };
+                        let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
+                        let whole = map.compose(text.glyph_transform)?;
+                        self.raster.path(outline.segments(), |p| whole.point(p))?;
+                    }
+                }
+            }
+        }
+        Ok(window)
+    }
+
+    /// 頁面座標的對角兩點在裝置上的範圍。頁面映射只含直角旋轉，矩形仍是矩形。
+    fn rectangle(&self, a: Point, b: Point) -> Result<Window> {
+        let (p, q) = (self.map.point(a)?, self.map.point(b)?);
+        Ok([
+            p[0].min(q[0]),
+            p[1].min(q[1]),
+            p[0].max(q[0]),
+            p[1].max(q[1]),
+        ])
+    }
+}
+
+#[expect(clippy::float_cmp, reason = "矩形的角點必須共用完全相同的座標")]
+#[expect(clippy::many_single_char_names, reason = "依序為矩形的四個角")]
+/// 路徑恰為軸對齊矩形時，回傳對角兩點。
+fn diagonal(segments: &[PathSegment]) -> Option<[Point; 2]> {
+    let segments = match segments {
+        [rest @ .., PathSegment::Close] => rest,
+        all => all,
+    };
+    let (
+        &[
+            PathSegment::Move(a),
+            PathSegment::Line(b),
+            PathSegment::Line(c),
+            PathSegment::Line(d),
+        ],
+        rest,
+    ) = segments.split_first_chunk::<4>()?
+    else {
+        return None;
+    };
+    let returned = match rest {
+        [] => true,
+        &[PathSegment::Line(e)] => e == a,
+        _ => false,
+    };
+    let sides = [[a[0], c[1]], [c[0], a[1]]];
+    (returned && ([b, d] == sides || [d, b] == sides)).then_some([a, c])
+}
+
+/// 每個子路徑都以 `Close` 結束。
+fn closed(segments: &[PathSegment]) -> bool {
+    let ends = segments
+        .windows(2)
+        .all(|pair| !matches!(pair[1], PathSegment::Move(_)) || pair[0] == PathSegment::Close);
+    ends && segments.last() == Some(&PathSegment::Close)
+}
+
+#[expect(clippy::many_single_char_names, reason = "係數沿用 PDF 仿射矩陣記號")]
+fn inverse(matrix: Matrix) -> Result<Matrix> {
+    let [a, b, c, d, e, f] = matrix.0;
+    let det = a * d - b * c;
+    let result = [
+        d / det,
+        -b / det,
+        -c / det,
+        a / det,
+        (c * f - d * e) / det,
+        (b * e - a * f) / det,
+    ];
+    // 行列式為零時係數是無限大或 NaN。
+    if result.iter().all(|v| v.is_finite()) {
+        Ok(Matrix(result))
+    } else {
+        Err(Error::InvalidGeometry)
+    }
+}
+
+#[cfg(test)]
+mod tests;

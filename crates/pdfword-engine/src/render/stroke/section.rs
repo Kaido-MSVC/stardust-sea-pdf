@@ -1287,6 +1287,33 @@ fn report(t: &Trial<'_>, segments: &[PathSegment], result: &Result<Mask>, dims: 
     }
 }
 
+/// 供 f64 核心對照的閉合輪廓描邊真值，畫布為 `dims`。
+pub(in crate::render) fn truth(
+    segments: &[PathSegment],
+    [width, miter]: [f64; 2],
+    [user, page]: [Matrix; 2],
+    dims: [usize; 2],
+) -> Result<Vec<u8>> {
+    let pool = BufferPool::new(256 << 20);
+    let cancel = AtomicBool::new(false);
+    let device = Affine::new(page)?.compose(Affine::new(user)?)?;
+    let pen = Pen {
+        device,
+        to_user: Affine::new(user)?.inverse()?,
+        radius: width * 0.5,
+        miter: I::at(miter),
+        clip: None,
+    };
+    let job = inspect(&pen, segments, dims, &mut Meter::new(&cancel))?;
+    let mask = job.render(segments, dims, CAP, &pool, &cancel)?;
+    let mut output = vec![0; dims[0] * dims[1]];
+    for run in mask.runs.iter() {
+        let row = run.y * dims[0];
+        output[row + run.start..row + run.end].fill(run.alpha);
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

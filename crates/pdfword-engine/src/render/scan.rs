@@ -506,13 +506,7 @@ fn prepare<'a>(
     Ok((table, winding))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Run {
-    pub(super) y: usize,
-    pub(super) start: usize,
-    pub(super) end: usize,
-    pub(super) alpha: u8,
-}
+pub(super) use super::flat::Run;
 
 fn add_span(
     cuts: &mut ManagedVec<(usize, Q)>,
