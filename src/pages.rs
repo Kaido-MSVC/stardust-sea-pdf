@@ -3,12 +3,13 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use stardust_sea_pdf_engine::candidate::{Dpi, Image, Page};
 use stardust_sea_pdf_engine::document::PdfDocument;
-use stardust_sea_pdf_engine::{Error, Limits};
+use stardust_sea_pdf_engine::{Error, InstalledFonts, Limits};
 
 use crate::jpg::{self, Quality};
 use crate::output;
@@ -19,6 +20,16 @@ use crate::png::Encoder;
 pub struct Outcome {
     pub pages: usize,
     pub failed: usize,
+}
+
+/// 頁面圖片的輸出設定。
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    pub dpi: Dpi,
+    /// JPG 品質，PNG 不使用。
+    pub quality: Quality,
+    /// 未嵌入的字型改用已安裝的字型。預設不使用，遇到未嵌入的字型即回報錯誤。
+    pub installed_fonts: Option<Arc<InstalledFonts>>,
 }
 
 /// 一頁無法寫出時的處理方式。
@@ -43,29 +54,36 @@ fn unwritable(error: &io::Error) -> String {
 pub fn render(
     bytes: &[u8],
     folder: &Path,
-    dpi: Dpi,
+    options: &Options,
     cancel: &AtomicBool,
     report: impl Write,
 ) -> Result<Outcome, String> {
-    each(bytes, folder, dpi, cancel, report, |image, number, _| {
-        let write = |e: io::Error| Stop::All(unwritable(&e));
-        let mut encoder = Encoder::new(image.size()).map_err(write)?;
-        let mut failure = None;
-        image
-            .rows(cancel, |row| {
-                encoder.row(row).map_err(|e| {
-                    failure = Some(e);
-                    Error::Render
+    each(
+        bytes,
+        folder,
+        options,
+        cancel,
+        report,
+        |image, number, _| {
+            let write = |e: io::Error| Stop::All(unwritable(&e));
+            let mut encoder = Encoder::new(image.size()).map_err(write)?;
+            let mut failure = None;
+            image
+                .rows(cancel, |row| {
+                    encoder.row(row).map_err(|e| {
+                        failure = Some(e);
+                        Error::Render
+                    })
                 })
-            })
-            .map_err(|code| {
-                failure
-                    .take()
-                    .map_or_else(|| Stop::All(format!("輸出失敗（{code:?}）")), write)
-            })?;
-        let target = folder.join(format!("page-{number:04}.png"));
-        output::commit(&target, cancel, |file| encoder.finish(file)).map_err(write)
-    })
+                .map_err(|code| {
+                    failure
+                        .take()
+                        .map_or_else(|| Stop::All(format!("輸出失敗（{code:?}）")), write)
+                })?;
+            let target = folder.join(format!("page-{number:04}.png"));
+            output::commit(&target, cancel, |file| encoder.finish(file)).map_err(write)
+        },
+    )
 }
 
 /// 將每頁寫成「`stem`-頁碼.jpg」，並逐頁回報結果與耗時。
@@ -80,19 +98,19 @@ pub fn export(
     bytes: &[u8],
     folder: &Path,
     stem: &OsStr,
-    (dpi, quality): (Dpi, Quality),
+    options: &Options,
     cancel: &AtomicBool,
     report: impl Write,
 ) -> Result<Outcome, String> {
     each(
         bytes,
         folder,
-        dpi,
+        options,
         cancel,
         report,
         |image, number, total| {
             output::commit(&folder.join(name(stem, number, total)), cancel, |file| {
-                jpg::write(&image, dpi, quality, cancel, file)
+                jpg::write(&image, options.dpi, options.quality, cancel, file)
             })
             .map_err(|error| match error.kind() {
                 io::ErrorKind::Interrupted => Stop::All("已取消".into()),
@@ -115,7 +133,7 @@ fn name(stem: &OsStr, number: usize, total: usize) -> OsString {
 fn each(
     bytes: &[u8],
     folder: &Path,
-    dpi: Dpi,
+    options: &Options,
     cancel: &AtomicBool,
     mut report: impl Write,
     mut save: impl FnMut(Image, usize, usize) -> Result<(), Stop>,
@@ -125,6 +143,9 @@ fn each(
         return Err("輸出資料夾不存在".into());
     }
     let mut pdf = PdfDocument::open(bytes, Limits::default(), cancel).map_err(|e| e.to_string())?;
+    if let Some(fonts) = &options.installed_fonts {
+        pdf.use_installed_fonts(Arc::clone(fonts));
+    }
     let mut outcome = Outcome {
         pages: pdf.pages().len(),
         failed: 0,
@@ -132,15 +153,19 @@ fn each(
     for index in 0..outcome.pages {
         let number = index + 1;
         let start = Instant::now();
-        let page = Page::read(&mut pdf, index, dpi);
+        let page = Page::read(&mut pdf, index, options.dpi);
         let parsed = start.elapsed();
         let start = Instant::now();
         let image = page.and_then(|page| {
             let image = page.render(cancel)?;
-            Ok((image, page.warnings().to_vec()))
+            Ok((
+                image,
+                page.warnings().to_vec(),
+                page.font_substitutions().to_vec(),
+            ))
         });
         let rendered = start.elapsed();
-        let (image, warnings) = match image {
+        let (image, warnings, substitutions) = match image {
             Ok(image) => image,
             Err(error) if error.is_cancelled() => return Err("已取消".into()),
             Err(error) => {
@@ -169,6 +194,10 @@ fn each(
             start.elapsed().as_secs_f64() * 1e3,
         )
         .map_err(write)?;
+        for used in substitutions {
+            let (requested, installed) = (used.requested, used.installed);
+            writeln!(report, "第 {number} 頁替代字型：{requested} → {installed}").map_err(write)?;
+        }
         for warning in warnings {
             writeln!(report, "第 {number} 頁警告：{warning}").map_err(write)?;
         }

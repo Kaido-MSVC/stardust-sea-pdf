@@ -4,11 +4,13 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::content::{Interpreter, Scene};
 use crate::filters::Decoded;
+use crate::font::installed::InstalledFonts;
 use crate::font::name;
 use crate::render::numeric::Trace;
 use crate::syntax::number::Decimal;
@@ -212,6 +214,13 @@ impl<'a> PdfDocument<'a> {
     /// 依順序列出所有頁面。
     pub fn pages(&self) -> &[PageSpec] {
         &self.pages
+    }
+
+    /// 未嵌入的字型改用名稱相符的已安裝字型繪製。預設不使用。
+    ///
+    /// 字型檔計入文件的緩衝區上限，替代的字型列於 [`Scene::substitutions`]。
+    pub fn use_installed_fonts(&mut self, fonts: Arc<InstalledFonts>) {
+        self.resolver.use_installed_fonts(fonts);
     }
 
     pub(crate) fn pool(&self) -> Rc<BufferPool> {

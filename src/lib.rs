@@ -9,16 +9,20 @@
 //! ```
 //! use std::sync::atomic::AtomicBool;
 //! use stardust_sea_pdf::engine::candidate::Dpi;
-//! use stardust_sea_pdf::{jpg::Quality, pages};
+//! use stardust_sea_pdf::{jpg::Quality, pages::{self, Options}};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! # let pdf = include_bytes!("../crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/vertical.pdf");
 //! # let folder = std::env::temp_dir().join(format!("stardust-sea-pdf-doc-jpg-{}", std::process::id()));
 //! # std::fs::create_dir_all(&folder)?;
 //! let cancel = AtomicBool::new(false);
-//! let quality = Quality::new(90).ok_or("品質為 1 至 100")?;
+//! let options = Options {
+//!     dpi: Dpi::D200,
+//!     quality: Quality::new(90).ok_or("品質為 1 至 100")?,
+//!     ..Options::default()
+//! };
 //! let mut log = Vec::new();
-//! let outcome = pages::export(pdf, &folder, "photo".as_ref(), (Dpi::D144, quality), &cancel, &mut log)?;
+//! let outcome = pages::export(pdf, &folder, "photo".as_ref(), &options, &cancel, &mut log)?;
 //! assert_eq!(outcome.failed, 0);
 //! assert!(folder.join("photo-001.jpg").is_file());
 //! # std::fs::remove_dir_all(&folder)?;

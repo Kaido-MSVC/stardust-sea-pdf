@@ -39,17 +39,21 @@ git-fetch-with-cli = true
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use stardust_sea_pdf::engine::candidate::Dpi;
-use stardust_sea_pdf::{jpg::Quality, pages};
+use stardust_sea_pdf::{jpg::Quality, pages::{self, Options}};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pdf = std::fs::read("input.pdf")?;
-    let quality = Quality::new(90).ok_or("品質為 1 至 100")?;
+    let options = Options {
+        dpi: Dpi::D200,
+        quality: Quality::new(90).ok_or("品質為 1 至 100")?,
+        ..Options::default()
+    };
     let cancel = AtomicBool::new(false);
     let outcome = pages::export(
         &pdf,
         Path::new("output"),
         "photo".as_ref(),
-        (Dpi::D144, quality),
+        &options,
         &cancel,
         std::io::stdout(),
     )?;

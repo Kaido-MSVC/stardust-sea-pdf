@@ -219,6 +219,8 @@ struct Mark {
     clips: usize,
     masks: usize,
     missing: usize,
+    installable: bool,
+    substitutions: usize,
 }
 
 /// 只影響單一註解的錯誤。取消與資源上限會停止整頁。
@@ -357,6 +359,8 @@ impl<'pdf> Interpreter<'_, 'pdf> {
             clips: self.clips.len(),
             masks: self.masks.len(),
             missing: self.missing.len(),
+            installable: self.installable,
+            substitutions: self.substitutions.len(),
         }
     }
 
@@ -366,6 +370,8 @@ impl<'pdf> Interpreter<'_, 'pdf> {
         self.clips.truncate(mark.clips);
         self.masks.truncate(mark.masks);
         self.missing.truncate(mark.missing);
+        self.installable = mark.installable;
+        self.substitutions.truncate(mark.substitutions);
         self.painting.forget(mark.events, mark.clips, mark.masks);
         self.current = None;
     }

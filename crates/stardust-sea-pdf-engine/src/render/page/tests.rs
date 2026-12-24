@@ -9,6 +9,7 @@ mod annotations;
 mod color;
 mod effects;
 mod images;
+mod installed;
 mod lines;
 mod producers;
 

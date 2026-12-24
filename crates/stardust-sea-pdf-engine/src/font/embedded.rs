@@ -27,6 +27,7 @@ use crate::syntax::resolver::Resolver;
 use crate::{Error, Result};
 
 use super::hint::Interpreter;
+use super::installed::Loaded;
 use super::type1::Type1;
 use super::{name, with_value};
 
@@ -45,6 +46,16 @@ enum Program {
     Sfnt(ManagedVec<u8>),
     Cff(ManagedVec<u8>),
     Type1(Box<Type1>),
+    Installed(Loaded),
+}
+
+/// 已安裝字型尋找字形的依據。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lookup {
+    /// 編碼給出的字元。
+    Character,
+    /// 字型內建的字碼對照，沒有對照時再用字元。
+    Builtin,
 }
 
 /// 一個來源字碼及 PDF 編碼提供的查找依據。
@@ -114,6 +125,16 @@ impl Embedded {
         }))
     }
 
+    pub(super) fn installed(font: Loaded, lookup: Lookup) -> Self {
+        Self {
+            program: Program::Installed(font),
+            cid_map: None,
+            builtin_truetype_encoding: lookup == Lookup::Builtin,
+            interpreter: OnceCell::new(),
+            relies_on_programs: OnceCell::new(),
+        }
+    }
+
     pub(super) fn outline(
         &self,
         key: GlyphKey<'_>,
@@ -126,6 +147,9 @@ impl Embedded {
             Program::Cff(data) => cff_outline(data, None, key, &mut pen)?,
             Program::Sfnt(data) => self.sfnt_outline(data, key, &mut pen, pool, cancel)?,
             Program::Type1(font) => type1_outline(font, key, &mut pen)?,
+            Program::Installed(font) => {
+                self.installed_outline(font, key, &mut pen, pool, cancel)?
+            }
         };
         pen.check()?;
         #[cfg(test)]
@@ -155,10 +179,7 @@ impl Embedded {
         cancel: &AtomicBool,
     ) -> Result<Option<OutlineInfo>> {
         let font = FontRef::new(data).map_err(|_| Error::Malformed)?;
-        let upem = font.head().map_err(|_| Error::Malformed)?.units_per_em();
-        if upem == 0 {
-            return Err(Error::Malformed);
-        }
+        let upem = units_per_em(&font)?;
         if let Some(data) = font.data_for_tag(Tag::new(b"CFF ")) {
             let mut info = cff_outline(data.as_bytes(), Some(i32::from(upem)), key, pen)?;
             if let Some((gid, _, advance)) = &mut info {
@@ -184,14 +205,62 @@ impl Embedded {
             key.character.and_then(|ch| font.charmap().map(ch))
         };
         let Some(gid) = gid else { return Ok(None) };
+        self.glyf_outline(&font, gid, upem, pen, pool, cancel)
+            .map(Some)
+    }
+
+    /// 已安裝的字型一律由字元查字形。符號字型的對照以字碼為準。
+    fn installed_outline(
+        &self,
+        loaded: &Loaded,
+        key: GlyphKey<'_>,
+        pen: &mut Pen<'_>,
+        pool: &Rc<BufferPool>,
+        cancel: &AtomicBool,
+    ) -> Result<Option<OutlineInfo>> {
+        let font = FontRef::from_index(&loaded.data, loaded.index).map_err(|_| Error::Malformed)?;
+        let upem = units_per_em(&font)?;
+        let charmap = font.charmap();
+        let found = if charmap.is_symbol() && key.cid.is_none() {
+            charmap.map(0xf000 + key.code)
+        } else {
+            let builtin = if self.builtin_truetype_encoding {
+                builtin_glyph_id(&font, key.code, cancel)?
+            } else {
+                None
+            };
+            builtin.or_else(|| charmap.map(key.character?))
+        };
+        let Some(gid) = found.filter(|gid| *gid != GlyphId::NOTDEF) else {
+            return Ok(None);
+        };
+        if let Some(data) = font.data_for_tag(Tag::new(b"CFF ")) {
+            let bytes = data.as_bytes();
+            let cff = CffFontRef::new_cff(bytes, 0, Some(i32::from(upem)))
+                .map_err(|_| Error::Malformed)?;
+            return cff_glyph(&cff, bytes, gid, pen).map(Some);
+        }
+        self.glyf_outline(&font, gid, upem, pen, pool, cancel)
+            .map(Some)
+    }
+
+    fn glyf_outline(
+        &self,
+        font: &FontRef<'_>,
+        gid: GlyphId,
+        upem: u16,
+        pen: &mut Pen<'_>,
+        pool: &Rc<BufferPool>,
+        cancel: &AtomicBool,
+    ) -> Result<OutlineInfo> {
         let outlines = font.outline_glyphs();
         let outline = outlines.get(gid).ok_or(Error::Malformed)?;
         let relies = self
             .relies_on_programs
             .get_or_init(|| outlines.require_interpreter());
         if *relies {
-            self.interpreter(&font, &outlines, upem, pool, cancel)?
-                .draw(&font, &outline, pen, pool, cancel)?;
+            self.interpreter(font, &outlines, upem, pool, cancel)?
+                .draw(font, &outline, pen, pool, cancel)?;
         } else {
             unhinted(&outline, pen, pool)?;
         }
@@ -199,7 +268,7 @@ impl Embedded {
         pen.settle(outline.format());
         let (size, location) = (Size::unscaled(), LocationRef::default());
         let advance = font.glyph_metrics(size, location).advance_width(gid);
-        Ok(Some((gid, f64::from(upem), advance.map(f64::from))))
+        Ok((gid, f64::from(upem), advance.map(f64::from)))
     }
 
     /// 匯出字型程式與輪廓，供獨立核對字形。
@@ -242,6 +311,13 @@ impl Embedded {
         }
         let built = Interpreter::new(font, outlines, units, pool, cancel)?;
         Ok(self.interpreter.get_or_init(|| built))
+    }
+}
+
+fn units_per_em(font: &FontRef<'_>) -> Result<u16> {
+    match font.head().map_err(|_| Error::Malformed)?.units_per_em() {
+        0 => Err(Error::Malformed),
+        units => Ok(units),
     }
 }
 
@@ -404,6 +480,15 @@ fn cff_outline(
         };
         gid
     };
+    cff_glyph(&font, bytes, gid, pen).map(Some)
+}
+
+fn cff_glyph(
+    font: &CffFontRef<'_>,
+    bytes: &[u8],
+    gid: GlyphId,
+    pen: &mut Pen<'_>,
+) -> Result<OutlineInfo> {
     if font.upem() <= 0 {
         return Err(Error::Malformed);
     }
@@ -455,11 +540,11 @@ fn cff_outline(
     // Fontations 的水平度量轉換也包含平移。PDF 的位移只採用線性部分。
     let mut metric_transform = transform;
     metric_transform.matrix.dx = Fixed::default();
-    Ok(Some((
+    Ok((
         gid,
         f64::from(font.upem()),
         width.map(|width| f64::from(metric_transform.transform_h_metric(width).to_f32())),
-    )))
+    ))
 }
 
 /// 上游對非單位字型矩陣的定點運算誤差，單位為字型單位。

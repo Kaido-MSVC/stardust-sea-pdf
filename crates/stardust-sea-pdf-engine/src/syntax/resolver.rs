@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::object::{
@@ -11,6 +12,7 @@ use super::object::{
 use super::xref::{Entry, MAX_ENTRIES, Xref};
 use crate::buffers::{BufferPool, BufferUsage, ManagedVec};
 use crate::filters::Decoded;
+use crate::font::installed::{self, InstalledFonts};
 use crate::{Budget, Error, Limits, Result, filters};
 
 const MAX_CACHED_STREAM_BYTES: usize = 64 << 20;
@@ -56,6 +58,9 @@ pub(crate) struct Resolver<'a> {
     depth: usize,
     /// 最近一次拒絕的功能名稱，供錯誤訊息使用。
     feature: RefCell<Option<String>>,
+    /// 未嵌入字型的替代來源。沒有啟用時為 `None`。
+    installed: Option<Arc<InstalledFonts>>,
+    font_files: installed::Files,
 }
 
 impl<'a> Resolver<'a> {
@@ -86,7 +91,31 @@ impl<'a> Resolver<'a> {
             slots_left: MAX_ENTRIES,
             depth,
             feature: RefCell::default(),
+            installed: None,
+            font_files: HashMap::new(),
         })
+    }
+
+    pub(crate) fn use_installed_fonts(&mut self, fonts: Arc<InstalledFonts>) {
+        self.installed = Some(fonts);
+        self.font_files.clear();
+    }
+
+    pub(crate) fn uses_installed_fonts(&self) -> bool {
+        self.installed.is_some()
+    }
+
+    /// 依 PDF 的字型名稱讀入已安裝的字型。
+    pub(crate) fn installed_font(&mut self, name: &[u8]) -> Result<Option<installed::Loaded>> {
+        let Some(fonts) = &self.installed else {
+            return Ok(None);
+        };
+        match fonts.load(name, &mut self.font_files, &self.pool, self.meter.cancel) {
+            Err(Error::Render) => {
+                Err(self.unsupported(format!("無法讀取的已安裝字型 {}", printable(name))))
+            }
+            loaded => loaded,
+        }
     }
 
     /// 記下未支援的功能名稱，並回傳對應的錯誤。

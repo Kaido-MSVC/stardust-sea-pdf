@@ -469,6 +469,8 @@ mod tests {
             clips: Vec::new(),
             masks: Vec::new(),
             missing: Vec::new(),
+            installable: false,
+            substitutions: Vec::new(),
             annotations: Vec::new(),
             warnings: Vec::new(),
             events: vec![

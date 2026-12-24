@@ -17,6 +17,7 @@ mod render;
 pub mod syntax;
 
 pub use buffers::{BufferUsage, MAX_MANAGED_BYTES};
+pub use font::installed::{FontScan, FontSubstitution, InstalledFonts};
 
 /// 可接受的輸入檔案上限（128 MiB）。
 pub const MAX_INPUT_BYTES: usize = 128 << 20;

@@ -2,7 +2,9 @@
 
 mod embedded;
 mod hint;
+pub(crate) mod installed;
 mod names;
+mod standard;
 mod type1;
 
 use std::cell::RefCell;
@@ -16,6 +18,8 @@ use crate::syntax::number::{Decimal, Number};
 use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
 use crate::{Error, Mapping, Result};
+
+use standard::Standard;
 
 /// `WinAnsiEncoding` 與 `MacRomanEncoding` 都把此字碼定為 `space`。
 const SPACE: u32 = 0x20;
@@ -33,12 +37,30 @@ pub(crate) struct Font {
     pub(crate) ascent: f64,
     pub(crate) descent: f64,
     embedded: Option<embedded::Embedded>,
+    absence: Absence,
+    /// 名稱完全相符的標準 14 字型。
+    standard: Option<Standard>,
     /// 字碼 0x20 可依 ADR-016 方案 A 以合成空白替代。
     blank: Option<SyntheticBlankGlyph>,
     outlines: RefCell<HashMap<u32, Rc<GlyphOutline>>>,
     pub(crate) type3: Option<Type3>,
     /// 字寬、對照表及度量來源計入文件池的份額。
     lease: Option<Lease>,
+}
+
+/// 字型程式的來源，或沒有字型程式的原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Absence {
+    /// 內嵌字型，含格式未支援者。
+    Embedded,
+    /// 未嵌入。值表示啟用已安裝字型後可能找到。
+    Missing(bool),
+    /// 已啟用已安裝字型，但沒有名稱相符的字型。
+    NotInstalled,
+    /// 已啟用已安裝字型，但只有 CID，不知道是哪個字。
+    Unmapped,
+    /// 以已安裝的字型替代。
+    Substituted(String),
 }
 
 #[derive(Debug)]
@@ -173,8 +195,13 @@ impl Font {
             + 256
     }
 
+    pub(crate) fn absence(&self) -> &Absence {
+        &self.absence
+    }
+
+    /// 有內嵌的字型程式，但不能辨識格式時也算在內。
     pub(crate) fn is_embedded(&self) -> bool {
-        self.embedded.is_some()
+        self.absence == Absence::Embedded
     }
 
     pub(crate) fn load(resolver: &mut Resolver<'_>, value: &Value) -> Result<Self> {
@@ -183,6 +210,7 @@ impl Font {
             return Err(Error::Malformed);
         };
         let mut font = Self::from_dict(resolver, dict)?;
+        font.find_installed(resolver, dict)?;
         if name(resolver, dict, b"Subtype")?.as_deref() == Some(b"Type3") {
             let mut source = [None; 6];
             let matrix = lookup(resolver, dict, b"FontMatrix", |matrix| {
@@ -204,6 +232,45 @@ impl Font {
         Ok(font)
     }
 
+    /// 未嵌入且能得知字元的字型，改用已安裝的字型。
+    fn find_installed(&mut self, resolver: &mut Resolver<'_>, dict: &Dict) -> Result<()> {
+        if self.is_embedded() {
+            return Ok(());
+        }
+        let type3 = name(resolver, dict, b"Subtype")?.as_deref() == Some(b"Type3");
+        // 沒有 Widths 時字距未知，只有標準 14 字型有規格的字寬。
+        let measured = self.composite || self.standard.is_some() || !self.widths.is_empty();
+        // 直排的標點需要另外的字形，不能以橫排字形代替。
+        if type3 || !measured || self.is_vertical() {
+            return Ok(());
+        }
+        let mapped = !self.composite || !self.unicode.values.is_empty();
+        if !resolver.uses_installed_fonts() {
+            self.absence = Absence::Missing(mapped);
+            return Ok(());
+        }
+        if !mapped {
+            self.absence = Absence::Unmapped;
+            return Ok(());
+        }
+        let Some(found) = resolver.installed_font(&self.name)? else {
+            self.absence = Absence::NotInstalled;
+            return Ok(());
+        };
+        self.absence = Absence::Substituted(found.name.clone());
+        // 沒有 Encoding 的 TrueType 字型以字型內建的對照為準。
+        let builtin = field(dict, b"Encoding").is_none()
+            && self.standard.is_none()
+            && name(resolver, dict, b"Subtype")?.as_deref() == Some(b"TrueType");
+        let lookup = if builtin {
+            embedded::Lookup::Builtin
+        } else {
+            embedded::Lookup::Character
+        };
+        self.embedded = Some(embedded::Embedded::installed(found, lookup));
+        Ok(())
+    }
+
     fn from_dict(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Self> {
         let subtype = name(resolver, dict, b"Subtype")?.ok_or(Error::Malformed)?;
         let subtype = subtype.as_slice();
@@ -211,11 +278,6 @@ impl Font {
             b"Type0" => true,
             b"Type1" | b"TrueType" | b"MMType1" | b"Type3" => false,
             other => return Err(resolver.unsupported_name("字型類型", other)),
-        };
-        let encoding_name = if composite {
-            name(resolver, dict, b"Encoding")?
-        } else {
-            None
         };
         let name = match (name(resolver, dict, b"BaseFont")?, subtype) {
             (Some(name), _) => name,
@@ -227,21 +289,13 @@ impl Font {
             Some(_) => return Err(Error::Malformed),
             None => Cmap::default(),
         };
-        let vertical = if composite {
-            match encoding_name.as_deref().ok_or(Error::Malformed)? {
-                b"Identity-H" => false,
-                b"Identity-V" => true,
-                other => return Err(resolver.unsupported_name("預先定義的 CMap", other)),
-            }
-        } else {
-            false
-        };
+        let vertical = composite && is_vertical(resolver, dict)?;
         let (base, differences) = if composite {
             (None, HashMap::new())
         } else {
             encoding(resolver, field(dict, b"Encoding"))?
         };
-        let (metrics, embedded) = if composite {
+        let (mut metrics, embedded, has_program) = if composite {
             with_value(
                 resolver,
                 required(dict, b"DescendantFonts")?,
@@ -254,6 +308,7 @@ impl Font {
                         Ok((
                             metrics(resolver, dict, Some(vertical))?,
                             embedded::Embedded::load(resolver, dict)?,
+                            has_program(resolver, dict)?,
                         ))
                     })
                 },
@@ -262,24 +317,29 @@ impl Font {
             (
                 metrics(resolver, dict, None)?,
                 embedded::Embedded::load(resolver, dict)?,
+                has_program(resolver, dict)?,
             )
         };
+        let standard = if composite || subtype == b"Type3" {
+            None
+        } else {
+            Standard::from_name(&name)
+        };
+        metrics.fill_extent(standard);
+        // 沒有字型程式的字型沒有內建編碼可用，依規格以 StandardEncoding 為準。
+        let base = base.or_else(|| {
+            let named = match standard {
+                Some(standard) => !standard.is_symbolic(),
+                None => field(dict, b"Encoding").is_some(),
+            };
+            (named && !composite && !has_program).then_some(names::Base::Standard)
+        });
         let blank = if !composite
             && subtype != b"Type3"
             && !differences.contains_key(&SPACE)
             && blank_mapping(&unicode)
-            && unembedded_text_font(resolver, dict)?
         {
-            let width = lookup_width(&metrics.widths, SPACE)
-                .map(Number::value)
-                .filter(|width| width.is_finite() && *width >= 0.);
-            standard_encoding(resolver, dict)?
-                .zip(width)
-                .map(|(encoding, width)| SyntheticBlankGlyph {
-                    encoding,
-                    code: SPACE,
-                    width,
-                })
+            blank_glyph(resolver, dict, &metrics.widths)?
         } else {
             None
         };
@@ -295,6 +355,12 @@ impl Font {
             ascent: metrics.ascent,
             descent: metrics.descent,
             embedded,
+            absence: if has_program {
+                Absence::Embedded
+            } else {
+                Absence::Missing(false)
+            },
+            standard,
             blank,
             outlines: RefCell::default(),
             type3: None,
@@ -326,10 +392,43 @@ impl Font {
     }
 
     fn encoding_character(&self, raw: u32) -> Option<char> {
+        if !self.is_embedded() && self.type3.is_none() {
+            if let Some(found) = self.unembedded_character(raw) {
+                return Some(found);
+            }
+        }
         match self.glyph_name(raw) {
             Some(name) => glyph_name(name),
             None if self.base == Some(names::Base::WinAnsi) => win_ansi(raw),
             None => None,
+        }
+    }
+
+    /// 未嵌入的字型只能由編碼得知字元，因此使用完整的字形名稱對照。
+    fn unembedded_character(&self, raw: u32) -> Option<char> {
+        let name = self.glyph_name(raw);
+        if let Some(standard) = self.standard.filter(|standard| standard.is_symbolic()) {
+            return standard.special(raw, name)?.character();
+        }
+        name.or_else(|| self.base_name(raw))
+            .and_then(standard::character)
+    }
+
+    fn base_name(&self, raw: u32) -> Option<&'static [u8]> {
+        self.base.and_then(|base| base.name(raw)).map(str::as_bytes)
+    }
+
+    /// 繪製已安裝字型所用的字元。
+    fn installed_character(&self, raw: u32) -> Option<char> {
+        let length = if self.composite { 2 } else { 1 };
+        let mapped = || {
+            let mut text = self.unicode.values.get(&(length, raw))?.chars();
+            text.next().filter(|_| text.next().is_none())
+        };
+        if self.composite {
+            mapped()
+        } else {
+            self.encoding_character(raw).or_else(mapped)
         }
     }
 
@@ -350,12 +449,17 @@ impl Font {
         if let Some(outline) = cache.get(&raw) {
             return Ok(Some(Rc::clone(outline)));
         }
+        let character = if self.is_embedded() {
+            self.encoding_character(raw)
+        } else {
+            self.installed_character(raw)
+        };
         let key = embedded::GlyphKey {
             code: raw,
             cid: self.cid(raw),
-            character: self.encoding_character(raw),
+            character,
             name: self.glyph_name(raw),
-            base: self.base.and_then(|base| base.name(raw)).map(str::as_bytes),
+            base: self.base_name(raw),
         };
         let result = embedded.outline(key, pool, cancel)?;
         if let Some(outline) = &result {
@@ -374,7 +478,15 @@ impl Font {
     }
 
     pub(crate) fn advance(&self, code: u32) -> Number {
-        lookup_width(&self.widths, code).unwrap_or(self.default_width)
+        let standard = || {
+            let standard = self.standard.filter(|_| self.widths.is_empty())?;
+            let name = self.glyph_name(code).or_else(|| self.base_name(code));
+            let width = standard.width(code, name)?;
+            Some(Number::whole(f64::from(width)))
+        };
+        lookup_width(&self.widths, code)
+            .or_else(standard)
+            .unwrap_or(self.default_width)
     }
 
     pub(crate) fn is_vertical(&self) -> bool {
@@ -391,6 +503,50 @@ impl Font {
             }
         })
     }
+}
+
+/// 舊版中文 Windows 以 Big5 位元組寫入的字型名稱。
+pub(crate) fn big5_name(name: &[u8]) -> Option<&'static str> {
+    match name {
+        b"\xbc\xd0\xb7\xa2\xc5\xe9" => Some("標楷體"),
+        b"\xb7s\xb2\xd3\xa9\xfa\xc5\xe9" => Some("新細明體"),
+        b"\xb2\xd3\xa9\xfa\xc5\xe9" => Some("細明體"),
+        _ => None,
+    }
+}
+
+const PROGRAMS: [&[u8]; 3] = [b"FontFile", b"FontFile2", b"FontFile3"];
+
+/// 描述子列有字型程式，不論格式是否支援。
+fn has_program(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<bool> {
+    field(dict, b"FontDescriptor").map_or(Ok(false), |descriptor| {
+        with_value(resolver, descriptor, |_, value| {
+            let descriptor = value.dict()?;
+            Ok(PROGRAMS.iter().any(|key| field(descriptor, key).is_some()))
+        })
+    })
+}
+
+/// 未嵌入字型以明示的編碼與字寬表示的空白。
+fn blank_glyph(
+    resolver: &mut Resolver<'_>,
+    dict: &Dict,
+    widths: &[Width],
+) -> Result<Option<SyntheticBlankGlyph>> {
+    if !unembedded_text_font(resolver, dict)? {
+        return Ok(None);
+    }
+    let width = lookup_width(widths, SPACE)
+        .map(Number::value)
+        .filter(|width| width.is_finite() && *width >= 0.);
+    let encoding = standard_encoding(resolver, dict)?;
+    Ok(encoding
+        .zip(width)
+        .map(|(encoding, width)| SyntheticBlankGlyph {
+            encoding,
+            code: SPACE,
+            width,
+        }))
 }
 
 /// 字碼 0x20 沒有 `ToUnicode` 對照，或對照仍是空白。
@@ -431,8 +587,7 @@ fn unembedded_text_font(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<bool
     };
     with_value(resolver, descriptor, |resolver, value| {
         let descriptor = value.dict()?;
-        let programs: [&[u8]; 3] = [b"FontFile", b"FontFile2", b"FontFile3"];
-        if programs.iter().any(|key| field(descriptor, key).is_some()) {
+        if PROGRAMS.iter().any(|key| field(descriptor, key).is_some()) {
             return Ok(false);
         }
         let Some(flags) =
@@ -450,6 +605,17 @@ struct Metrics {
     vertical: Option<VerticalMetrics>,
     ascent: f64,
     descent: f64,
+}
+
+impl Metrics {
+    /// 標準 14 字型沒有描述子時使用規格的上下緣。
+    fn fill_extent(&mut self, standard: Option<Standard>) {
+        if self.ascent <= self.descent {
+            if let Some(standard) = standard {
+                (self.ascent, self.descent) = standard.extent();
+            }
+        }
+    }
 }
 
 fn metrics(
@@ -585,6 +751,16 @@ fn cid_widths<T, const N: usize>(
         push(target, width)?;
     }
     Ok(())
+}
+
+/// 複合字型的書寫方向。只支援兩種 Identity 編碼。
+fn is_vertical(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<bool> {
+    let encoding = name(resolver, dict, b"Encoding")?.ok_or(Error::Malformed)?;
+    match encoding.as_slice() {
+        b"Identity-H" => Ok(false),
+        b"Identity-V" => Ok(true),
+        other => Err(resolver.unsupported_name("預先定義的 CMap", other)),
+    }
 }
 
 /// 由字碼到字形名稱的改寫。

@@ -11,7 +11,7 @@ use crate::buffers::BufferPool;
 use crate::content::{Scene, Warning};
 use crate::document::{PdfDocument, ReadError};
 use crate::render::page;
-use crate::{Error, Geometry, Result, Rotation};
+use crate::{Error, FontSubstitution, Geometry, Result, Rotation};
 
 /// 輸出解析度，單位為每英寸像素數。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +54,8 @@ pub enum Failure {
         event: Option<usize>,
         /// 未支援的功能，例如未嵌入字型的名稱。
         feature: Option<String>,
+        /// 缺少的字型可能可由已安裝字型補上，見 [`PdfDocument::use_installed_fonts`]。
+        installable: bool,
     },
 }
 
@@ -95,6 +97,7 @@ impl fmt::Display for Failure {
                 code,
                 event,
                 feature,
+                installable,
             } => {
                 match event {
                     Some(event) => write!(f, "事件 {event} ")?,
@@ -104,7 +107,11 @@ impl fmt::Display for Failure {
                 if let Some(feature) = feature {
                     write!(f, "：{feature}")?;
                 }
-                write!(f, "（{code:?}）")
+                write!(f, "（{code:?}）")?;
+                if *installable {
+                    f.write_str("，可啟用已安裝字型的選項後重試（命令列為 --system-fonts）")?;
+                }
+                Ok(())
             }
         }
     }
@@ -199,12 +206,16 @@ impl Page {
     /// 含尚未支援的內容、超出資源上限，或取消。
     pub fn render(&self, cancel: &AtomicBool) -> std::result::Result<Image, Failure> {
         let canvas = page::render(&self.scene, self.size, &self.pool, cancel).map_err(
-            |page::Failure { code, event }| Failure::Render {
-                code,
-                event,
-                feature: event
+            |page::Failure { code, event }| {
+                let feature = event
                     .filter(|_| code == Error::Unsupported)
-                    .and_then(|event| self.scene.missing_glyphs(event)),
+                    .and_then(|event| self.scene.missing_glyphs(event));
+                Failure::Render {
+                    code,
+                    event,
+                    installable: feature.is_some() && self.scene.installable,
+                    feature,
+                }
             },
         )?;
         Ok(Image {
@@ -220,6 +231,12 @@ impl Page {
     #[must_use]
     pub fn warnings(&self) -> &[Warning] {
         &self.scene.warnings
+    }
+
+    /// 以已安裝字型替代的未嵌入字型。
+    #[must_use]
+    pub fn font_substitutions(&self) -> &[FontSubstitution] {
+        &self.scene.substitutions
     }
 }
 

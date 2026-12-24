@@ -29,7 +29,7 @@ fn pages_are_written_once_and_never_overwritten() {
     let folder = Folder::new("pages");
     let cancel = AtomicBool::new(false);
     let mut log = Vec::new();
-    let outcome = render(TEXT, &folder.0, Dpi::D144, &cancel, &mut log).expect("輸出");
+    let outcome = render(TEXT, &folder.0, &Options::default(), &cancel, &mut log).expect("輸出");
     assert_eq!(
         (outcome.pages, outcome.failed),
         (1, 0),
@@ -39,7 +39,7 @@ fn pages_are_written_once_and_never_overwritten() {
     let target = folder.0.join("page-0001.png");
     let first = fs::read(&target).expect("PNG");
     assert!(first.starts_with(b"\x89PNG"));
-    assert!(render(TEXT, &folder.0, Dpi::D144, &cancel, &mut log).is_err());
+    assert!(render(TEXT, &folder.0, &Options::default(), &cancel, &mut log).is_err());
     assert_eq!(fs::read(&target).expect("PNG"), first);
     assert_eq!(fs::read_dir(&folder.0).expect("資料夾").count(), 1);
 }
@@ -48,10 +48,19 @@ fn pages_are_written_once_and_never_overwritten() {
 fn cancellation_and_missing_folders_write_nothing() {
     let folder = Folder::new("cancelled");
     let cancel = AtomicBool::new(true);
-    assert!(render(TEXT, &folder.0, Dpi::D144, &cancel, Vec::new()).is_err());
+    assert!(render(TEXT, &folder.0, &Options::default(), &cancel, Vec::new()).is_err());
     assert_eq!(fs::read_dir(&folder.0).expect("資料夾").count(), 0);
     cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-    assert!(render(TEXT, &folder.0.join("none"), Dpi::D144, &cancel, Vec::new()).is_err());
+    assert!(
+        render(
+            TEXT,
+            &folder.0.join("none"),
+            &Options::default(),
+            &cancel,
+            Vec::new()
+        )
+        .is_err()
+    );
 }
 
 /// 每頁 40×24 pt。`objects` 由物件 3 起編號，資源 `/X` 指向物件 3。
@@ -105,8 +114,12 @@ fn decode(size: [usize; 2], space: &str, jpeg: &[u8]) -> Vec<[u8; 3]> {
     pixels.map(|p| [p[0], p[1], p[2]]).collect()
 }
 
-fn style(dpi: Dpi, quality: u8) -> (Dpi, Quality) {
-    (dpi, Quality::new(quality).expect("品質"))
+fn style(dpi: Dpi, quality: u8) -> Options {
+    Options {
+        dpi,
+        quality: Quality::new(quality).expect("品質"),
+        installed_fonts: None,
+    }
 }
 
 fn names(folder: &Folder) -> Vec<String> {
@@ -134,7 +147,7 @@ fn jpg_keeps_size_density_white_paper_and_colour() {
         let mut log = Vec::new();
         let style = style(dpi, quality);
         let stem = OsStr::new(stem);
-        let outcome = export(&pdf, &folder.0, stem, style, &cancel, &mut log).expect("輸出");
+        let outcome = export(&pdf, &folder.0, stem, &style, &cancel, &mut log).expect("輸出");
         assert_eq!((outcome.pages, outcome.failed), (1, 0));
         let jpeg = fs::read(folder.0.join(name(stem, 1, 1))).expect("JPG");
         // SOI、JFIF 1.x、單位為英寸、兩軸密度。
@@ -181,8 +194,8 @@ fn failing_pages_do_not_stop_the_others() {
     let pdf = document(&[SHAPES, "0 0 1 1 re sh", SHAPES], &[]);
     let mut log = Vec::new();
     let stem = OsStr::new("報表 2026 年");
-    let default = (Dpi::default(), Quality::default());
-    let outcome = export(&pdf, &folder.0, stem, default, &cancel, &mut log).expect("輸出");
+    let default = Options::default();
+    let outcome = export(&pdf, &folder.0, stem, &default, &cancel, &mut log).expect("輸出");
     assert_eq!((outcome.pages, outcome.failed), (3, 1));
     let log = String::from_utf8(log).expect("回報");
     assert!(
@@ -198,7 +211,7 @@ fn failing_pages_do_not_stop_the_others() {
     fs::remove_file(folder.0.join(written[1])).expect("移除第 3 頁");
     fs::write(folder.0.join(written[0]), b"mine").expect("使用者的檔案");
     let mut log = Vec::new();
-    let outcome = export(&pdf, &folder.0, stem, default, &cancel, &mut log).expect("輸出");
+    let outcome = export(&pdf, &folder.0, stem, &default, &cancel, &mut log).expect("輸出");
     assert_eq!((outcome.pages, outcome.failed), (3, 2));
     assert!(
         String::from_utf8(log)
@@ -239,7 +252,8 @@ fn cancelled_and_oversized_jpgs_leave_no_files() {
     let page = Page::read(&mut open, 0, Dpi::D144).expect("頁面");
     let image = page.render(&cancel).expect("渲染");
     let target = folder.0.join("x.jpg");
-    let (dpi, quality) = style(Dpi::D144, 90);
+    let style = style(Dpi::D144, 90);
+    let Options { dpi, quality, .. } = style;
     let error = output::commit(&target, &cancel, |file| {
         let out = Trip(&cancel, file.get_ref().try_clone()?);
         jpg::write(&image, dpi, quality, &cancel, out)
@@ -247,9 +261,8 @@ fn cancelled_and_oversized_jpgs_leave_no_files() {
     .expect_err("取消");
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     assert_eq!(names(&folder), Vec::<String>::new());
-    let style = (dpi, quality);
     let stem = OsStr::new("x");
-    let error = export(&pdf, &folder.0, stem, style, &cancel, Vec::new());
+    let error = export(&pdf, &folder.0, stem, &style, &cancel, Vec::new());
     assert_eq!(error, Err("已取消".into()));
     assert_eq!(names(&folder), Vec::<String>::new());
     cancel.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -260,7 +273,7 @@ fn cancelled_and_oversized_jpgs_leave_no_files() {
     assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
     assert_eq!(names(&folder), Vec::<String>::new());
     let missing = folder.0.join("none");
-    assert!(export(&pdf, &missing, stem, style, &cancel, Vec::new()).is_err());
+    assert!(export(&pdf, &missing, stem, &style, &cancel, Vec::new()).is_err());
 }
 
 /// CMYK 與 YCCK 的 JPEG 解回 PDF 的樣本值，再以簡單公式換算。

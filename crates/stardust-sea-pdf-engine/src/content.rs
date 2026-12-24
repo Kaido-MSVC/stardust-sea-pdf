@@ -6,7 +6,8 @@ use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::color::{ColorSpace, Space, cmyk};
-use crate::font::{Font, name as name_field, with_value};
+use crate::font::installed::FontSubstitution;
+use crate::font::{Absence, Font, big5_name, name as name_field, with_value};
 use crate::render::numeric::{Id, State, Trace};
 use crate::syntax::number::Number;
 use crate::syntax::object::{
@@ -357,6 +358,10 @@ pub struct Scene {
     pub masks: Vec<SoftMask>,
     /// 缺少輪廓的字型說明，供錯誤訊息使用，列出的種類有上限。
     pub missing: Vec<String>,
+    /// 啟用已安裝字型後，可能找到部分缺少的字型。
+    pub installable: bool,
+    /// 以已安裝字型繪製的未嵌入字型。
+    pub substitutions: Vec<FontSubstitution>,
     /// 已畫出的註解與表單欄位，依繪製順序排列。頁面內容在第一個註解之前結束。
     pub annotations: Vec<Annotation>,
     /// 沒有如實畫出的註解與表單欄位。
@@ -365,22 +370,25 @@ pub struct Scene {
 
 /// 錯誤訊息列出的字型數上限。
 const MAX_MISSING: usize = 16;
+/// 單頁替代的字型數上限。
+const MAX_SUBSTITUTIONS: usize = 256;
 
 /// 說明字型為何沒有輪廓。
 fn missing(font: &Font) -> String {
-    let kind = if font.is_embedded() {
-        "缺少字形的字型"
-    } else {
-        "未嵌入的字型"
-    };
-    // 舊版中文 Windows 產生的 PDF 以 Big5 位元組寫字型名稱。
-    let name = match font.name.as_slice() {
-        b"\xbc\xd0\xb7\xa2\xc5\xe9" => "標楷體".to_owned(),
-        b"\xb7s\xb2\xd3\xa9\xfa\xc5\xe9" => "新細明體".to_owned(),
-        b"\xb2\xd3\xa9\xfa\xc5\xe9" => "細明體".to_owned(),
-        name => printable(name),
-    };
-    format!("{kind} {name}")
+    let name = font_name(font);
+    match font.absence() {
+        Absence::Embedded => format!("缺少字形的字型 {name}"),
+        Absence::Missing(_) => format!("未嵌入的字型 {name}"),
+        Absence::NotInstalled => format!("未嵌入也未安裝的字型 {name}"),
+        Absence::Unmapped => format!("未嵌入且沒有 Unicode 對照的字型 {name}"),
+        Absence::Substituted(used) => {
+            format!("未嵌入的字型 {name}（已安裝的 {used} 缺少部分字形）")
+        }
+    }
+}
+
+fn font_name(font: &Font) -> String {
+    big5_name(&font.name).map_or_else(|| printable(&font.name), str::to_owned)
 }
 
 impl Scene {
@@ -674,6 +682,8 @@ pub(crate) struct Interpreter<'r, 'pdf> {
     masks: Vec<SoftMask>,
     painting: Painting,
     missing: Vec<String>,
+    installable: bool,
+    substitutions: Vec<FontSubstitution>,
     drawn: Vec<Annotation>,
     warnings: Vec<Warning>,
     fonts: HashMap<ObjectRef, Rc<Font>>,
@@ -725,6 +735,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             masks: Vec::new(),
             painting: Painting::default(),
             missing: Vec::new(),
+            installable: false,
+            substitutions: Vec::new(),
             drawn: Vec::new(),
             warnings: Vec::new(),
             fonts: HashMap::new(),
@@ -746,7 +758,33 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         self.resolver.take_feature()
     }
 
+    fn note_substitution(&mut self, font: &Font) -> Result<()> {
+        let Absence::Substituted(installed) = font.absence() else {
+            return Ok(());
+        };
+        let requested = font_name(font);
+        let known = self
+            .substitutions
+            .iter()
+            .any(|known| known.requested == requested && known.installed == *installed);
+        if known {
+            return Ok(());
+        }
+        if self.substitutions.len() >= MAX_SUBSTITUTIONS {
+            return Err(Error::Limit);
+        }
+        let installed = installed.clone();
+        push(
+            &mut self.substitutions,
+            FontSubstitution {
+                requested,
+                installed,
+            },
+        )
+    }
+
     fn note_missing(&mut self, font: &Font) -> Result<()> {
+        self.installable |= *font.absence() == Absence::Missing(true);
         if self.missing.len() < MAX_MISSING {
             let text = missing(font);
             if !self.missing.contains(&text) {
@@ -781,6 +819,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             clips: std::mem::take(&mut self.clips),
             masks: std::mem::take(&mut self.masks),
             missing: std::mem::take(&mut self.missing),
+            installable: self.installable,
+            substitutions: std::mem::take(&mut self.substitutions),
             annotations: std::mem::take(&mut self.drawn),
             warnings: std::mem::take(&mut self.warnings),
         })
@@ -2212,7 +2252,15 @@ impl Interpreter<'_, '_> {
                 return Err(Error::InvalidGeometry);
             }
             let top = transform.point([0., style.size])?;
-            let outline = font.outline(raw, &self.resolver.pool(), self.cancel)?;
+            let outline = match font.outline(raw, &self.resolver.pool(), self.cancel) {
+                Err(Error::Malformed) if matches!(font.absence(), Absence::Substituted(_)) => {
+                    let name = font_name(font);
+                    return Err(self
+                        .resolver
+                        .unsupported(format!("已安裝字型的內容無效，用於替代 {name}")));
+                }
+                outline => outline?,
+            };
             let units = outline
                 .as_ref()
                 .map_or(1000., |outline| outline.units_per_em);
@@ -2250,6 +2298,9 @@ impl Interpreter<'_, '_> {
                     // 能證明此字碼未增加文字裁切的子路徑。
                     return Err(self.resolver.unsupported(missing(font)));
                 }
+            }
+            if outline.is_some() && !font.is_embedded() {
+                self.note_substitution(font)?;
             }
             let synthetic_blank = outline
                 .is_none()
