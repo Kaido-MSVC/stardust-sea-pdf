@@ -1,7 +1,7 @@
 //! 依 PDF 座標決定區塊的垂直間距，並接續跨頁的段落與表格。
 
 use super::blocks;
-use crate::model::{Align, Block, PageLayout, Paragraph, Table};
+use crate::model::{Align, Block, PageLayout, Paragraph, Table, VMerge};
 
 /// 固定行高中基線以上的比例。Word 與 `LibreOffice` 相同。
 const ASCENT: f32 = 0.8;
@@ -28,12 +28,28 @@ fn extent(block: &Block) -> (f32, f32) {
                 (lines * height).max(span.min(lines * height * 2.)) + descent,
             )
         }
-        Block::Table(table) => (table.bbox.y0, table.bbox.height()),
+        Block::Table(table) => (table.bbox.y0, table.bbox.height() + growth(table)),
         Block::Separator(separator) => {
             let width = separator.ruling.line.width.max(1.);
             (separator.ruling.y0 - width / 2., width)
         }
     }
+}
+
+/// 內容比列高長時，表格會撐高的距離。後面的區塊縮短段前距，維持原本的位置。
+fn growth(table: &Table) -> f32 {
+    let height = |p: &Paragraph| {
+        let lines = f32::from(u16::try_from(p.lines).unwrap_or(u16::MAX));
+        let line = p.line_height.filter(|_| p.lines > 0)?;
+        Some(p.space_before + lines * line + p.space_after)
+    };
+    let rows = table.rows.iter().map(|row| {
+        // 合併多列的儲存格與沒有固定行高的內容無法估計。
+        let cells = row.cells.iter().filter(|cell| cell.vmerge == VMerge::None);
+        let heights = cells.filter_map(|cell| cell.paragraphs.iter().map(height).sum());
+        (heights.fold(0_f32, f32::max) - row.height).max(0.)
+    });
+    rows.sum()
 }
 
 /// 第一個區塊的頂端。
@@ -240,4 +256,45 @@ fn same_header(table: &Table, rest: &Table) -> bool {
                 && b.vmerge == crate::model::VMerge::None
                 && words(a) == words(b)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Cell, Rect, Row};
+
+    /// 儲存格的內容撐高表格時，下一段仍落在原本的高度。
+    #[test]
+    fn text_after_a_grown_table_keeps_its_place() {
+        let line = |baseline: f32| Paragraph {
+            lines: 1,
+            size: 10.,
+            line_height: Some(10.),
+            baselines: [baseline; 2],
+            ..Paragraph::default()
+        };
+        let place = |count: u8| {
+            let cell = Cell {
+                paragraphs: (0..count).map(|index| line(f32::from(index))).collect(),
+                ..Cell::default()
+            };
+            let table = Table {
+                bbox: Rect::new(0., 100., 200., 140.),
+                rows: vec![Row {
+                    height: 40.,
+                    cells: vec![cell],
+                }],
+                ..Table::default()
+            };
+            let mut blocks = [Block::Table(table), Block::Paragraph(line(168.))];
+            arrange(&mut blocks, 100., Flow::Single);
+            let Block::Paragraph(next) = &blocks[1] else {
+                panic!("段落");
+            };
+            next.space_before
+        };
+        for (count, expected) in [(4, 20.), (5, 10.), (6, 0.)] {
+            assert!((place(count) - expected).abs() < 0.01, "{count} 行");
+        }
+    }
 }
