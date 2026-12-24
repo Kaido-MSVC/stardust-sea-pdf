@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use std::io::Write;
 
 use jpeg_encoder::{ColorType, Encoder as Jpeg, SamplingFactor};
 use stardust_sea_pdf_engine::content::Event;
@@ -28,18 +29,14 @@ const TEXT: &[u8] =
 fn pages_are_written_once_and_never_overwritten() {
     let folder = Folder::new("pages");
     let cancel = AtomicBool::new(false);
-    let mut log = Vec::new();
-    let outcome = render(TEXT, &folder.0, &Options::default(), &cancel, &mut log).expect("輸出");
-    assert_eq!(
-        (outcome.pages, outcome.failed),
-        (1, 0),
-        "{}",
-        String::from_utf8_lossy(&log)
-    );
+    let run = || render(TEXT, &folder.0, &Options::default(), &cancel, |_, _| {}).expect("文件");
+    let reports = run();
+    assert_eq!(reports.len(), 1);
     let target = folder.0.join("page-0001.png");
     let first = fs::read(&target).expect("PNG");
     assert!(first.starts_with(b"\x89PNG"));
-    assert!(render(TEXT, &folder.0, &Options::default(), &cancel, &mut log).is_err());
+    assert_eq!(reports[0].result.as_ref().expect("第 1 頁").path, target);
+    assert!(matches!(run()[0].result, Err(Error::AlreadyExists(_))));
     assert_eq!(fs::read(&target).expect("PNG"), first);
     assert_eq!(fs::read_dir(&folder.0).expect("資料夾").count(), 1);
 }
@@ -48,19 +45,12 @@ fn pages_are_written_once_and_never_overwritten() {
 fn cancellation_and_missing_folders_write_nothing() {
     let folder = Folder::new("cancelled");
     let cancel = AtomicBool::new(true);
-    assert!(render(TEXT, &folder.0, &Options::default(), &cancel, Vec::new()).is_err());
+    let run = |folder: &Path| render(TEXT, folder, &Options::default(), &cancel, |_, _| {});
+    assert!(matches!(run(&folder.0), Err(Error::Cancelled)));
     assert_eq!(fs::read_dir(&folder.0).expect("資料夾").count(), 0);
     cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-    assert!(
-        render(
-            TEXT,
-            &folder.0.join("none"),
-            &Options::default(),
-            &cancel,
-            Vec::new()
-        )
-        .is_err()
-    );
+    let error = run(&folder.0.join("none")).expect_err("資料夾不存在");
+    assert_eq!(error.to_string(), "輸出資料夾不存在");
 }
 
 /// 每頁 40×24 pt。`objects` 由物件 3 起編號，資源 `/X` 指向物件 3。
@@ -144,11 +134,12 @@ fn jpg_keeps_size_density_white_paper_and_colour() {
         ("b", Dpi::D200, 100, [111, 67], 0x11),
         ("c", Dpi::D300, 89, [167, 100], 0x22),
     ] {
-        let mut log = Vec::new();
         let style = style(dpi, quality);
         let stem = OsStr::new(stem);
-        let outcome = export(&pdf, &folder.0, stem, &style, &cancel, &mut log).expect("輸出");
-        assert_eq!((outcome.pages, outcome.failed), (1, 0));
+        let reports = export(&pdf, &folder.0, stem, &style, &cancel, |_, _| {}).expect("輸出");
+        assert_eq!((reports.len(), failed(&reports)), (1, 0));
+        let written = reports[0].result.as_ref().expect("第 1 頁");
+        assert_eq!(written.size, size);
         let jpeg = fs::read(folder.0.join(name(stem, 1, 1))).expect("JPG");
         // SOI、JFIF 1.x、單位為英寸、兩軸密度。
         assert_eq!(&jpeg[..4], b"\xff\xd8\xff\xe0");
@@ -192,32 +183,35 @@ fn failing_pages_do_not_stop_the_others() {
     let cancel = AtomicBool::new(false);
     // 第 2 頁使用不存在的運算子。
     let pdf = document(&[SHAPES, "0 0 1 1 re sh", SHAPES], &[]);
-    let mut log = Vec::new();
     let stem = OsStr::new("報表 2026 年");
-    let default = Options::default();
-    let outcome = export(&pdf, &folder.0, stem, &default, &cancel, &mut log).expect("輸出");
-    assert_eq!((outcome.pages, outcome.failed), (3, 1));
-    let log = String::from_utf8(log).expect("回報");
+    let mut seen = Vec::new();
+    let mut run = || {
+        seen.clear();
+        let on_page = |page: &PageReport, progress: Progress| {
+            seen.push((page.number, progress.completed, progress.total));
+        };
+        let default = Options::default();
+        let reports = export(&pdf, &folder.0, stem, &default, &cancel, on_page).expect("輸出");
+        assert_eq!(seen, [(1, 1, 3), (2, 2, 3), (3, 3, 3)]);
+        reports
+    };
+    let reports = run();
+    assert_eq!((reports.len(), failed(&reports)), (3, 1));
+    let error = reports[1].result.as_ref().expect_err("第 2 頁");
     assert!(
-        log.lines()
-            .nth(1)
-            .is_some_and(|l| l.starts_with("第 2 頁未輸出：")),
-        "{log}"
+        !matches!(error, Error::Cancelled | Error::Write { .. }),
+        "{error}"
     );
+    assert_eq!(error.page(), Some(2));
     let written = ["報表 2026 年-001.jpg", "報表 2026 年-003.jpg"];
     assert_eq!(names(&folder), written);
 
     // 再跑一次：既有檔案不變，只補上缺少的。
     fs::remove_file(folder.0.join(written[1])).expect("移除第 3 頁");
     fs::write(folder.0.join(written[0]), b"mine").expect("使用者的檔案");
-    let mut log = Vec::new();
-    let outcome = export(&pdf, &folder.0, stem, &default, &cancel, &mut log).expect("輸出");
-    assert_eq!((outcome.pages, outcome.failed), (3, 2));
-    assert!(
-        String::from_utf8(log)
-            .expect("回報")
-            .contains("第 1 頁未輸出：檔案已存在")
-    );
+    let reports = run();
+    assert_eq!((reports.len(), failed(&reports)), (3, 2));
+    assert!(matches!(reports[0].result, Err(Error::AlreadyExists(_))));
     assert_eq!(fs::read(folder.0.join(written[0])).expect("檔案"), b"mine");
     assert_eq!(names(&folder), written);
 }
@@ -262,8 +256,8 @@ fn cancelled_and_oversized_jpgs_leave_no_files() {
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     assert_eq!(names(&folder), Vec::<String>::new());
     let stem = OsStr::new("x");
-    let error = export(&pdf, &folder.0, stem, &style, &cancel, Vec::new());
-    assert_eq!(error, Err("已取消".into()));
+    let error = export(&pdf, &folder.0, stem, &style, &cancel, |_, _| {});
+    assert!(matches!(error, Err(Error::Cancelled)));
     assert_eq!(names(&folder), Vec::<String>::new());
     cancel.store(false, std::sync::atomic::Ordering::Relaxed);
     let error = output::commit(&target, &cancel, |file| {
@@ -273,7 +267,51 @@ fn cancelled_and_oversized_jpgs_leave_no_files() {
     assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
     assert_eq!(names(&folder), Vec::<String>::new());
     let missing = folder.0.join("none");
-    assert!(export(&pdf, &missing, stem, &style, &cancel, Vec::new()).is_err());
+    assert!(export(&pdf, &missing, stem, &style, &cancel, |_, _| {}).is_err());
+}
+
+/// 由回呼取消時，已完成的頁面保留，其餘不再處理。
+#[test]
+fn cancelling_from_the_callback_keeps_finished_pages() {
+    let folder = Folder::new("jpg-callback");
+    let pdf = document(&[SHAPES; 3], &[]);
+    let cancel = AtomicBool::new(false);
+    let stop = |page: &PageReport, _: Progress| {
+        if page.number == 2 {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    let options = Options::default();
+    let result = export(&pdf, &folder.0, OsStr::new("x"), &options, &cancel, stop);
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(names(&folder), ["x-001.jpg", "x-002.jpg"]);
+}
+
+/// 錯誤可由型別區分，並附頁碼與功能名稱。
+#[test]
+fn page_errors_carry_the_page_and_feature() {
+    let folder = Folder::new("jpg-errors");
+    let font = "/Subtype /Form /BBox [0 0 40 24] /Resources << /Font << /F << /Type /Font \
+                /Subtype /Type1 /BaseFont /Helvetica >> >> >>";
+    let form = stream(font, b"BT /F 9 Tf (A) Tj ET");
+    let pdf = document(&[SHAPES, "/X Do", "Q"], &[form]);
+    let cancel = AtomicBool::new(false);
+    let options = Options::default();
+    let stem = OsStr::new("x");
+    let reports = export(&pdf, &folder.0, stem, &options, &cancel, |_, _| {}).expect("文件");
+    let Err(Error::Unsupported(problem)) = &reports[1].result else {
+        panic!("{:?}", reports[1].result);
+    };
+    assert_eq!(problem.page, Some(2));
+    let feature = problem.feature.as_deref();
+    assert_eq!(feature, Some("未嵌入的字型 Helvetica"));
+    assert!(problem.try_installed_fonts);
+    let Err(Error::Damaged(problem)) = &reports[2].result else {
+        panic!("{:?}", reports[2].result);
+    };
+    assert_eq!(problem.page, Some(3));
+    let broken = export(b"%PDF-1.7", &folder.0, stem, &options, &cancel, |_, _| {});
+    assert!(matches!(broken, Err(Error::Damaged(_))));
 }
 
 /// CMYK 與 YCCK 的 JPEG 解回 PDF 的樣本值，再以簡單公式換算。

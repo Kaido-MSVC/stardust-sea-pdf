@@ -4,14 +4,16 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use stardust_sea_pdf::jpg::Quality;
-use stardust_sea_pdf::pages::{self, Outcome};
+use stardust_sea_pdf::pages::{self, PageReport};
+use stardust_sea_pdf::{Result, convert, output};
 use stardust_sea_pdf_engine::candidate::Dpi;
 use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::{InstalledFonts, Limits, MAX_INPUT_BYTES};
@@ -60,19 +62,64 @@ fn options(rest: &[OsString]) -> Option<Options> {
     })
 }
 
-/// 任何一頁未能輸出都以失敗結束。
-fn finish(result: Result<Outcome, String>) -> ExitCode {
-    match result {
-        Ok(outcome) if outcome.failed == 0 => ExitCode::SUCCESS,
-        Ok(outcome) => {
-            eprintln!("{} 頁中有 {} 頁未輸出", outcome.pages, outcome.failed);
-            ExitCode::FAILURE
+fn milliseconds(time: Duration) -> f64 {
+    time.as_secs_f64() * 1e3
+}
+
+/// 寫出一頁的結果。效能腳本依此格式解析。
+fn print_page(mut out: impl Write, page: &PageReport) -> io::Result<()> {
+    let number = page.number;
+    match &page.result {
+        Ok(written) => {
+            let [width, height] = written.size;
+            writeln!(
+                out,
+                "第 {number} 頁 {width}×{height}，替代空白 {}，工作量 {}，\
+                 解析 {:.1} ms，渲染 {:.1} ms，寫出 {:.1} ms",
+                written.blanks,
+                written.work,
+                milliseconds(written.parse_time),
+                milliseconds(written.render_time),
+                milliseconds(written.write_time),
+            )?;
         }
+        Err(error) => writeln!(out, "第 {number} 頁未輸出：{error}")?,
+    }
+    for used in &page.substitutions {
+        let (requested, installed) = (&used.requested, &used.installed);
+        writeln!(out, "第 {number} 頁替代字型：{requested} → {installed}")?;
+    }
+    for warning in &page.warnings {
+        writeln!(out, "第 {number} 頁警告：{warning}")?;
+    }
+    Ok(())
+}
+
+/// 任何一頁未能輸出都以失敗結束。
+fn finish(result: Result<Vec<PageReport>>) -> ExitCode {
+    let pages = match result {
+        Ok(pages) => pages,
         Err(error) => {
             eprintln!("{error}");
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
+    };
+    let failed = pages::failed(&pages);
+    if failed == 0 {
+        return ExitCode::SUCCESS;
     }
+    eprintln!("{} 頁中有 {failed} 頁未輸出", pages.len());
+    ExitCode::FAILURE
+}
+
+/// 產生 DOCX，並列出沒有納入的內容。
+fn convert(input: &[u8], target: &Path, cancel: &AtomicBool) -> Result<()> {
+    let document = convert::prepare(input, cancel, |_| {})?;
+    output::commit_docx(target, &document.pages, document.body_size, cancel)?;
+    for warning in &document.warnings {
+        println!("第 {} 頁警告：{warning}", warning.page);
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -117,33 +164,30 @@ fn main() -> ExitCode {
                     .system_fonts
                     .then(|| Arc::new(InstalledFonts::system())),
             };
-            let report = io::stdout().lock();
+            let mut out = io::stdout().lock();
+            // 沒有人讀取結果時停止處理。
+            let on_page = |page: &PageReport, _| {
+                if print_page(&mut out, page).is_err() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            };
             let result = if render {
-                pages::render(&input, folder, &options, &cancel, report)
+                pages::render(&input, folder, &options, &cancel, on_page)
             } else {
                 let stem = Path::new(&path).file_stem().unwrap_or_default();
-                pages::export(&input, folder, stem, &options, &cancel, report)
+                pages::export(&input, folder, stem, &options, &cancel, on_page)
             };
             if let Some(scan) = options.installed_fonts.as_ref().and_then(|f| f.scan()) {
                 println!(
                     "已安裝字型：{} 個檔案、{} 個字型，掃描 {:.1} ms",
                     scan.files,
                     scan.faces,
-                    scan.elapsed.as_secs_f64() * 1e3
+                    milliseconds(scan.elapsed)
                 );
             }
             return finish(result);
         }
-        let result = stardust_sea_pdf::convert::prepare(&input, &cancel).and_then(|document| {
-            let (pages, size) = (&document.pages, document.body_size);
-            stardust_sea_pdf::output::commit_docx(Path::new(&output), pages, size, &cancel)
-                .map_err(|error| format!("無法提交 DOCX（{}）", error.kind()))?;
-            for warning in &document.warnings {
-                println!("{warning}");
-            }
-            Ok(())
-        });
-        return match result {
+        return match convert(&input, Path::new(&output), &cancel) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");

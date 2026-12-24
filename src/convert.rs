@@ -1,68 +1,112 @@
 //! 以相容模式分析整份文件。
 
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use stardust_sea_pdf_engine::content::{self, AnnotationKind};
 use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::{Limits, Request};
 
+use crate::error::{Error, Progress, Result};
 use crate::model::PageLayout;
 use crate::{extract, layout};
 
 /// 一份文件的版面。
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Prepared {
     pub pages: Vec<PageLayout>,
     /// 文件主要字級。
     pub body_size: f32,
-    /// 沒有納入的註解與表單欄位，附頁碼、類型與數量。
-    pub warnings: Vec<String>,
+    /// 沒有納入的註解與表單欄位，依頁碼排列。
+    pub warnings: Vec<Warning>,
+}
+
+/// 一頁內沒有完整納入的內容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Warning {
+    /// 由 1 起算的頁碼。
+    pub page: usize,
+    pub cause: WarningCause,
+}
+
+/// 內容沒有完整納入的原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WarningCause {
+    /// 註解或表單欄位的外觀缺少、過時或無法解譯。
+    Appearance(content::Warning),
+    /// 內容無法以文字表達，例如圖形。
+    NotText { kind: AnnotationKind, count: usize },
+}
+
+impl fmt::Display for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.cause {
+            WarningCause::Appearance(warning) => warning.fmt(f),
+            WarningCause::NotText { kind, count } => {
+                write!(f, "{count} 個{kind}的內容無法以文字表達，未納入 DOCX")
+            }
+        }
+    }
 }
 
 /// 產生相容頁面版面與文件主要字級。註解與表單欄位只納入文字。
 ///
+/// 每讀取一頁呼叫一次 `on_progress`。`cancel` 可由其他執行緒設定。
+///
+/// 任何一頁失敗時不產生版面，以免輸出缺頁的文件。錯誤附有頁碼。
+///
 /// # Errors
 ///
 /// 視覺內容無法可靠投影、解析失敗、超限或取消。
-pub fn prepare(bytes: &[u8], cancel: &AtomicBool) -> Result<Prepared, String> {
-    let mut pdf = PdfDocument::open(bytes, Limits::default(), cancel).map_err(|e| e.to_string())?;
+pub fn prepare(
+    bytes: &[u8],
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<Prepared> {
+    let mut pdf = PdfDocument::open(bytes, Limits::default(), cancel)?;
     let mut pages = Vec::new();
     let mut warnings = Vec::new();
     let mut count = 0_usize;
+    let total = pdf.pages().len();
     pages
-        .try_reserve_exact(pdf.pages().len())
-        .map_err(|_| "無法配置頁面空間")?;
-    for index in 0..pdf.pages().len() {
-        let error = |code| format!("第 {} 頁相容投影失敗（{code:?}）", index + 1);
-        let scene = pdf.read_scene(index).map_err(|e| e.to_string())?;
+        .try_reserve_exact(total)
+        .map_err(|_| Error::limit("無法配置頁面空間"))?;
+    for page in 1..=total {
+        let error = |code| Error::projection(code, page);
+        let scene = pdf.read_scene(page - 1)?;
         let mut raw = extract::rust::project(&scene, Request::Compatibility).map_err(error)?;
         let omitted =
             extract::rust::annotations(&scene, Request::Compatibility, &mut raw).map_err(error)?;
-        let number = index + 1;
-        for warning in &scene.warnings {
-            warnings.push(format!("第 {number} 頁警告：{warning}"));
-        }
-        for (kind, count) in omitted {
-            warnings.push(format!(
-                "第 {number} 頁警告：{count} 個{kind}的內容無法以文字表達，未納入 DOCX"
-            ));
-        }
+        let appearances = scene.warnings.iter().cloned().map(WarningCause::Appearance);
+        let omitted = omitted
+            .into_iter()
+            .map(|(kind, count)| WarningCause::NotText { kind, count });
+        warnings.extend(
+            appearances
+                .chain(omitted)
+                .map(|cause| Warning { page, cause }),
+        );
         drop(scene);
         let data = extract::compatibility::project(raw).map_err(error)?;
         count = count
             .checked_add(data.glyphs.len())
             .filter(|&count| count <= 1_000_000)
-            .ok_or("文件字形超出上限")?;
+            .ok_or_else(|| Error::limit("文件字形超出上限"))?;
         pages.push(data);
+        on_progress(Progress::new(page, total));
     }
     let body_size = layout::body_size(&pages);
     let running = layout::running_lines(&pages);
     let mut result = Vec::new();
     result
         .try_reserve_exact(pages.len())
-        .map_err(|_| "無法配置版面空間")?;
+        .map_err(|_| Error::limit("無法配置版面空間"))?;
     for page in pages {
         if cancel.load(Ordering::Relaxed) {
-            return Err("已取消".into());
+            return Err(Error::Cancelled);
         }
         result.push(layout::analyze_with(&page, body_size, &running));
     }
@@ -136,14 +180,18 @@ mod tests {
             form(&format!("0 0 m 50 20 l 100 0 l h W n {text} (Clip) Tj ET")),
             form(&format!("1 0 0 rg {text} (Memo) Tj ET")),
         ]);
-        let document = prepare(&pdf, &AtomicBool::new(false)).expect("版面");
+        let document = prepare(&pdf, &AtomicBool::new(false), |_| {}).expect("版面");
         assert_eq!(words(&document.pages), "PageNameMemo");
+        let texts = document.warnings.iter().map(|warning| {
+            assert_eq!(warning.page, 1);
+            warning.to_string()
+        });
         assert_eq!(
-            document.warnings,
+            texts.collect::<Vec<_>>(),
             [
-                "第 1 頁警告：1 個文字欄位有可見內容但檔案沒有提供外觀，未畫出",
-                "第 1 頁警告：1 個螢光筆（Highlight）的內容無法以文字表達，未納入 DOCX",
-                "第 1 頁警告：1 個印章（Stamp）的內容無法以文字表達，未納入 DOCX",
+                "1 個文字欄位有可見內容但檔案沒有提供外觀，未畫出",
+                "1 個螢光筆（Highlight）的內容無法以文字表達，未納入 DOCX",
+                "1 個印章（Stamp）的內容無法以文字表達，未納入 DOCX",
             ]
         );
     }
@@ -173,7 +221,7 @@ mod tests {
         assert_eq!(raw.glyphs.len(), 3);
         let Prepared {
             pages, body_size, ..
-        } = prepare(pdf, &cancel).expect("產品相容入口");
+        } = prepare(pdf, &cancel, |_| {}).expect("產品相容入口");
         assert_eq!(words(&pages), "漢漢漢");
         let docx = crate::writer::write_docx(&pages, body_size, Vec::new(), &cancel)
             .expect("垂直文字輸出 DOCX");

@@ -49,20 +49,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Options::default()
     };
     let cancel = AtomicBool::new(false);
-    let outcome = pages::export(
+    let pages = pages::export(
         &pdf,
         Path::new("output"),
         "photo".as_ref(),
         &options,
         &cancel,
-        std::io::stdout(),
+        |_, progress| println!("{:.0}%", progress.fraction() * 100.0),
     )?;
-    println!("{} 頁中有 {} 頁未輸出", outcome.pages, outcome.failed);
+    for page in &pages {
+        match &page.result {
+            Ok(written) => println!("{}", written.path.display()),
+            Err(error) => eprintln!("第 {} 頁未輸出：{error}", page.number),
+        }
+        for warning in &page.warnings {
+            eprintln!("第 {} 頁警告：{warning}", page.number);
+        }
+    }
     Ok(())
 }
 ```
 
-單頁失敗不會使函式回傳錯誤，請檢查 `outcome.failed`。各頁的結果與原因會寫到最後一個參數。
+單頁失敗不會使函式回傳錯誤，請檢查每頁的 `result` 與 `warnings`。每處理完一頁會呼叫一次最後的參數，可用於更新進度。
 
 ### 轉成 DOCX
 
@@ -74,15 +82,37 @@ use stardust_sea_pdf::{convert, output};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pdf = std::fs::read("input.pdf")?;
     let cancel = AtomicBool::new(false);
-    let document = convert::prepare(&pdf, &cancel)?;
+    let document = convert::prepare(&pdf, &cancel, |_progress| {})?;
     output::commit_docx(Path::new("output.docx"), &document.pages, document.body_size, &cancel)?;
+    for warning in &document.warnings {
+        eprintln!("第 {} 頁警告：{warning}", warning.page);
+    }
     Ok(())
 }
 ```
 
 任何一頁無法轉換時，整份都不輸出。目標檔案已存在時報錯，不覆寫。
 
-處理途中可由其他執行緒把 `cancel` 設為 `true` 來取消。
+### 取消與錯誤
+
+處理途中可由其他執行緒把 `cancel` 設為 `true` 來取消，函式會回傳 `Error::Cancelled`。已寫出的頁面會保留。
+
+錯誤的型別是 `stardust_sea_pdf::Error`，可區分取消、需要密碼、檔案損壞、未支援、超過上限、檔案已存在與寫入失敗：
+
+```rust
+use stardust_sea_pdf::Error;
+
+fn explain(error: &Error) -> String {
+    match error {
+        Error::Cancelled => "使用者取消".into(),
+        Error::Unsupported(problem) if problem.try_installed_fonts => {
+            format!("{problem}。可改用電腦上的字型重試")
+        }
+        // 日後可能增加種類，因此需要這一項。
+        other => other.to_string(),
+    }
+}
+```
 
 ## 命令列
 

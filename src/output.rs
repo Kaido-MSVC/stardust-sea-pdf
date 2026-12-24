@@ -5,6 +5,7 @@ use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::Error;
 use crate::model::PageLayout;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -25,10 +26,7 @@ impl TempFile {
                 Err(error) => return Err(error),
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "無法取得唯一暫存檔",
-        ))
+        Err(io::Error::other("無法取得唯一暫存檔"))
     }
 }
 impl Drop for TempFile {
@@ -47,20 +45,19 @@ pub fn commit_docx(
     pages: &[PageLayout],
     size: f32,
     cancel: &AtomicBool,
-) -> io::Result<()> {
+) -> crate::Result<()> {
     if target
         .extension()
         .and_then(|ext| ext.to_str())
         .is_none_or(|ext| !ext.eq_ignore_ascii_case("docx"))
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "輸出副檔名須為 .docx",
-        ));
+        let error = io::Error::new(io::ErrorKind::InvalidInput, "輸出副檔名須為 .docx");
+        return Err(Error::write(target, error));
     }
     commit(target, cancel, |file| {
         crate::writer::write_docx(pages, size, file, cancel).map(drop)
     })
+    .map_err(|error| Error::write(target, error))
 }
 
 /// 將 `write` 的輸出寫入同目錄暫存檔，完成後才提交。不覆寫既有目標。
@@ -137,7 +134,7 @@ mod tests {
         assert_eq!(&previous[..4], b"PK\x03\x04");
         let conflict =
             commit_docx(&target, std::slice::from_ref(&page), 12., &cancel).expect_err("不可覆寫");
-        assert_eq!(conflict.kind(), io::ErrorKind::AlreadyExists);
+        assert!(matches!(conflict, Error::AlreadyExists(path) if path == target));
         assert_eq!(fs::read(&target).expect("讀回原檔"), previous);
         let invalid = base.join("bad.docx");
         let Block::Paragraph(p) = &mut page.blocks[0] else {
@@ -146,10 +143,10 @@ mod tests {
         p.runs[0].text.push('\0');
         let error = commit_docx(&invalid, std::slice::from_ref(&page), 12., &cancel)
             .expect_err("無效 XML 不提交");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(matches!(error, Error::Unsupported(_)));
         cancel.store(true, Ordering::Relaxed);
         let error = commit_docx(&invalid, &[page], 12., &cancel).expect_err("已取消不提交");
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(matches!(error, Error::Cancelled));
         assert_eq!(fs::read_dir(&base).expect("可列出測例目錄").count(), 1);
         fs::remove_file(target).expect("移除測例輸出");
         fs::remove_dir(base).expect("移除空測例目錄");

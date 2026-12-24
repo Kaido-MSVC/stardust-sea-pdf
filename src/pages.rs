@@ -1,25 +1,59 @@
 //! 頁面圖片輸出，使用候選渲染流程。JPG 是產品輸出，PNG 供驗收。
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use stardust_sea_pdf_engine::candidate::{Dpi, Image, Page};
+use stardust_sea_pdf_engine::candidate::{Dpi, Failure, Image, Page};
+use stardust_sea_pdf_engine::content::Warning;
 use stardust_sea_pdf_engine::document::PdfDocument;
-use stardust_sea_pdf_engine::{Error, InstalledFonts, Limits};
+use stardust_sea_pdf_engine::{self as engine, FontSubstitution, InstalledFonts, Limits};
 
+use crate::error::{Error, Progress, Result};
 use crate::jpg::{self, Quality};
 use crate::output;
 use crate::png::Encoder;
 
-/// 頁面處理結果的統計。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Outcome {
-    pub pages: usize,
-    pub failed: usize,
+/// 一頁的處理結果。
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PageReport {
+    /// 由 1 起算的頁碼。
+    pub number: usize,
+    /// 寫出的圖片，或沒有寫出的原因。
+    pub result: Result<Written>,
+    /// 沒有畫出或可能與預期不同的註解與表單欄位。頁面無法解析時為空。
+    pub warnings: Vec<Warning>,
+    /// 以已安裝字型替代的未嵌入字型。
+    pub substitutions: Vec<FontSubstitution>,
+}
+
+/// 已寫出的頁面圖片。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Written {
+    pub path: PathBuf,
+    /// 寬與高，單位為像素。
+    pub size: [usize; 2],
+    /// 以空白取代的不可見字形數。
+    pub blanks: usize,
+    /// 渲染所用的工作量。
+    pub work: usize,
+    pub parse_time: Duration,
+    pub render_time: Duration,
+    pub write_time: Duration,
+}
+
+/// 沒有寫出的頁數。
+#[must_use]
+pub fn failed(reports: &[PageReport]) -> usize {
+    reports
+        .iter()
+        .filter(|report| report.result.is_err())
+        .count()
 }
 
 /// 頁面圖片的輸出設定。
@@ -32,93 +66,77 @@ pub struct Options {
     pub installed_fonts: Option<Arc<InstalledFonts>>,
 }
 
-/// 一頁無法寫出時的處理方式。
-enum Stop {
-    /// 只放棄這一頁。
-    Page(String),
-    /// 停止處理其餘頁面。
-    All(String),
-}
-
-fn unwritable(error: &io::Error) -> String {
-    format!("無法寫入（{}）", error.kind())
-}
-
-/// 將每頁寫成 `page-0001.png` 等檔案，並逐頁回報結果與耗時。
+/// 將每頁寫成 `page-0001.png` 等檔案。
 ///
-/// 失敗的頁面只回報頁碼與原因，不輸出圖片，也不改用其他流程。其餘頁面照常處理。
+/// 結果、回呼與取消方式和 [`export`] 相同。
 ///
 /// # Errors
 ///
-/// 文件無法開啟、取消，或回報與輸出無法寫入。單頁失敗計入 [`Outcome::failed`]。
+/// 與 [`export`] 相同。
 pub fn render(
     bytes: &[u8],
     folder: &Path,
     options: &Options,
     cancel: &AtomicBool,
-    report: impl Write,
-) -> Result<Outcome, String> {
-    each(
-        bytes,
-        folder,
-        options,
-        cancel,
-        report,
-        |image, number, _| {
-            let write = |e: io::Error| Stop::All(unwritable(&e));
-            let mut encoder = Encoder::new(image.size()).map_err(write)?;
-            let mut failure = None;
-            image
-                .rows(cancel, |row| {
-                    encoder.row(row).map_err(|e| {
-                        failure = Some(e);
-                        Error::Render
-                    })
-                })
-                .map_err(|code| {
-                    failure
-                        .take()
-                        .map_or_else(|| Stop::All(format!("輸出失敗（{code:?}）")), write)
-                })?;
-            let target = folder.join(format!("page-{number:04}.png"));
-            output::commit(&target, cancel, |file| encoder.finish(file)).map_err(write)
-        },
-    )
+    on_page: impl FnMut(&PageReport, Progress),
+) -> Result<Vec<PageReport>> {
+    let save = |image: Image, number, _| {
+        let target = folder.join(format!("page-{number:04}.png"));
+        match save_png(image, &target, cancel) {
+            Ok(()) => Ok(target),
+            Err(error) => Err(Error::write(&target, error)),
+        }
+    };
+    each(bytes, folder, options, cancel, on_page, save)
 }
 
-/// 將每頁寫成「`stem`-頁碼.jpg」，並逐頁回報結果與耗時。
+fn save_png(image: Image, target: &Path, cancel: &AtomicBool) -> io::Result<()> {
+    let mut encoder = Encoder::new(image.size())?;
+    let mut failure = None;
+    image
+        .rows(cancel, |row| {
+            encoder.row(row).map_err(|error| {
+                failure = Some(error);
+                engine::Error::Render
+            })
+        })
+        .map_err(|code| {
+            failure.take().unwrap_or_else(|| match code {
+                engine::Error::Cancelled => io::ErrorKind::Interrupted.into(),
+                code => io::Error::other(format!("{code:?}")),
+            })
+        })?;
+    output::commit(target, cancel, |file| encoder.finish(file))
+}
+
+/// 將每頁寫成「`stem`-頁碼.jpg」。頁碼至少三位數，依總頁數補零。
 ///
-/// 頁碼至少三位數，依總頁數補零。無法渲染、目標已存在或寫入失敗的頁面只回報頁碼與原因，
-/// 其餘頁面照常處理。
+/// 單頁失敗不影響其他頁面，原因記在該頁的 [`PageReport::result`]。既有檔案不會被覆寫。
+///
+/// 每處理完一頁呼叫一次 `on_page`，可用於更新進度。`cancel` 可由其他執行緒設定。
 ///
 /// # Errors
 ///
-/// 文件無法開啟、取消，或無法回報。單頁失敗計入 [`Outcome::failed`]。
+/// 文件無法開啟、輸出資料夾不存在或取消。取消前已寫出的頁面會保留，並已交給 `on_page`。
 pub fn export(
     bytes: &[u8],
     folder: &Path,
     stem: &OsStr,
     options: &Options,
     cancel: &AtomicBool,
-    report: impl Write,
-) -> Result<Outcome, String> {
-    each(
-        bytes,
-        folder,
-        options,
-        cancel,
-        report,
-        |image, number, total| {
-            output::commit(&folder.join(name(stem, number, total)), cancel, |file| {
-                jpg::write(&image, options.dpi, options.quality, cancel, file)
-            })
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::Interrupted => Stop::All("已取消".into()),
-                io::ErrorKind::AlreadyExists => Stop::Page("檔案已存在，未覆寫".into()),
-                _ => Stop::Page(unwritable(&error)),
-            })
-        },
-    )
+    on_page: impl FnMut(&PageReport, Progress),
+) -> Result<Vec<PageReport>> {
+    let save = |image, number, total| {
+        let target = folder.join(name(stem, number, total));
+        let saved = output::commit(&target, cancel, |file| {
+            jpg::write(&image, options.dpi, options.quality, cancel, file)
+        });
+        match saved {
+            Ok(()) => Ok(target),
+            Err(error) => Err(Error::write(&target, error)),
+        }
+    };
+    each(bytes, folder, options, cancel, on_page, save)
 }
 
 /// 「檔名-頁碼.jpg」。頁碼至少三位數，依總頁數補零。
@@ -129,80 +147,67 @@ fn name(stem: &OsStr, number: usize, total: usize) -> OsString {
     name
 }
 
-/// 依序解析並渲染每一頁，交給 `save` 寫出。`save` 另收到頁碼與總頁數。
+/// 依序解析並渲染每一頁，交給 `save` 寫出。`save` 另收到頁碼與總頁數，回傳寫出的路徑。
 fn each(
     bytes: &[u8],
     folder: &Path,
     options: &Options,
     cancel: &AtomicBool,
-    mut report: impl Write,
-    mut save: impl FnMut(Image, usize, usize) -> Result<(), Stop>,
-) -> Result<Outcome, String> {
-    let write = |e: io::Error| unwritable(&e);
+    mut on_page: impl FnMut(&PageReport, Progress),
+    mut save: impl FnMut(Image, usize, usize) -> Result<PathBuf>,
+) -> Result<Vec<PageReport>> {
     if !folder.is_dir() {
-        return Err("輸出資料夾不存在".into());
+        let missing = io::ErrorKind::NotFound.into();
+        return Err(Error::write(folder, missing));
     }
-    let mut pdf = PdfDocument::open(bytes, Limits::default(), cancel).map_err(|e| e.to_string())?;
+    let mut pdf = PdfDocument::open(bytes, Limits::default(), cancel)?;
     if let Some(fonts) = &options.installed_fonts {
         pdf.use_installed_fonts(Arc::clone(fonts));
     }
-    let mut outcome = Outcome {
-        pages: pdf.pages().len(),
-        failed: 0,
-    };
-    for index in 0..outcome.pages {
-        let number = index + 1;
+    let total = pdf.pages().len();
+    let mut reports = Vec::new();
+    reports
+        .try_reserve_exact(total)
+        .map_err(|_| Error::limit("無法配置頁面空間"))?;
+    for number in 1..=total {
         let start = Instant::now();
-        let page = Page::read(&mut pdf, index, options.dpi);
-        let parsed = start.elapsed();
+        let page = Page::read(&mut pdf, number - 1, options.dpi);
+        let parse_time = start.elapsed();
+        let (warnings, substitutions) = page.as_ref().map_or_else(
+            |_| (Vec::new(), Vec::new()),
+            |page| (page.warnings().to_vec(), page.font_substitutions().to_vec()),
+        );
         let start = Instant::now();
-        let image = page.and_then(|page| {
-            let image = page.render(cancel)?;
-            Ok((
-                image,
-                page.warnings().to_vec(),
-                page.font_substitutions().to_vec(),
-            ))
-        });
-        let rendered = start.elapsed();
-        let (image, warnings, substitutions) = match image {
-            Ok(image) => image,
-            Err(error) if error.is_cancelled() => return Err("已取消".into()),
-            Err(error) => {
-                outcome.failed += 1;
-                writeln!(report, "第 {number} 頁未輸出：{error}").map_err(write)?;
-                continue;
-            }
+        let image = page.and_then(|page| page.render(cancel));
+        let render_time = start.elapsed();
+        let start = Instant::now();
+        let result = image
+            .map_err(|failure: Failure| Error::render(&failure, number))
+            .and_then(|image| {
+                let (size, blanks, work) = (image.size(), image.substitutions(), image.work());
+                Ok(Written {
+                    path: save(image, number, total)?,
+                    size,
+                    blanks,
+                    work,
+                    parse_time,
+                    render_time,
+                    write_time: start.elapsed(),
+                })
+            });
+        if matches!(result, Err(Error::Cancelled)) {
+            return Err(Error::Cancelled);
+        }
+        let report = PageReport {
+            number,
+            result,
+            warnings,
+            substitutions,
         };
-        let start = Instant::now();
-        let ([width, height], blanks, work) = (image.size(), image.substitutions(), image.work());
-        match save(image, number, outcome.pages) {
-            Ok(()) => {}
-            Err(Stop::All(reason)) => return Err(reason),
-            Err(Stop::Page(reason)) => {
-                outcome.failed += 1;
-                writeln!(report, "第 {number} 頁未輸出：{reason}").map_err(write)?;
-                continue;
-            }
-        }
-        writeln!(
-            report,
-            "第 {number} 頁 {width}×{height}，替代空白 {blanks}，工作量 {work}，\
-             解析 {:.1} ms，渲染 {:.1} ms，寫出 {:.1} ms",
-            parsed.as_secs_f64() * 1e3,
-            rendered.as_secs_f64() * 1e3,
-            start.elapsed().as_secs_f64() * 1e3,
-        )
-        .map_err(write)?;
-        for used in substitutions {
-            let (requested, installed) = (used.requested, used.installed);
-            writeln!(report, "第 {number} 頁替代字型：{requested} → {installed}").map_err(write)?;
-        }
-        for warning in warnings {
-            writeln!(report, "第 {number} 頁警告：{warning}").map_err(write)?;
-        }
+        on_page(&report, Progress::new(number, total));
+        reports.push(report);
     }
-    Ok(outcome)
+    Ok(reports)
 }
 
 #[cfg(test)]

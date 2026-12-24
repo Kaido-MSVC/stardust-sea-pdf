@@ -1,0 +1,242 @@
+//! 公開函式的錯誤與進度。
+
+use std::path::{Path, PathBuf};
+use std::{fmt, io};
+
+use stardust_sea_pdf_engine::candidate::Failure;
+use stardust_sea_pdf_engine::document::ReadError;
+use stardust_sea_pdf_engine::{self as engine};
+
+/// 本函式庫的結果型別。
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// 轉換失敗的原因。
+///
+/// 訊息只含功能、字型名稱與位置，不含文件內文。
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// 呼叫端要求取消。
+    Cancelled,
+    /// PDF 已加密。目前不支援解密，因此不需密碼即可檢視的加密檔案也會回報此錯誤。
+    PasswordRequired,
+    /// PDF 損壞或不符合規格。
+    Damaged(Problem),
+    /// 內容有效，但使用尚未支援的功能。
+    Unsupported(Problem),
+    /// 超過記憶體、頁數、尺寸等資源上限。
+    LimitExceeded(Problem),
+    /// 輸出檔案已存在，沒有覆寫。
+    AlreadyExists(PathBuf),
+    /// 無法寫入輸出。
+    Write { path: PathBuf, source: io::Error },
+}
+
+/// 錯誤的位置與說明。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Problem {
+    /// 由 1 起算的頁碼。整份文件的問題為 `None`。
+    pub page: Option<usize>,
+    /// 未支援的功能或字型名稱。
+    pub feature: Option<String>,
+    /// 缺少的字型可能在這台電腦上，啟用
+    /// [`installed_fonts`](crate::pages::Options::installed_fonts) 後可以重試。
+    pub try_installed_fonts: bool,
+    message: String,
+}
+
+impl Problem {
+    fn new(page: Option<usize>, message: String) -> Self {
+        Self {
+            page,
+            feature: None,
+            try_installed_fonts: false,
+            message,
+        }
+    }
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error {
+    /// 發生問題的頁碼，由 1 起算。
+    #[must_use]
+    pub fn page(&self) -> Option<usize> {
+        self.problem()?.page
+    }
+
+    fn problem(&self) -> Option<&Problem> {
+        match self {
+            Self::Damaged(problem) | Self::Unsupported(problem) | Self::LimitExceeded(problem) => {
+                Some(problem)
+            }
+            _ => None,
+        }
+    }
+
+    /// 依引擎的錯誤種類分類。
+    pub(crate) fn classify(code: engine::Error, problem: Problem) -> Self {
+        match code {
+            engine::Error::Cancelled => Self::Cancelled,
+            engine::Error::Password => Self::PasswordRequired,
+            engine::Error::Limit | engine::Error::Allocation(_) => Self::LimitExceeded(problem),
+            engine::Error::Unsupported | engine::Error::Render => Self::Unsupported(problem),
+            engine::Error::Malformed
+            | engine::Error::InvalidGeometry
+            | engine::Error::PageIndex => Self::Damaged(problem),
+        }
+    }
+
+    /// 無法轉為可編輯版面的頁面。
+    pub(crate) fn projection(code: engine::Error, page: usize) -> Self {
+        let message = format!("第 {page} 頁相容投影失敗（{code:?}）");
+        Self::classify(code, Problem::new(Some(page), message))
+    }
+
+    pub(crate) fn limit(message: &str) -> Self {
+        Self::LimitExceeded(Problem::new(None, message.into()))
+    }
+
+    pub(crate) fn render(failure: &Failure, page: usize) -> Self {
+        let mut problem = Problem::new(Some(page), failure.to_string());
+        let code = match failure {
+            Failure::Scene(error) => {
+                problem.feature.clone_from(&error.feature);
+                error.code
+            }
+            Failure::Size(code) => *code,
+            Failure::Render {
+                code,
+                feature,
+                installable,
+                ..
+            } => {
+                problem.feature.clone_from(feature);
+                problem.try_installed_fonts = *installable;
+                *code
+            }
+            // 其餘為解析度或尺寸上限。
+            _ => engine::Error::Limit,
+        };
+        Self::classify(code, problem)
+    }
+
+    /// 依寫入 `path` 的結果分類。
+    pub(crate) fn write(path: &Path, source: io::Error) -> Self {
+        match source.kind() {
+            io::ErrorKind::Interrupted => Self::Cancelled,
+            io::ErrorKind::AlreadyExists => Self::AlreadyExists(path.into()),
+            io::ErrorKind::FileTooLarge => Self::limit(&source.to_string()),
+            io::ErrorKind::InvalidData => {
+                Self::Unsupported(Problem::new(None, format!("無法表示為輸出格式：{source}")))
+            }
+            _ => Self::Write {
+                path: path.into(),
+                source,
+            },
+        }
+    }
+}
+
+impl From<ReadError> for Error {
+    fn from(error: ReadError) -> Self {
+        let page = error.page_index.map(|index| index.saturating_add(1));
+        let mut problem = Problem::new(page, error.to_string());
+        problem.feature = error.feature;
+        Self::classify(error.code, problem)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("已取消"),
+            Self::PasswordRequired => f.write_str("PDF 已加密，目前無法開啟"),
+            Self::Damaged(problem) | Self::Unsupported(problem) | Self::LimitExceeded(problem) => {
+                problem.fmt(f)
+            }
+            Self::AlreadyExists(_) => f.write_str("檔案已存在，未覆寫"),
+            Self::Write { source, .. } => match source.kind() {
+                io::ErrorKind::NotFound => f.write_str("輸出資料夾不存在"),
+                io::ErrorKind::InvalidInput => source.fmt(f),
+                kind => write!(f, "無法寫入（{kind}）"),
+            },
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Write { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// 已完成的頁數。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Progress {
+    pub completed: usize,
+    pub total: usize,
+}
+
+impl Progress {
+    pub(crate) fn new(completed: usize, total: usize) -> Self {
+        Self { completed, total }
+    }
+
+    /// 0 至 1 的完成比例。
+    #[must_use]
+    pub fn fraction(self) -> f32 {
+        let value = |count| u16::try_from(count).map_or(f32::from(u16::MAX), f32::from);
+        if self.total == 0 {
+            return 1.;
+        }
+        (value(self.completed) / value(self.total)).min(1.)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_and_progress_can_cross_threads() {
+        fn check<T: Send + Sync + 'static>() {}
+        check::<Error>();
+        check::<Progress>();
+        check::<crate::pages::PageReport>();
+        check::<crate::pages::Options>();
+        check::<crate::convert::Prepared>();
+    }
+
+    #[test]
+    fn io_errors_are_classified() {
+        let path = Path::new("x");
+        let error = |kind| Error::write(path, io::Error::new(kind, "原因"));
+        assert!(matches!(
+            error(io::ErrorKind::Interrupted),
+            Error::Cancelled
+        ));
+        assert!(matches!(
+            error(io::ErrorKind::AlreadyExists),
+            Error::AlreadyExists(found) if found == path
+        ));
+        assert!(matches!(
+            error(io::ErrorKind::FileTooLarge),
+            Error::LimitExceeded(_)
+        ));
+        let denied = error(io::ErrorKind::PermissionDenied);
+        assert!(matches!(denied, Error::Write { .. }));
+        assert!(std::error::Error::source(&denied).is_some());
+        assert_eq!(Progress::new(1, 4).fraction().to_bits(), 0.25_f32.to_bits());
+        assert_eq!(Progress::new(0, 0).fraction().to_bits(), 1_f32.to_bits());
+    }
+}

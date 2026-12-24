@@ -21,9 +21,13 @@
 //!     quality: Quality::new(90).ok_or("品質為 1 至 100")?,
 //!     ..Options::default()
 //! };
-//! let mut log = Vec::new();
-//! let outcome = pages::export(pdf, &folder, "photo".as_ref(), &options, &cancel, &mut log)?;
-//! assert_eq!(outcome.failed, 0);
+//! let pages = pages::export(pdf, &folder, "photo".as_ref(), &options, &cancel, |page, progress| {
+//!     println!("{:.0}%", progress.fraction() * 100.);
+//!     if let Err(error) = &page.result {
+//!         eprintln!("第 {} 頁未輸出：{error}", page.number);
+//!     }
+//! })?;
+//! assert_eq!(pages::failed(&pages), 0);
 //! assert!(folder.join("photo-001.jpg").is_file());
 //! # std::fs::remove_dir_all(&folder)?;
 //! # Ok(())
@@ -42,7 +46,7 @@
 //! # std::fs::create_dir_all(&folder)?;
 //! # let target = folder.join("out.docx");
 //! let cancel = AtomicBool::new(false);
-//! let document = convert::prepare(pdf, &cancel)?;
+//! let document = convert::prepare(pdf, &cancel, |_| {})?;
 //! output::commit_docx(&target, &document.pages, document.body_size, &cancel)?;
 //! assert!(target.is_file());
 //! # std::fs::remove_dir_all(&folder)?;
@@ -52,6 +56,7 @@
 #![forbid(unsafe_code)]
 
 pub mod convert;
+mod error;
 mod fonts;
 pub mod jpg;
 pub mod model;
@@ -61,6 +66,8 @@ mod png;
 #[cfg(test)]
 mod testing;
 mod writer;
+
+pub use error::{Error, Problem, Progress, Result};
 
 /// 編譯 README 的範例。
 #[cfg(doctest)]
