@@ -13,6 +13,7 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
+stardust-sea-pdf = { path = ".." }
 stardust-sea-pdf-engine = { path = "../crates/stardust-sea-pdf-engine" }
 
 [[bin]]
@@ -46,6 +47,13 @@ bench = false
 [[bin]]
 name = "render_page"
 path = "fuzz_targets/render_page.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "convert"
+path = "fuzz_targets/convert.rs"
 test = false
 doc = false
 bench = false
