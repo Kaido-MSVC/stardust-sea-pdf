@@ -179,6 +179,26 @@ fn attach(lines: &mut [Line], figures: &[Figure]) {
     }
 }
 
+/// 與較高的圖片左右並列。只有最高的一張自成一段並保留高度，其餘固定在頁面座標。
+fn accompanies(index: usize, figures: &[&Figure]) -> Option<Placement> {
+    let bbox = figures[index].bbox;
+    let flows = |figure: &Figure| figure.placement == Placement::Flow;
+    let taller = figures.iter().enumerate().position(|(other, figure)| {
+        let area = figure.bbox;
+        flows(figure)
+            && (area.height(), index) > (bbox.height(), other)
+            && area.y1.min(bbox.y1) - area.y0.max(bbox.y0) > 1.
+    });
+    // 範圍重疊時維持原本的繪製順序。
+    taller.filter(|_| flows(figures[index])).map(|other| {
+        if other < index {
+            Placement::Front
+        } else {
+            Placement::Behind
+        }
+    })
+}
+
 #[expect(clippy::too_many_lines, reason = "保留已驗證的相容版面分析與分組次序")]
 pub fn analyze(page: &PageData, body_size: f32) -> PageLayout {
     let page_rect = Rect::new(0.0, 0.0, page.width, page.height);
@@ -243,7 +263,14 @@ pub fn analyze(page: &PageData, body_size: f32) -> PageLayout {
         });
         contents.push(Content::Table(build_table(grid, &inside, page, body_size)));
     }
-    for figure in standing {
+    for (index, figure) in standing.iter().copied().enumerate() {
+        if let Some(placement) = accompanies(index, &standing).filter(|_| !multi) {
+            floats.push(Figure {
+                placement,
+                ..figure.clone()
+            });
+            continue;
+        }
         // 多欄頁面改為單欄後座標不再對應，圖片依閱讀順序放入。
         if figure.placement == Placement::Beside && !multi {
             floats.push(figure.clone());
@@ -660,6 +687,31 @@ mod tests {
                 [&RunKind::Text, &RunKind::PageNumber, &RunKind::Text]
             );
         }
+    }
+
+    /// 左右並列的圖片不可上下排成兩段。
+    #[test]
+    fn figures_in_one_row_keep_their_height() {
+        let figure = |x: f32, y: f32, height: f32| Figure {
+            bbox: Rect::new(x, y, x + 100., y + height),
+            ..Figure::default()
+        };
+        let mut page = PageData {
+            width: 600.,
+            height: 800.,
+            figures: vec![
+                figure(50., 120., 60.),
+                figure(200., 100., 200.),
+                figure(350., 100., 200.),
+                figure(50., 310., 50.),
+            ],
+            ..PageData::default()
+        };
+        page.glyphs.extend(glyphs_at("Text below.", 50., 400., 10.));
+        let layout = analyze(&page, 10.);
+        assert_eq!(layout.blocks.len(), 3);
+        let floats: Vec<_> = layout.floats.iter().map(|float| float.bbox.x0).collect();
+        assert_eq!(floats, [50., 350.]);
     }
 
     #[test]
