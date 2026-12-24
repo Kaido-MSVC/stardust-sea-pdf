@@ -218,6 +218,7 @@ fn prepare(scene: &Scene, view: Request) -> Result<(Projection, RawPage)> {
         skip: vec![false; scene.events.len()],
         hidden: 0,
         unmapped: 0,
+        emblems: 0,
         lost: 0,
     };
     Ok((projection, page))
@@ -343,6 +344,11 @@ impl Walker<'_> {
                 self.page.lost += 1;
             }
             return Ok(());
+        }
+        if emblem(text) {
+            self.page.emblems += 1;
+            let end = index.saturating_add(text.glyph_events).saturating_add(1);
+            return self.picture(index..end, visible, RawPictureKind::Glyph);
         }
         self.keep(index, text);
         if count == 0 {
@@ -586,6 +592,35 @@ fn unreadable(text: &Text) -> bool {
                 || ch.is_whitespace()
                 || matches!(ch, '\u{fffd}'..='\u{ffff}')
                 || (matches!(ch, '\u{e000}'..='\u{f8ff}') && !(symbols && symbol(ch).is_some()))
+        })
+}
+
+/// 對應到單一英數字，形狀卻明顯不是一個字元，例如整個標誌做成一個字形。
+///
+/// 一般字型的英數字最多三個輪廓、約 65 段。其他文字的筆畫可能更多，一律視為文字。
+fn emblem(text: &Text) -> bool {
+    const MIN_CONTOURS: usize = 8;
+    const MIN_SEGMENTS: usize = 150;
+    /// 長邊與短邊的比例。
+    const MIN_RATIO: f64 = 2.5;
+    let mut chars = text.cluster.text.chars();
+    let letter =
+        matches!((chars.next(), chars.next()), (Some(ch), None) if ch.is_ascii_alphanumeric());
+    let Some(outline) = text.outline.as_ref().filter(|_| letter) else {
+        return false;
+    };
+    let segments = outline.segments();
+    let contours = || {
+        let starts = segments.iter();
+        starts
+            .filter(|part| matches!(part, PathSegment::Move(_)))
+            .count()
+    };
+    segments.len() >= MIN_SEGMENTS
+        && contours() >= MIN_CONTOURS
+        && extent(segments).is_some_and(|[left, bottom, right, top]| {
+            let (width, height) = (right - left, top - bottom);
+            width.max(height) >= MIN_RATIO * width.min(height)
         })
 }
 

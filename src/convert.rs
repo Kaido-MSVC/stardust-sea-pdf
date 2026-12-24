@@ -81,6 +81,8 @@ pub enum WarningCause {
     Redrawn { count: usize },
     /// 沒有 Unicode 對照的字形已轉成圖片。
     GlyphsAsPicture { count: usize },
+    /// 字形的形狀不像對應的文字，例如做成字型的標誌，已轉成圖片。
+    ShapesAsPicture { count: usize },
     /// 整頁改為圖片，沒有可編輯的文字。
     PageAsPicture,
     /// 圖形含有無法繪製的內容，沒有納入。
@@ -98,6 +100,9 @@ impl fmt::Display for Warning {
             WarningCause::Redrawn { count } => write!(f, "{count} 處圖形以圖片表達"),
             WarningCause::GlyphsAsPicture { count } => {
                 write!(f, "{count} 個字形沒有對應的文字，以圖片表達")
+            }
+            WarningCause::ShapesAsPicture { count } => {
+                write!(f, "{count} 個字形的形狀不像對應的文字，以圖片表達")
             }
             WarningCause::PageAsPicture => f.write_str("無法重建為可編輯內容，整頁以圖片表達"),
             WarningCause::NotDrawn { count } => write!(f, "{count} 處圖形無法繪製，未納入"),
@@ -210,6 +215,7 @@ fn read_page(
         }
     };
     let (hidden, unmapped, lost) = (raw.hidden, raw.unmapped, raw.lost);
+    let emblems = raw.emblems;
     let (mut data, regions) = extract::compatibility::project(raw);
     let (mut redrawn, mut missing) = (0, 0);
     for region in regions {
@@ -236,6 +242,7 @@ fn read_page(
         [
             (redrawn, WarningCause::Redrawn { count: redrawn }),
             (unmapped, WarningCause::GlyphsAsPicture { count: unmapped }),
+            (emblems, WarningCause::ShapesAsPicture { count: emblems }),
             (missing, WarningCause::NotDrawn { count: missing }),
             (hidden, WarningCause::HiddenText { count: hidden }),
             (lost, WarningCause::MissingText { count: lost }),
@@ -317,6 +324,117 @@ mod tests {
         runs.flat_map(|run| run.text.chars())
             .filter(|ch| !ch.is_whitespace())
             .collect()
+    }
+
+    /// 只含一個字形的 TrueType 字型，對應字元「O」。字形由並排的鋸齒形輪廓組成。
+    fn emblem_font(contours: u16, points: u16, width: u16) -> Vec<u8> {
+        let words = |values: &[u16]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_be_bytes())
+                .collect()
+        };
+        let step = width / contours;
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for contour in 0..contours {
+            for point in 0..points {
+                // 上緣往右、下緣往左，逐點高低交錯。
+                let half = points / 2;
+                let along = point.min(points - 1 - point) * (step - 10) / half;
+                xs.push(contour * step + along);
+                ys.push(if point < half { 600 } else { 0 } + point % 2 * 20);
+            }
+        }
+        let deltas = |values: &[u16]| {
+            let previous = std::iter::once(&0).chain(values);
+            let pairs = values.iter().zip(previous);
+            words(&pairs.map(|(a, b)| a.wrapping_sub(*b)).collect::<Vec<_>>())
+        };
+        let ends: Vec<_> = (1..=contours).map(|index| index * points - 1).collect();
+        let mut glyph = words(&[contours, 0, 0, width, 620]);
+        glyph.extend(words(&ends));
+        glyph.extend([0, 0]);
+        glyph.extend(vec![1; xs.len()]);
+        glyph.extend(deltas(&xs));
+        glyph.extend(deltas(&ys));
+        glyph.resize(glyph.len().next_multiple_of(4), 0);
+        let size = u16::try_from(glyph.len()).expect("字形大小");
+        let mut head = words(&[1, 0, 1, 0, 0, 0, 0x5f0f, 0x3cf5, 0, 1000]);
+        head.resize(54, 0);
+        head[51] = 1;
+        let mut hhea = words(&[1, 0, 800, 0, 0, width]);
+        hhea.resize(36, 0);
+        hhea[35] = 1;
+        let mut maxp = words(&[1, 0, 2, contours * points, contours]);
+        maxp.resize(32, 0);
+        // 格式 4，只有「O」一個字元。
+        let mut cmap = words(&[0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0]);
+        cmap.extend(words(&[0x4f, 0xffff, 0, 0x4f, 0xffff, 0xffb2, 1, 0, 0]));
+        let tables = [
+            (b"cmap", cmap),
+            (b"glyf", glyph),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", words(&[width, 0, 0])),
+            (b"loca", words(&[0, 0, 0, 0, 0, size])),
+            (b"maxp", maxp),
+        ];
+        let mut font = words(&[1, 0, 7, 64, 2, 48]);
+        let mut data = Vec::new();
+        for (tag, table) in tables {
+            let offset = u32::try_from(12 + 16 * 7 + data.len()).expect("位移");
+            let length = u32::try_from(table.len()).expect("長度");
+            font.extend(tag);
+            font.extend([0; 4]);
+            font.extend(offset.to_be_bytes());
+            font.extend(length.to_be_bytes());
+            data.extend(table);
+            data.resize(data.len().next_multiple_of(4), 0);
+        }
+        font.extend(data);
+        font
+    }
+
+    /// 整個標誌做成一個字形時保留為圖片。一般字形與裝飾性文字不受影響。
+    #[test]
+    fn emblems_drawn_as_one_letter_become_pictures() {
+        let run = |contours, points, width: u16| {
+            let font = emblem_font(contours, points, width);
+            let entries = format!("/Length1 {}", font.len());
+            let pdf = assemble(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+                  /Resources << /Font << /F 5 0 R >> >> >>"
+                    .to_vec(),
+                stream("", b"BT /F 20 Tf 20 100 Td (O) Tj ET"),
+                format!(
+                    "<< /Type /Font /Subtype /TrueType /BaseFont /Emblem /FirstChar 79 \
+                     /LastChar 79 /Widths [{width}] /Encoding /WinAnsiEncoding /FontDescriptor \
+                     << /Type /FontDescriptor /FontName /Emblem /Flags 32 /Ascent 800 \
+                     /Descent 0 /FontFile2 6 0 R >> >>"
+                )
+                .into_bytes(),
+                stream(&entries, &font),
+            ]);
+            let cancel = AtomicBool::new(false);
+            let document = prepare(&pdf, &Options::default(), &cancel, |_| {}).expect("版面");
+            let causes = document.warnings.into_iter().map(|warning| warning.cause);
+            let shown = (words(&document.pages), document.pictures.len());
+            (shown, causes.collect::<Vec<_>>())
+        };
+        let emblem = WarningCause::ShapesAsPicture { count: 1 };
+        assert_eq!(run(10, 20, 4000), ((String::new(), 1), vec![emblem]));
+        // 寬度與一般字母相近、輪廓很少，或輪廓很簡單。
+        for (contours, points, width) in [(10, 20, 1000), (3, 64, 4000), (10, 4, 4000)] {
+            let text = (("O".to_owned(), 0), Vec::new());
+            assert_eq!(
+                run(contours, points, width),
+                text,
+                "{contours} {points} {width}"
+            );
+        }
     }
 
     /// 註解與表單的文字保留，圖形轉成圖片，沒有外觀的欄位列為警告。

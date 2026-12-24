@@ -140,6 +140,8 @@ pub struct RawPage {
     pub hidden: usize,
     /// 沒有 Unicode 對照、只能畫成圖片的字形數。
     pub unmapped: usize,
+    /// 形狀不像對應文字、改畫成圖片的字形數。
+    pub emblems: usize,
     /// 沒有 Unicode 對照也沒有輪廓的字形數。
     pub lost: usize,
 }
