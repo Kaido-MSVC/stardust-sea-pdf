@@ -43,7 +43,8 @@ pub struct Shading {
 
 impl Shading {
     /// 位置 `position` 的顏色，0 為起點、1 為終點。
-    pub(crate) fn color(&self, position: f64) -> Option<[f64; 3]> {
+    #[must_use]
+    pub fn color(&self, position: f64) -> Option<[f64; 3]> {
         let scaled = (position.clamp(0., 1.) * f64::from(STEPS)).round();
         #[expect(
             clippy::as_conversions,

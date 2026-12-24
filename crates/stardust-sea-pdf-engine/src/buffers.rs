@@ -4,6 +4,8 @@
 //! 釋放時由 `Drop` 歸還，因此錯誤路徑與提前返回也會正確歸還。
 
 use std::cell::Cell;
+use std::fmt;
+use std::io;
 use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
@@ -263,6 +265,63 @@ impl<T> Drop for ManagedVec<T> {
     }
 }
 
+impl<T> ManagedVec<T> {
+    /// 交出內容並歸還預算。
+    fn into_items(mut self) -> Vec<T> {
+        mem::take(&mut self.items)
+    }
+}
+
+/// 計入文件緩衝區上限的位元組，供輸出期間暫存已編碼的資料。
+///
+/// 由 [`PdfDocument::buffer`](crate::document::PdfDocument::buffer) 建立，釋放時歸還。
+pub struct Buffer(ManagedVec<u8>);
+
+impl Buffer {
+    pub(crate) fn new(pool: &Rc<BufferPool>) -> Self {
+        Self(ManagedVec::new(pool))
+    }
+
+    /// 交出內容。之後不再計入文件的上限。
+    #[must_use]
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0.into_items()
+    }
+}
+
+impl fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Buffer")
+            .field("len", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Deref for Buffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl io::Write for Buffer {
+    /// 超過文件上限時的錯誤種類為 [`io::ErrorKind::OutOfMemory`]。
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let full = |_| io::Error::new(io::ErrorKind::OutOfMemory, "超過文件的緩衝區上限");
+        let needed = self.0.len().saturating_add(data.len());
+        self.0
+            .grow_to(needed, self.0.capacity().saturating_mul(2))
+            .map_err(full)?;
+        self.0.extend_from_slice(data).map_err(full)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn bytes_for<T>(count: usize) -> Result<usize> {
     count.checked_mul(mem::size_of::<T>()).ok_or(Error::Limit)
 }
@@ -301,6 +360,19 @@ mod tests {
         slots.truncate(1);
         assert_eq!((slots.len(), slots.charged()), (1, charged));
         assert_eq!(pool.usage().live, charged);
+    }
+
+    #[test]
+    fn output_bytes_are_charged_until_they_are_handed_over() {
+        use std::io::Write;
+        let pool = BufferPool::new(64);
+        let mut buffer = Buffer::new(&pool);
+        buffer.write_all(&[7; 40]).expect("預算足夠");
+        assert!(pool.usage().live >= 40, "計入文件預算");
+        let error = buffer.write_all(&[7; 40]).expect_err("超過上限");
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(buffer.into_vec(), [7; 40]);
+        assert_eq!(pool.usage().live, 0);
     }
 
     #[test]

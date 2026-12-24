@@ -282,7 +282,8 @@ impl Type1 {
             .position(|glyph| &self.names[glyph.name.clone()] == name)
     }
 
-    fn built_in(&self, code: u32) -> Option<&[u8]> {
+    /// 內建編碼的字形名稱。
+    pub(super) fn built_in(&self, code: u32) -> Option<&[u8]> {
         let code = u8::try_from(code).ok()?;
         match self.encoding.as_ref()? {
             BuiltIn::Predefined(encoding) => Some(encoding.name(code).as_bytes()),

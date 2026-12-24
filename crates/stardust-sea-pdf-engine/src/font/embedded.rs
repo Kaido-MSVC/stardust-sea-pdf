@@ -17,11 +17,13 @@ use skrifa::raw::ps::error::Error as PsError;
 use skrifa::raw::ps::string::Sid;
 use skrifa::raw::ps::transform::{FontMatrix, Transform};
 use skrifa::raw::tables::cmap::PlatformId;
+use skrifa::raw::tables::head::MacStyle;
 use skrifa::raw::types::Fixed;
+use skrifa::string::StringId;
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
 use crate::buffers::{BufferPool, ManagedVec};
-use crate::content::{GlyphOutline, PathSegment};
+use crate::content::{FontStyle, GlyphOutline, PathSegment};
 use crate::syntax::object::{Dict, Value, cancelled, field};
 use crate::syntax::resolver::Resolver;
 use crate::{Error, Result};
@@ -123,6 +125,46 @@ impl Embedded {
             interpreter: OnceCell::new(),
             relies_on_programs: OnceCell::new(),
         }))
+    }
+
+    /// 字型內建編碼給出的字形名稱，只供辨識文字。
+    pub(super) fn built_in_name(&self, code: u32) -> Option<Vec<u8>> {
+        match &self.program {
+            Program::Type1(font) => font.built_in(code).map(<[u8]>::to_vec),
+            Program::Cff(data) => {
+                let font = CffFontRef::new_cff(data, 0, None).ok()?;
+                if font.is_cid() {
+                    return None;
+                }
+                let gid = font.encoding()?.map(u8::try_from(code).ok()?)?;
+                font.string(font.charset()?.string_id(gid).ok()?)
+                    .map(<[u8]>::to_vec)
+            }
+            Program::Sfnt(_) | Program::Installed(_) => None,
+        }
+    }
+
+    /// `name` 表記錄的字型家族名稱。
+    pub(super) fn family(&self) -> Option<String> {
+        let Program::Sfnt(data) = &self.program else {
+            return None;
+        };
+        let font = FontRef::new(data).ok()?;
+        let names = font.localized_strings(StringId::FAMILY_NAME);
+        let family: String = names.english_or_first()?.chars().take(64).collect();
+        (!family.trim().is_empty() && !family.chars().any(char::is_control)).then_some(family)
+    }
+
+    /// `head` 表記錄的粗體與斜體。
+    pub(super) fn style(&self) -> FontStyle {
+        let Program::Sfnt(data) = &self.program else {
+            return FontStyle::default();
+        };
+        let head = FontRef::new(data).and_then(|font| font.head());
+        head.map_or(FontStyle::default(), |head| FontStyle {
+            bold: head.mac_style().contains(MacStyle::BOLD),
+            italic: head.mac_style().contains(MacStyle::ITALIC),
+        })
     }
 
     pub(super) fn installed(font: Loaded, lookup: Lookup) -> Self {

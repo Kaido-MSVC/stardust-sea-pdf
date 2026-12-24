@@ -440,6 +440,7 @@ mod tests {
         segments.extend_from_slice(&local).expect("字形素材");
         let text = Text {
             char_proc: false,
+            glyph_events: 0,
             stroke_style: TextStroke {
                 ctm: STROKE,
                 width: 2.,
@@ -463,6 +464,8 @@ mod tests {
                 segments,
             })),
             synthetic_blank: None,
+            style: crate::content::FontStyle::default(),
+            family: None,
             glyph_transform: STROKE,
             font: Rc::from(b"Test".as_slice()),
             transform: MAP,

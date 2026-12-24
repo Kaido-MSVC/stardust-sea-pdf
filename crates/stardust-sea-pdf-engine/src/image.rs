@@ -1,4 +1,5 @@
 //! 像素資產共用文件預算。放置各自保存 PDF 來源和矩陣。
+use std::ops::Range;
 use std::rc::Rc;
 
 use crate::buffers::ManagedVec;
@@ -27,6 +28,8 @@ pub struct ImageAsset {
     pub(crate) opaque: bool,
     /// 以目前填色塗上的模板。
     pub(crate) stencil: bool,
+    /// 輸入檔案中可直接取用的 JPEG 位置。
+    encoded: Option<Range<usize>>,
     rgba: ManagedVec<u8>,
     pub(crate) external: Option<ExternalMask>,
 }
@@ -45,6 +48,21 @@ impl ImageAsset {
     /// 逐列緊密排列的直通 RGBA8。
     pub fn rgba(&self) -> &[u8] {
         &self.rgba
+    }
+
+    /// 每一格都不透明。
+    #[must_use]
+    pub fn is_opaque(&self) -> bool {
+        self.opaque
+    }
+
+    /// 完整的 JPEG 檔在輸入中的位元組範圍。
+    ///
+    /// 只在直接解碼就得到相同色彩時提供：灰階或 RGB，沒有遮罩、色鍵與 `Decode`。
+    /// 像素尺寸可能大於 [`Self::width`] 與 [`Self::height`]。
+    #[must_use]
+    pub fn jpeg(&self) -> Option<Range<usize>> {
+        self.encoded.clone()
     }
 }
 
@@ -314,14 +332,17 @@ impl ImageSpec {
             return Err(Error::Limit);
         }
         if self.encoding == Encoding::Jpeg {
-            return self
-                .unpack_jpeg(
-                    resolver,
-                    object.bytes()?,
-                    crate::jpeg::Boundary::Exact,
-                    available,
-                )
-                .map(|(asset, _)| asset);
+            let direct = matches!(
+                self.color,
+                ColorSpace::Device(Space::Gray | Space::Rgb)
+                    | ColorSpace::Profile(Space::Gray | Space::Rgb)
+            ) && self.unit_decode
+                && self.mask_key.is_none();
+            let bytes = object.bytes()?;
+            let (mut asset, _) =
+                self.unpack_jpeg(resolver, bytes, crate::jpeg::Boundary::Exact, available)?;
+            asset.encoded = resolver.position(bytes).filter(|_| direct);
+            return Ok(asset);
         }
         let raw = resolver.decode_samples(object, self.stride() * self.height, self.height)?;
         self.unpack(&raw, resolver, kind, paint)
@@ -413,6 +434,7 @@ impl ImageSpec {
             opaque: matches!(kind, Kind::Color) && self.mask_key.is_none(),
             stencil: matches!(kind, Kind::Stencil),
             external: None,
+            encoded: None,
             rgba,
         })
     }
@@ -577,6 +599,7 @@ pub(crate) fn load<'a>(
     if let Some((mask, mask_kind, mask_spec, interpolation)) = mask {
         let mask = mask_spec.decode_object(resolver, &mask, mask_kind, [1.; 3], remaining)?;
         asset.opaque = false;
+        asset.encoded = None;
         asset.mask_pixels = mask.width.checked_mul(mask.height).ok_or(Error::Limit)?;
         let channel = if matches!(mask_kind, Kind::Stencil) {
             3

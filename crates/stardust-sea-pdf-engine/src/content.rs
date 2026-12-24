@@ -21,7 +21,7 @@ mod annotation;
 mod layers;
 mod pattern;
 
-pub use annotation::{Annotation, AnnotationKind, Warning, WarningCause};
+pub use annotation::{Annotation, AnnotationKind, Link, Warning, WarningCause};
 pub(crate) use layers::Layers;
 pub use pattern::{Gradient, Group, Outline, Shade, Shading, SoftMask, StrokeClip, Tile};
 use pattern::{MaskRequest, Painting, Pattern};
@@ -261,11 +261,30 @@ impl BlankReport {
     }
 }
 
+/// 字型宣告的外觀。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FontStyle {
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl FontStyle {
+    pub(crate) fn or(self, other: Option<Self>) -> Self {
+        let other = other.unwrap_or_default();
+        Self {
+            bold: self.bold || other.bold,
+            italic: self.italic || other.italic,
+        }
+    }
+}
+
 /// 一個來源字碼及其頁面空間排版證據。
 #[derive(Debug)]
 pub struct Text {
     /// Type 3 的可見內容由後續 `CharProc` 事件交付。
     pub char_proc: bool,
+    /// 緊接在後、畫出這個 Type 3 字形的事件數。
+    pub glyph_events: usize,
     pub stroke_style: TextStroke,
     pub blend_mode: BlendMode,
     pub cluster: Cluster,
@@ -273,6 +292,9 @@ pub struct Text {
     pub outline: Option<Rc<GlyphOutline>>,
     /// 僅在沒有原始輪廓時存在。兩者皆無即為缺失輪廓。
     pub synthetic_blank: Option<SyntheticBlankGlyph>,
+    pub style: FontStyle,
+    /// 內嵌字型程式記錄的家族名稱。
+    pub family: Option<Rc<str>>,
     pub glyph_transform: Matrix,
     pub font: Rc<[u8]>,
     pub transform: Matrix,
@@ -368,6 +390,8 @@ pub struct Scene {
     pub annotations: Vec<Annotation>,
     /// 沒有如實畫出的註解與表單欄位。
     pub warnings: Vec<Warning>,
+    /// 指向外部位址的連結。
+    pub links: Vec<Link>,
 }
 
 /// 錯誤訊息列出的字型數上限。
@@ -704,6 +728,7 @@ pub(crate) struct Interpreter<'r, 'pdf> {
     substitutions: Vec<FontSubstitution>,
     drawn: Vec<Annotation>,
     warnings: Vec<Warning>,
+    links: Vec<Link>,
     fonts: HashMap<ObjectRef, Rc<Font>>,
     images: HashMap<crate::image::CacheKey, Rc<crate::image::ImageAsset>>,
     image_pixels: usize,
@@ -757,6 +782,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             substitutions: Vec::new(),
             drawn: Vec::new(),
             warnings: Vec::new(),
+            links: Vec::new(),
             fonts: HashMap::new(),
             images: HashMap::new(),
             image_pixels: 0,
@@ -841,6 +867,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             substitutions: std::mem::take(&mut self.substitutions),
             annotations: std::mem::take(&mut self.drawn),
             warnings: std::mem::take(&mut self.warnings),
+            links: std::mem::take(&mut self.links),
         })
     }
 
@@ -2382,10 +2409,13 @@ impl Interpreter<'_, '_> {
             }
             let event = Text {
                 char_proc: font.type3.is_some(),
+                glyph_events: 0,
                 stroke_style: graphics.text_stroke(),
                 blend_mode: graphics.blend_mode,
                 cluster,
                 synthetic_blank,
+                style: font.style,
+                family: font.family.clone(),
                 outline,
                 glyph_transform,
                 font: Rc::clone(&style.font_name),
@@ -2402,6 +2432,7 @@ impl Interpreter<'_, '_> {
                 stroke_alpha: graphics.stroke_alpha,
             };
             let data = crate::render::numeric::text_data(text.exact_matrix, &graphics.exact, exact);
+            let index = self.events.len();
             // Type 3 的顏色由字形內容使用。
             if font.type3.is_none()
                 && (graphics.fill_pattern.is_some() || graphics.stroke_pattern.is_some())
@@ -2421,6 +2452,10 @@ impl Interpreter<'_, '_> {
                             .glyph(&graphics.exact, text.exact_matrix, &type3.source);
                 }
                 self.char_proc(font, raw, resources, local)?;
+                let count = self.events.len().saturating_sub(index + 1);
+                if let Some(Event::Text(text)) = self.events.get_mut(index) {
+                    text.glyph_events = count;
+                }
             }
             source.offset = source
                 .offset

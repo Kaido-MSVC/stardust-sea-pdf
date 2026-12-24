@@ -18,7 +18,7 @@ use crate::syntax::object::{Dict, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
 use crate::syntax::xref::MAX_ENTRIES;
 use crate::syntax::{self, FileStructure, ObjectRef, StructureError};
-use crate::{BufferUsage, Error, Geometry, Limits, Result, Rotation};
+use crate::{Buffer, BufferUsage, Error, Geometry, Limits, Result, Rotation};
 
 /// 讀取失敗時所在的階段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +221,18 @@ impl<'a> PdfDocument<'a> {
     /// 字型檔計入文件的緩衝區上限，替代的字型列於 [`Scene::substitutions`]。
     pub fn use_installed_fonts(&mut self, fonts: Arc<InstalledFonts>) {
         self.resolver.use_installed_fonts(fonts);
+    }
+
+    /// 建立計入本文件上限的輸出緩衝區。
+    #[must_use]
+    pub fn buffer(&self) -> Buffer {
+        Buffer::new(&self.resolver.pool())
+    }
+
+    /// 開啟文件時指定的取消旗標。
+    #[must_use]
+    pub fn cancel_flag(&self) -> &'a AtomicBool {
+        self.resolver.cancel_flag()
     }
 
     pub(crate) fn pool(&self) -> Rc<BufferPool> {

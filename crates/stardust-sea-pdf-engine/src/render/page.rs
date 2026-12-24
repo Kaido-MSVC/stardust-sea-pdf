@@ -124,8 +124,21 @@ pub(super) fn device(geometry: Geometry, width: usize, height: usize) -> Result<
     Ok(Matrix([a * x, b * y, c * x, d * y, e * x, f * y]))
 }
 
+/// 畫布涵蓋的範圍與略過的事件。
+#[derive(Clone, Copy)]
+pub(crate) struct View<'a> {
+    /// 整頁的像素尺寸，決定頁面到裝置的比例。
+    pub(crate) page: [usize; 2],
+    /// 畫布左上角在整頁中的位置。
+    pub(crate) origin: [usize; 2],
+    pub(crate) size: [usize; 2],
+    /// 為 `true` 的事件不繪製，仍可作為裁切來源。
+    pub(crate) skip: &'a [bool],
+}
+
 struct Replay<'a> {
     scene: &'a Scene,
+    skip: &'a [bool],
     pool: &'a Rc<BufferPool>,
     map: Matrix,
     /// 目前圖層的裝置座標範圍。
@@ -245,7 +258,33 @@ fn run(
     pool: &Rc<BufferPool>,
     cancel: &AtomicBool,
 ) -> std::result::Result<Canvas, Failure> {
-    let [width, height] = size;
+    let view = View {
+        page: size,
+        origin: [0; 2],
+        size,
+        skip: &[],
+    };
+    render_view(scene, view, limits, pool, cancel)
+}
+
+/// 只繪製 `view` 涵蓋的範圍。
+pub(crate) fn render_part(
+    scene: &Scene,
+    view: View<'_>,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> std::result::Result<Canvas, Failure> {
+    render_view(scene, view, PRODUCT, pool, cancel)
+}
+
+fn render_view(
+    scene: &Scene,
+    view: View<'_>,
+    limits: Limits,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+) -> std::result::Result<Canvas, Failure> {
+    let size = view.size;
     let mut whole = [0.; 4];
     for (slot, pixels) in whole[2..].iter_mut().zip(size) {
         let pixels = u32::try_from(pixels).map_err(|_| Error::Limit)?;
@@ -254,7 +293,10 @@ fn run(
         }
         *slot = f64::from(pixels);
     }
-    let map = device(scene.geometry, width, height)?;
+    let mut map = device(scene.geometry, view.page[0], view.page[1])?;
+    for (offset, origin) in map.0[4..].iter_mut().zip(view.origin) {
+        *offset -= f64::from(u32::try_from(origin).map_err(|_| Error::Limit)?);
+    }
     let mut raster = Raster::new(
         pool,
         Meter::new(limits.page, limits.paint, cancel),
@@ -264,6 +306,7 @@ fn run(
     raster.meter.next();
     let mut replay = Replay {
         scene,
+        skip: view.skip,
         pool,
         map,
         whole,
@@ -288,7 +331,7 @@ fn run(
     }
     cancelled(cancel)?;
     Ok(Canvas {
-        width,
+        width: size[0],
         substitutions: replay.substitutions,
         work: limits.page - replay.raster.meter.left(),
         pixels: replay.layer.pixels,

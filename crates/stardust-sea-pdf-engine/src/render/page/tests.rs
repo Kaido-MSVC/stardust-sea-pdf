@@ -6,6 +6,7 @@ use crate::content::BlendMode;
 use crate::document::PdfDocument;
 
 mod annotations;
+mod area;
 mod color;
 mod effects;
 mod images;

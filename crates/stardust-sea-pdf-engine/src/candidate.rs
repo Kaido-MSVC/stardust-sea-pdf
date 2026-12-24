@@ -126,6 +126,105 @@ impl std::error::Error for Failure {
     }
 }
 
+/// 頁面的一部分，供區域轉圖。
+#[derive(Debug, Clone, Copy)]
+pub struct Area<'a> {
+    /// 顯示座標的範圍 `[左, 上, 右, 下]`，單位為 pt，原點在左上角。
+    pub bounds: [f64; 4],
+    /// 每英寸像素數。
+    pub dpi: f64,
+    /// 與 [`Scene::events`] 對應，為 `true` 的事件不繪製。可短於事件數。
+    ///
+    /// 群組與隱藏內容的開頭不可略過，否則其內容會改變意義。
+    pub skip: &'a [bool],
+}
+
+impl PdfDocument<'_> {
+    /// 以透明背景渲染頁面的一部分，回傳像素與實際涵蓋的範圍。
+    ///
+    /// 範圍向外取整至像素邊界，並限制在頁面內。`scene` 須由同一份文件讀取。
+    ///
+    /// # Errors
+    ///
+    /// 範圍為空或過大、含尚未支援的內容、超出資源上限，或取消。
+    pub fn render_area(
+        &self,
+        scene: &Scene,
+        area: &Area<'_>,
+    ) -> std::result::Result<(Image, [f64; 4]), Failure> {
+        let scale = area.dpi / 72.;
+        let page = sides(scene.geometry, scale)?;
+        let mut origin = [0; 2];
+        let mut size = [0; 2];
+        let mut bounds = [0.; 4];
+        for axis in [0, 1] {
+            // 頁面尺寸已取整，換算比例與整頁渲染相同。
+            let limit = page[axis].round().max(1.);
+            let ratio = limit / (page[axis] / scale);
+            let start = (area.bounds[axis] * ratio).floor().clamp(0., limit);
+            let end = (area.bounds[axis + 2] * ratio).ceil().clamp(0., limit);
+            if !(end > start && ratio.is_finite()) {
+                return Err(Failure::Size(Error::InvalidGeometry));
+            }
+            if end - start > f64::from(page::MAX_SIDE) || limit > f64::from(u32::MAX) {
+                return Err(Failure::Size(Error::Limit));
+            }
+            origin[axis] = whole(start);
+            size[axis] = whole(end - start);
+            bounds[axis] = start / ratio;
+            bounds[axis + 2] = end / ratio;
+        }
+        let view = page::View {
+            page: page.map(|side| whole(side.round().max(1.))),
+            origin,
+            size,
+            skip: area.skip,
+        };
+        let pool = self.pool();
+        let canvas = page::render_part(scene, view, &pool, self.cancel_flag())
+            .map_err(|failure| rejected(scene, failure))?;
+        Ok((Image { canvas, size, pool }, bounds))
+    }
+}
+
+/// 已驗證為有限且不為負的整數。
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    reason = "呼叫端已限制於 0 至 u32::MAX"
+)]
+fn whole(value: f64) -> usize {
+    value as usize
+}
+
+fn rejected(scene: &Scene, page::Failure { code, event }: page::Failure) -> Failure {
+    let feature = event
+        .filter(|_| code == Error::Unsupported)
+        .and_then(|event| scene.missing_glyphs(event));
+    Failure::Render {
+        code,
+        event,
+        installable: feature.is_some() && scene.installable,
+        feature,
+    }
+}
+
+/// 頁面在指定比例下的寬與高，已套用旋轉與單位。
+fn sides(geometry: Geometry, scale: f64) -> std::result::Result<[f64; 2], Failure> {
+    let [left, bottom, right, top] = geometry.visible;
+    let scale = scale * geometry.unit;
+    let mut sides = [(right - left) * scale, (top - bottom) * scale];
+    if matches!(geometry.rotation, Rotation::R90 | Rotation::R270) {
+        sides.swap(0, 1);
+    }
+    if sides.iter().all(|v| v.is_finite() && *v > 0.) {
+        Ok(sides)
+    } else {
+        Err(Failure::Size(Error::InvalidGeometry))
+    }
+}
+
 /// 已解析但尚未渲染的頁面。
 pub struct Page {
     scene: Scene,
@@ -158,28 +257,12 @@ impl fmt::Debug for Image {
 
 /// 依解析度計算輸出尺寸。長邊超過上限時拒絕，不自動縮小。
 fn dimensions(geometry: Geometry, dpi: Dpi) -> std::result::Result<[usize; 2], Failure> {
-    let [left, bottom, right, top] = geometry.visible;
-    let scale = f64::from(dpi.value()) / 72. * geometry.unit;
-    let mut sides = [(right - left) * scale, (top - bottom) * scale];
-    if matches!(geometry.rotation, Rotation::R90 | Rotation::R270) {
-        sides.swap(0, 1);
-    }
-    if !sides.iter().all(|v| v.is_finite() && *v > 0.) {
-        return Err(Failure::Size(Error::InvalidGeometry));
-    }
-    let sides = sides.map(|v| v.round().max(1.));
+    let sides = sides(geometry, f64::from(dpi.value()) / 72.)?.map(|v| v.round().max(1.));
     let longest = sides[0].max(sides[1]);
     if longest > f64::from(page::MAX_SIDE) {
         return Err(Failure::Oversize { dpi, longest });
     }
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_sign_loss,
-        clippy::cast_possible_truncation,
-        reason = "已限制於 1 至 4096"
-    )]
-    let size = sides.map(|v| v as usize);
-    Ok(size)
+    Ok(sides.map(whole))
 }
 
 impl Page {
@@ -205,19 +288,8 @@ impl Page {
     ///
     /// 含尚未支援的內容、超出資源上限，或取消。
     pub fn render(&self, cancel: &AtomicBool) -> std::result::Result<Image, Failure> {
-        let canvas = page::render(&self.scene, self.size, &self.pool, cancel).map_err(
-            |page::Failure { code, event }| {
-                let feature = event
-                    .filter(|_| code == Error::Unsupported)
-                    .and_then(|event| self.scene.missing_glyphs(event));
-                Failure::Render {
-                    code,
-                    event,
-                    installable: feature.is_some() && self.scene.installable,
-                    feature,
-                }
-            },
-        )?;
+        let canvas = page::render(&self.scene, self.size, &self.pool, cancel)
+            .map_err(|failure| rejected(&self.scene, failure))?;
         Ok(Image {
             canvas,
             size: self.size,

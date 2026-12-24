@@ -437,6 +437,16 @@ impl<'a> Resolver<'a> {
         self.meter.cancel
     }
 
+    /// 取自輸入的片段在輸入中的範圍。
+    pub(crate) fn position(&self, bytes: &[u8]) -> Option<std::ops::Range<usize>> {
+        let start = bytes
+            .as_ptr()
+            .addr()
+            .checked_sub(self.input.as_ptr().addr())?;
+        let end = start.checked_add(bytes.len())?;
+        (end <= self.input.len()).then_some(start..end)
+    }
+
     pub(crate) fn check_cancel(&self) -> Result<()> {
         cancelled(self.meter.cancel)
     }

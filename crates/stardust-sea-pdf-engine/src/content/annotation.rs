@@ -2,7 +2,7 @@
 //!
 //! 只畫檔案內現有的外觀，不自行排版。畫不出來的可見內容一律記入 [`Warning`]。
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -20,6 +20,9 @@ const MAX_ANNOTATIONS: usize = 1 << 16;
 const MAX_FIELD_DEPTH: usize = 32;
 /// 警告種類上限，超過時併入最後一種。
 const MAX_WARNINGS: usize = 64;
+
+/// 連結位址的長度上限。
+const MAX_ADDRESS: usize = 2048;
 
 const INVISIBLE: i64 = 1;
 const HIDDEN: i64 = 1 << 1;
@@ -178,6 +181,16 @@ pub struct Annotation {
     pub events: Range<usize>,
 }
 
+/// 指向外部位址的連結註解。
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Link {
+    /// 頁面座標的範圍 `[左, 下, 右, 上]`。
+    pub rect: [f64; 4],
+    /// 檔案內的位址，只含 ASCII 可見字元。配置與安全性由使用者判斷。
+    pub uri: String,
+}
+
 /// 文件層級的表單設定。
 #[derive(Debug, Default)]
 struct AcroForm {
@@ -248,6 +261,25 @@ fn text_string(bytes: &[u8]) -> Option<String> {
         .iter()
         .map(|&byte| (!(0x7f..=0xa0).contains(&byte)).then(|| char::from(byte)))
         .collect()
+}
+
+/// 位址規定為 ASCII。非 ASCII 的位元組改以百分號編碼。
+fn address(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > MAX_ADDRESS {
+        return None;
+    }
+    let mut output = String::new();
+    for &byte in bytes {
+        if byte.is_ascii_graphic() {
+            output.push(char::from(byte));
+        } else if byte.is_ascii() {
+            return None;
+        } else {
+            // 寫入 `String` 不會失敗。
+            let _ = write!(output, "%{byte:02X}");
+        }
+    }
+    Some(output)
 }
 
 fn squeezed(text: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
@@ -449,6 +481,11 @@ impl<'pdf> Interpreter<'_, 'pdf> {
         if !wide && !tall {
             return Ok(None);
         }
+        if *kind == AnnotationKind::Link {
+            if let Some(uri) = self.link_target(dict)? {
+                push(&mut self.links, Link { rect, uri })?;
+            }
+        }
         let look = self.appearance(dict, &entry)?;
         let first = self.events.len();
         let drawn = match &look {
@@ -489,6 +526,31 @@ impl<'pdf> Interpreter<'_, 'pdf> {
             },
         )?;
         Ok(self.compare_value(events, *kind, &entry, form))
+    }
+
+    /// 連結動作的外部位址。文件內的目的地與其他動作為 `None`。
+    fn link_target(&mut self, dict: &Dict) -> Result<Option<String>> {
+        let Some(value) = field(dict, b"A") else {
+            return Ok(None);
+        };
+        let found = with_value(self.resolver, value, |resolver, value| {
+            let Value::Dict(action) = value else {
+                return Ok(None);
+            };
+            if name_field(resolver, action, b"S")?.as_deref() != Some(b"URI") {
+                return Ok(None);
+            }
+            lookup(resolver, action, b"URI", |value| {
+                Ok(match value {
+                    Value::Bytes(bytes) => address(bytes),
+                    _ => None,
+                })
+            })
+        });
+        match found {
+            Err(code) if recoverable(code) => Ok(None),
+            found => Ok(found?.flatten()),
+        }
     }
 
     /// 合併欄位與上層的種類、值與旗標。

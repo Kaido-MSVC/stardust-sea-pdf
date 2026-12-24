@@ -197,6 +197,10 @@ impl Replay<'_> {
         let scene = self.scene;
         let mut next = start;
         while next < end {
+            if self.skip.get(next).copied().unwrap_or(false) {
+                next += 1;
+                continue;
+            }
             self.current = next;
             let event = scene.events.get(next).ok_or(Error::InvalidGeometry)?;
             next = match event {

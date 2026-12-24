@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, Lease};
-use crate::content::{BlankEncoding, GlyphOutline, Matrix, SyntheticBlankGlyph};
+use crate::content::{BlankEncoding, FontStyle, GlyphOutline, Matrix, SyntheticBlankGlyph};
 use crate::syntax::number::{Decimal, Number};
 use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
@@ -36,6 +36,8 @@ pub(crate) struct Font {
     vertical: Option<VerticalMetrics>,
     pub(crate) ascent: f64,
     pub(crate) descent: f64,
+    pub(crate) style: FontStyle,
+    pub(crate) family: Option<Rc<str>>,
     embedded: Option<embedded::Embedded>,
     absence: Absence,
     /// 名稱完全相符的標準 14 字型。
@@ -354,6 +356,13 @@ impl Font {
             vertical: metrics.vertical,
             ascent: metrics.ascent,
             descent: metrics.descent,
+            style: metrics
+                .style
+                .or(embedded.as_ref().map(embedded::Embedded::style)),
+            family: embedded
+                .as_ref()
+                .and_then(embedded::Embedded::family)
+                .map(Rc::from),
             embedded,
             absence: if has_program {
                 Absence::Embedded
@@ -387,8 +396,33 @@ impl Font {
             if let Some(glyph) = glyph {
                 return (glyph.to_string(), Mapping::Encoding);
             }
+            if let Some(text) = self.named_text(raw) {
+                return (text, Mapping::Encoding);
+            }
         }
         (String::new(), Mapping::Unknown)
+    }
+
+    /// 由字形名稱得知的文字。只供取出文字，字形仍依 [`Self::encoding_character`] 查找。
+    fn named_text(&self, raw: u32) -> Option<String> {
+        let built_in;
+        let name = if let Some(name) = self.glyph_name(raw).or_else(|| self.base_name(raw)) {
+            name
+        } else {
+            built_in = self.embedded.as_ref()?.built_in_name(raw)?;
+            built_in.as_slice()
+        };
+        let ligature = match name {
+            b"ff" => Some("ff"),
+            b"fi" => Some("fi"),
+            b"fl" => Some("fl"),
+            b"ffi" => Some("ffi"),
+            b"ffl" => Some("ffl"),
+            _ => None,
+        };
+        ligature
+            .map(str::to_owned)
+            .or_else(|| standard::character(name).map(String::from))
     }
 
     fn encoding_character(&self, raw: u32) -> Option<char> {
@@ -605,6 +639,7 @@ struct Metrics {
     vertical: Option<VerticalMetrics>,
     ascent: f64,
     descent: f64,
+    style: FontStyle,
 }
 
 impl Metrics {
@@ -616,6 +651,23 @@ impl Metrics {
             }
         }
     }
+}
+
+/// 描述子宣告的粗體與斜體。型別不符的欄位視為沒有宣告。
+fn declared_style(resolver: &mut Resolver<'_>, descriptor: &Dict) -> Result<FontStyle> {
+    const ITALIC: i64 = 1 << 6;
+    const FORCE_BOLD: i64 = 1 << 18;
+    let flags = lookup(resolver, descriptor, b"Flags", |value| Ok(value.int().ok()))?.flatten();
+    let weight = lookup(resolver, descriptor, b"FontWeight", |value| {
+        Ok(value.number().ok())
+    })?
+    .flatten();
+    let flags = flags.unwrap_or(0);
+    Ok(FontStyle {
+        bold: flags & FORCE_BOLD != 0
+            || weight.is_some_and(|weight| (600.0..=1000.).contains(&weight)),
+        italic: flags & ITALIC != 0,
+    })
 }
 
 fn metrics(
@@ -630,12 +682,14 @@ fn metrics(
         vertical: None,
         ascent: 0.0,
         descent: 0.0,
+        style: FontStyle::default(),
     };
     if let Some(descriptor) = field(dict, b"FontDescriptor") {
         with_value(resolver, descriptor, |resolver, v| {
             let dict = v.dict()?;
             result.ascent = lookup(resolver, dict, b"Ascent", Value::number)?.unwrap_or(0.);
             result.descent = lookup(resolver, dict, b"Descent", Value::number)?.unwrap_or(0.);
+            result.style = declared_style(resolver, dict)?;
             if !composite {
                 result.default_width = lookup(resolver, dict, b"MissingWidth", Value::compact)?
                     .unwrap_or(Number::whole(0.));
