@@ -182,12 +182,21 @@ impl Source<'_, '_> {
                 }
             }
         }
-        // 只畫出屬於這個區域的事件。群組與隱藏內容的開頭必須保留。
+        // 只畫出屬於這個區域的事件。群組的開頭必須保留；隱藏範圍含有遮罩與圖樣磚的內容，
+        // 只在被引用時繪製，也必須完整保留。
+        let mut hidden = 0;
         let mut skip: Vec<bool> = self
             .scene
             .events
             .iter()
-            .map(|event| !matches!(event, Event::Group(_) | Event::Hidden(_)))
+            .enumerate()
+            .map(|(index, event)| {
+                if let Event::Hidden(end) = event {
+                    hidden = hidden.max(*end);
+                    return false;
+                }
+                index >= hidden && !matches!(event, Event::Group(_))
+            })
             .collect();
         for range in &region.events {
             if let Some(events) = skip.get_mut(range.clone()) {

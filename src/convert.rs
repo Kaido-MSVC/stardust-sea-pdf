@@ -400,6 +400,58 @@ mod tests {
         assert_eq!(seen, [Progress::new(1, 1)]);
     }
 
+    /// 遮罩與圖樣磚的內容放在頁面之外，由使用者引用，畫區域時不可略過。
+    #[test]
+    fn redrawn_areas_match_the_page() {
+        let form = |entries: &str, content: &str| {
+            let entries = format!("/Subtype /Form /BBox [0 0 100 100] {entries}");
+            stream(&entries, content.as_bytes())
+        };
+        let group = "/Group << /S /Transparency /CS /DeviceGray >>";
+        let masked = "0 0 1 rg 0 0 100 100 re f /M gs /White Do";
+        let tiled = "0 0 1 rg 0 0 100 100 re f /Pattern cs /Tile scn 20 20 60 60 re f";
+        for (content, kind) in [
+            (masked, "Luminosity"),
+            (masked, "Alpha"),
+            (tiled, "Luminosity"),
+        ] {
+            let pdf = assemble(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+                  /Resources << /XObject << /White 5 0 R >> /Pattern << /Tile 8 0 R >> \
+                  /ExtGState << /M 7 0 R >> >> >>"
+                    .to_vec(),
+                stream("", content.as_bytes()),
+                form(group, "1 g 10 45 m 90 60 l 90 70 l 10 55 l f"),
+                form(group, "1 g 30 20 50 60 re f"),
+                format!("<< /SMask << /S /{kind} /G 6 0 R >> >>").into_bytes(),
+                stream(
+                    "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] \
+                     /XStep 10 /YStep 10 /Resources << >>",
+                    b"1 0 0 rg 2 2 5 5 re f",
+                ),
+            ]);
+            let cancel = AtomicBool::new(false);
+            let mut document =
+                PdfDocument::open(&pdf, Limits::default(), &cancel).expect("合成 PDF");
+            let scene = document.read_scene(0).expect("場景");
+            let raw = extract::rust::project(&scene, Request::Compatibility).expect("投影");
+            let (_, regions) = extract::compatibility::project(raw);
+            let source = Source {
+                pdf: &document,
+                input: &pdf,
+                scene: &scene,
+                dpi: 144.,
+            };
+            let mut store = Store::default();
+            assert_eq!(regions.len(), 1);
+            let (part, bounds, _) = source.region(&regions[0], &mut store).expect("區域");
+            let (page, _) = source.page(bounds, &mut store).expect("頁面");
+            assert_eq!(part, page, "{content} {kind}：像素相同時只保留一份");
+        }
+    }
+
     #[test]
     fn identity_v_survives_scene_projection_layout_and_docx() {
         let pdf =
