@@ -71,7 +71,31 @@ pub fn document(pages: Vec<PageData>, body_size: f32) -> Vec<PageLayout> {
         .collect();
     flow::merge_across_pages(&mut output);
     lists::apply(&mut output);
+    headings(&mut output);
     output
+}
+
+/// 依整份文件的標題字級，由大到小分為三級。
+fn headings(pages: &mut [PageLayout]) {
+    /// 與同級最大的字級相差不到此比例時視為同級。
+    const SIMILAR: f32 = 0.95;
+    let mut found: Vec<&mut Paragraph> = pages
+        .iter_mut()
+        .flat_map(|page| &mut page.blocks)
+        .filter_map(|block| match block {
+            Block::Paragraph(paragraph) if paragraph.heading.is_some() => Some(paragraph),
+            _ => None,
+        })
+        .collect();
+    found.sort_by(|a, b| b.size.total_cmp(&a.size));
+    let (mut level, mut largest) = (0, f32::INFINITY);
+    for paragraph in found {
+        if level == 0 || paragraph.size < SIMILAR * largest {
+            level = (level + 1).min(3);
+            largest = paragraph.size;
+        }
+        paragraph.heading = Some(level);
+    }
 }
 
 /// 把行內圖片放入鄰近文字的同一行。

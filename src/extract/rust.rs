@@ -63,6 +63,8 @@ struct Layer {
     alpha: f64,
     /// 內容與直接畫在頁面上相同。
     plain: bool,
+    /// 沒有特殊混合或遮罩，白色內容在空白處沒有作用。
+    normal: bool,
 }
 
 /// 以漸層、圖樣或圖片填滿字形的裁切。
@@ -246,6 +248,7 @@ impl Walker<'_> {
                 end: range.end,
                 alpha: 1.,
                 plain: true,
+                normal: true,
             });
             match scene.events.get(index).ok_or(Error::Malformed)? {
                 // 不顯示的圖層，或只供圖樣與遮罩引用的內容。
@@ -366,7 +369,8 @@ impl Walker<'_> {
             return Ok(());
         }
         let clip = self.clip(path.clip, path.clip_id)?;
-        let native = path.blend_mode == BlendMode::Normal && path.clip_id.is_none() && layer.plain;
+        let native =
+            path.blend_mode == BlendMode::Normal && layer.plain && self.boxed(path.clip_id);
         if !native && self.role != PathRole::Highlight {
             let Some(raw) = project_path(&self.projection, index, path, alphas, clip)? else {
                 return Ok(());
@@ -374,6 +378,9 @@ impl Walker<'_> {
             let Some(bounds) = raw.bounds else {
                 return Ok(());
             };
+            if layer.normal && path.blend_mode == BlendMode::Normal && self.is_base(&raw) {
+                return Ok(());
+            }
             let bounds = widened(bounds, raw.line_width, raw.stroked);
             return self.picture(index..index + 1, bounds, RawPictureKind::Drawing);
         }
@@ -403,8 +410,9 @@ impl Walker<'_> {
         let Some(bounds) = bounds.and_then(|bounds| collect_bounds(bounds, clip)) else {
             return Ok(());
         };
-        let native =
-            placement.blend_mode == BlendMode::Normal && placement.clip_id.is_none() && layer.plain;
+        let native = placement.blend_mode == BlendMode::Normal
+            && layer.plain
+            && self.boxed(placement.clip_id);
         let [a, b, c, d, ..] = placement.transform.0;
         let straight = (b == 0. && c == 0.) || (a == 0. && d == 0.);
         if native && straight && placement.asset.is_opaque() && placement.alpha >= 1. {
@@ -442,6 +450,34 @@ impl Walker<'_> {
                 kind,
             },
         )
+    }
+
+    /// 裁切形狀都是矩形，範圍可由 [`Self::clip`] 完整表示。
+    fn boxed(&self, clip_id: Option<usize>) -> bool {
+        let mut current = clip_id;
+        while let Some(id) = current {
+            let Some(node) = self.scene.clips.get(id) else {
+                return false;
+            };
+            if !matches!(&node.shape, ClipShape::Path(path) if boxed(path.segments())) {
+                return false;
+            }
+            current = node.parent;
+        }
+        true
+    }
+
+    /// 最先畫出、接近整頁的不透明純白矩形，與空白頁面相同。
+    fn is_base(&self, path: &RawPath) -> bool {
+        const PART: f32 = 0.9;
+        let white = path.fill == Some([255; 4]) && path.stroked != Some(true);
+        let wide = path.bounds.is_some_and(|bounds| {
+            bounds.width() >= PART * self.page.width && bounds.height() >= PART * self.page.height
+        });
+        let bottom = self.page.glyphs.is_empty()
+            && self.page.pictures.is_empty()
+            && self.page.paths.is_empty();
+        white && wide && bottom && rectangular(&path.points)
     }
 
     /// 矩形裁切與其他裁切形狀外框的交集。
@@ -526,6 +562,11 @@ fn enter(outer: Layer, group: &Group) -> Layer {
         end: group.end.min(outer.end),
         alpha: outer.alpha * if group.direct { 1. } else { group.alpha },
         plain: outer.plain && same,
+        normal: outer.normal
+            && (group.direct
+                || (group.mask.is_none()
+                    && group.blend_mode == BlendMode::Normal
+                    && !group.blended)),
     }
 }
 
@@ -588,6 +629,40 @@ fn extent(segments: &[PathSegment]) -> Option<[f64; 4]> {
         }
     }
     output
+}
+
+/// 單一矩形的裁切路徑，允許重複的點。
+fn boxed(segments: &[PathSegment]) -> bool {
+    const NEAR: f64 = 0.01;
+    let same = |a: f64, b: f64| (a - b).abs() < NEAR;
+    let mut corners: Vec<[f64; 2]> = Vec::with_capacity(4);
+    for (index, segment) in segments.iter().enumerate() {
+        let point = match segment {
+            PathSegment::Move(point) if index == 0 => *point,
+            PathSegment::Line(point) => *point,
+            PathSegment::Close if index + 1 == segments.len() => continue,
+            _ => return false,
+        };
+        let known = |other: &[f64; 2]| same(other[0], point[0]) && same(other[1], point[1]);
+        if corners.last().is_some_and(known) || (corners.len() == 4 && known(&corners[0])) {
+            continue;
+        }
+        if corners.len() == 4 {
+            return false;
+        }
+        corners.push(point);
+    }
+    let [a, b, c, d] = corners[..] else {
+        return false;
+    };
+    let level = |axis: usize| {
+        let other = 1 - axis;
+        same(a[axis], b[axis])
+            && same(b[other], c[other])
+            && same(c[axis], d[axis])
+            && same(d[other], a[other])
+    };
+    level(0) || level(1)
 }
 
 /// 只由水平與垂直邊圍成的單一矩形。

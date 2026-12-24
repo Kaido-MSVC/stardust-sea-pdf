@@ -51,3 +51,54 @@ pub(crate) fn parts(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
     }
     found
 }
+
+/// RGBA8 PNG 的寬度與像素。
+pub(crate) fn pixels(png: &[u8]) -> (usize, Vec<[u8; 4]>) {
+    let word = |at: usize| {
+        let bytes = [png[at], png[at + 1], png[at + 2], png[at + 3]];
+        usize::try_from(u32::from_be_bytes(bytes)).expect("長度")
+    };
+    assert_eq!([png[24], png[25]], [8, 6], "RGBA8");
+    let (width, mut at, mut packed) = (word(16), 8, Vec::new());
+    while at < png.len() {
+        let length = word(at);
+        if &png[at + 4..at + 8] == b"IDAT" {
+            packed.extend(&png[at + 8..at + 8 + length]);
+        }
+        at += 12 + length;
+    }
+    let mut data = Vec::new();
+    flate2::read::ZlibDecoder::new(packed.as_slice())
+        .read_to_end(&mut data)
+        .expect("壓縮資料");
+    let stride = width * 4;
+    let mut above = vec![0_u8; stride];
+    let mut output = Vec::new();
+    for line in data.chunks_exact(stride + 1) {
+        let mut row = line[1..].to_vec();
+        for index in 0..stride {
+            let [left, corner] = match index.checked_sub(4) {
+                Some(before) => [row[before], above[before]].map(i32::from),
+                None => [0; 2],
+            };
+            let up = i32::from(above[index]);
+            let guess = match line[0] {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => (left + up) / 2,
+                4 => {
+                    let estimate = left + up - corner;
+                    let mut nearest = [left, up, corner];
+                    nearest.sort_by_key(|value| (estimate - value).abs());
+                    nearest[0]
+                }
+                kind => panic!("濾鏡 {kind}"),
+            };
+            row[index] = row[index].wrapping_add(u8::try_from(guess).expect("位元組"));
+        }
+        output.extend(row.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]));
+        above = row;
+    }
+    (width, output)
+}

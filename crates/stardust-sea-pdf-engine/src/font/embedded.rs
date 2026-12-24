@@ -155,16 +155,27 @@ impl Embedded {
         (!family.trim().is_empty() && !family.chars().any(char::is_control)).then_some(family)
     }
 
-    /// `head` 表記錄的粗體與斜體。
+    /// 字型檔記錄的粗體與斜體。有 `OS/2` 字重時以字重為準，沒有才採用 `head` 的標記。
     pub(super) fn style(&self) -> FontStyle {
         let Program::Sfnt(data) = &self.program else {
             return FontStyle::default();
         };
-        let head = FontRef::new(data).and_then(|font| font.head());
-        head.map_or(FontStyle::default(), |head| FontStyle {
-            bold: head.mac_style().contains(MacStyle::BOLD),
-            italic: head.mac_style().contains(MacStyle::ITALIC),
-        })
+        let Ok(font) = FontRef::new(data) else {
+            return FontStyle::default();
+        };
+        let style = font
+            .head()
+            .map_or(MacStyle::default(), |head| head.mac_style());
+        let weight = font.os2().map_or(0, |table| table.us_weight_class());
+        FontStyle {
+            bold: match weight {
+                0 => style.contains(MacStyle::BOLD),
+                // 早期字型以 1 至 9 表示 100 至 900。
+                1..=9 => weight >= 6,
+                _ => weight >= 600,
+            },
+            italic: style.contains(MacStyle::ITALIC),
+        }
     }
 
     pub(super) fn installed(font: Loaded, lookup: Lookup) -> Self {

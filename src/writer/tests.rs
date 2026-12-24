@@ -410,3 +410,218 @@ fn cancelled_writers_fail_and_output_is_reproducible() {
     assert!(write_odt(&output.prepared, Vec::new(), &cancel).is_err());
     assert!(prepare(&pdf, &Options::default(), &cancel, |_| {}).is_err());
 }
+
+/// 標記與內容以很寬的間距分開時仍是清單。
+#[test]
+fn markers_followed_by_a_tab_become_native_lists() {
+    let mut content = String::new();
+    let mut y = 560;
+    let mut line = |marker: &str, body: &str| {
+        y -= 20;
+        content.push_str(&text("F", 10, 40, y, marker));
+        content.push_str(&text("F", 10, 76, y, body));
+    };
+    line("1.", "first item");
+    line("2.", "second item");
+    line("3.", "third item");
+    line("\\225", "round");
+    line("\\225", "square");
+    // 數值與單獨的編號不是清單。
+    line("1.5", "ratio");
+    line("2.5", "other");
+    content.push_str(&text("F", 10, 40, 380, "4."));
+    content.push_str(&text("F", 10, 40, 350, "5."));
+    let output = convert(&document(&[(&content, "", "")], Vec::new()));
+    output.in_order(&[
+        "firstitem",
+        "seconditem",
+        "thirditem",
+        "round",
+        "square",
+        "1.5",
+        "ratio",
+        "2.5",
+        "4.",
+        "5.",
+    ]);
+    let (word, open) = (output.word(), output.open());
+    assert_eq!(word.matches("<w:numPr>").count(), 5, "{word}");
+    assert_eq!(open.matches("<text:list-item").count(), 5, "{open}");
+    for text in [plain(word), plain(open)] {
+        assert!(
+            text.starts_with("firstitemseconditem"),
+            "標記不重複：{text}"
+        );
+    }
+    let lead = word.split("first item").next().expect("第一項");
+    assert!(!lead.contains("<w:tab/>"), "標記後的定位點由清單取代");
+}
+
+/// 定位後換行的內容仍屬於同一項。
+#[test]
+fn wrapped_text_stays_in_its_list_item() {
+    let long = "words that fill the whole line of this item until the edge";
+    let content = [
+        text("F", 10, 40, 560, "1."),
+        text("F", 10, 76, 560, long),
+        text("F", 10, 76, 546, "wrapped"),
+        text("F", 10, 40, 532, "2."),
+        text("F", 10, 76, 532, long),
+    ]
+    .concat();
+    let output = convert(&document(&[(&content, "", "")], Vec::new()));
+    assert_eq!(output.word().matches("<w:numPr>").count(), 2);
+    assert_eq!(output.word().matches("<w:p>").count(), 2);
+}
+
+/// 標題層級，依 DOCX 與 ODT 的順序核對。
+fn levels(rows: &[(&str, u32, &str)]) -> Vec<usize> {
+    let mut content = String::new();
+    let mut y = 580;
+    for (font, size, value) in rows {
+        y -= 30;
+        content.push_str(&text(font, *size, 40, y, value));
+    }
+    for _ in 0..8 {
+        y -= 13;
+        content.push_str(&text(
+            "F",
+            11,
+            40,
+            y,
+            "body text body text body text body text body text",
+        ));
+    }
+    let output = convert(&document(&[(&content, "", "")], Vec::new()));
+    let read = |xml: &str, mark: &str| -> Vec<usize> {
+        let found = xml.split(mark).skip(1);
+        found.map(|rest| rest[..1].parse().expect("層級")).collect()
+    };
+    let word = read(output.word(), "<w:pStyle w:val=\"Heading");
+    assert_eq!(word, read(output.open(), "text:outline-level=\""));
+    word
+}
+
+#[test]
+fn heading_levels_follow_the_sizes_in_the_document() {
+    assert_eq!(
+        levels(&[
+            ("B", 14, "Chapter"),
+            ("B", 13, "Section"),
+            ("B", 14, "Next")
+        ]),
+        [1, 2, 1]
+    );
+    assert_eq!(
+        levels(&[
+            ("B", 30, "Title"),
+            ("B", 29, "Similar"),
+            ("B", 20, "Chapter"),
+            ("B", 16, "Section"),
+            ("B", 13, "Detail"),
+        ]),
+        [1, 1, 2, 3, 3]
+    );
+    // 一般粗細的稍大文字與粗體的內文都不是標題。
+    assert_eq!(levels(&[("F", 13, "Larger"), ("B", 11, "Bold")]), []);
+}
+
+/// 頁底與其上的表格。`paint` 畫在最前面，內容都在 `clip` 之內。
+fn sheet(clip: &str, paint: &str) -> Output {
+    let content = [
+        clip.to_owned(),
+        paint.to_owned(),
+        " 0 g 0 G\n".to_owned(),
+        text("F", 10, 40, 560, "Above"),
+        rules(&[
+            [40, 500, 340, 500],
+            [40, 460, 340, 460],
+            [40, 420, 340, 420],
+            [40, 420, 40, 500],
+            [190, 420, 190, 500],
+            [340, 420, 340, 500],
+        ]),
+        text("F", 10, 50, 475, "Cell"),
+    ]
+    .concat();
+    convert(&document(&[(&content, "", "")], Vec::new()))
+}
+
+/// 多出一筆回到起點的線，仍是矩形裁切。
+const CLOSED: &str = "5 5 m 395 5 l 395 595 l 5 595 l 5 5 l h W* n\n";
+
+#[test]
+fn a_white_page_base_is_not_a_picture() {
+    let base = "1 g 0 0 400 600 re f";
+    // 圓角的裁切不能以矩形表達。
+    let rounded = "20 5 m 395 5 l 395 595 l 5 595 l 5 20 l 5 10 10 5 20 5 c h W n\n";
+    for (clip, paint) in [("", base), (CLOSED, base)] {
+        let output = sheet(clip, paint);
+        assert_eq!(output.pictures().map(|list| list.len()), [0, 0], "{clip}");
+        assert_eq!(output.prepared.warnings, []);
+        output.in_order(&["Above", "Cell"]);
+        assert_eq!(output.word().matches("<w:tbl>").count(), 1);
+        assert_eq!(output.open().matches("<table:table ").count(), 1);
+    }
+    let content = format!("q {rounded} {base} Q {}", text("F", 10, 40, 500, "Only"));
+    let output = convert(&document(&[(&content, "", "")], Vec::new()));
+    assert_eq!(output.pictures().map(|list| list.len()), [0, 0]);
+}
+
+#[test]
+fn colored_bases_and_white_covers_are_kept() {
+    for clip in ["", CLOSED] {
+        let output = sheet(clip, "0.9 1 0.9 rg 0 0 400 600 re f");
+        assert_eq!(output.pictures().map(|list| list.len()), [1, 1], "{clip}");
+    }
+    // 白色方塊蓋住紅色的一半，圖片仍須畫出方塊。
+    let shapes = "1 0 0 rg 100 200 m 300 200 l 200 380 l f 1 g 100 200 200 60 re f";
+    let output = sheet("", shapes);
+    let [word, open] = output.pictures();
+    assert_eq!([word.len(), open.len()], [1, 1]);
+    let (_, pixels) = crate::testing::pixels(word[0]);
+    assert!(pixels.contains(&[255; 4]), "白色方塊仍在圖片內");
+    // 白底不在最下層時也保留。
+    let output = sheet("", &format!("{shapes} 1 g 0 0 400 600 re f"));
+    assert_eq!(output.pictures().map(|list| list.len()), [1, 1]);
+}
+
+/// 縮放會混入透明像素的顏色，因此不能是黑色。
+#[test]
+fn transparent_pixels_take_the_color_beside_them() {
+    let image = |colors: &str, data: &[u8]| {
+        stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width 4 /Height 1 /BitsPerComponent 8 {colors}"
+            ),
+            data,
+        )
+    };
+    let red = [255, 0, 0];
+    let objects = vec![
+        image(
+            "/ColorSpace /DeviceRGB /SMask 11 0 R",
+            &[red, [0; 3], [0; 3], [0; 3]].concat(),
+        ),
+        image("/ColorSpace /DeviceGray", &[255, 0, 0, 0]),
+    ];
+    let content = "q 100 0 0 50 40 500 cm /I Do Q 1 0 0 rg 100 200 m 300 200 l 200 380 l f";
+    let output = convert(&document(
+        &[(content, "/XObject << /I 10 0 R >>", "")],
+        objects,
+    ));
+    for pictures in output.pictures() {
+        assert_eq!(pictures.len(), 2);
+        for picture in pictures {
+            let (width, pixels) = crate::testing::pixels(picture);
+            assert!(pixels.iter().any(|pixel| pixel[3] == 0));
+            for (index, pixel) in pixels.iter().enumerate() {
+                assert!(pixel[0] > 200, "{width} {index} {pixel:?}");
+                let beside = index % width > 0 && pixels[index - 1] == [255, 0, 0, 255];
+                if pixel[3] == 0 && beside {
+                    assert_eq!(pixel, &[255, 0, 0, 0]);
+                }
+            }
+        }
+    }
+}

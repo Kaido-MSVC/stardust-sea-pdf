@@ -488,3 +488,50 @@ fn font_files_are_charged_once_to_the_document() {
     doc.use_installed_fonts(folder.fonts());
     assert_eq!(doc.read_scene(0).expect_err("超過上限").code, Error::Limit);
 }
+
+/// 內嵌字型標示的粗體：有 `OS/2` 字重時以字重為準，描述子的 `ForceBold` 仍然有效。
+#[test]
+fn embedded_weight_takes_precedence_over_the_mac_style() {
+    const FORCE_BOLD: u32 = 1 << 18;
+    let bold = |weight: Option<u16>, style: u16, flags: u32| {
+        let mut tables = face(&[(1, "Some Sans")], style, cmap_table(1, &[65, 66]));
+        if let Some(weight) = weight {
+            let mut table = vec![0; 78];
+            table[4..6].copy_from_slice(&weight.to_be_bytes());
+            tables.push((*b"OS/2", table));
+        }
+        tables.sort_by_key(|(tag, _)| *tag);
+        let font = format!(
+            "{} /FontDescriptor << /Type /FontDescriptor /FontName /SomeSans /Flags {} \
+             /FontFile2 9 0 R >>",
+            simple("SomeSans"),
+            32 | flags
+        );
+        let pdf = page(&font, "(A)", &[stream("", &sfnt(0, &tables))]);
+        let cancel = AtomicBool::new(false);
+        let mut doc = PdfDocument::open(&pdf, Parsing::default(), &cancel).expect("PDF");
+        let scene = doc.read_scene(0).expect("Scene");
+        let mut styles = scene.events.iter().filter_map(|event| match event {
+            crate::content::Event::Text(text) => Some(text.style.bold),
+            _ => None,
+        });
+        styles.next().expect("文字")
+    };
+    for (weight, style, flags, expected) in [
+        (Some(400), BOLD, 0, false),
+        (Some(400), 0, 0, false),
+        (Some(700), BOLD, 0, true),
+        (Some(700), 0, 0, true),
+        // 沒有字重，或字重為無效的零。
+        (None, BOLD, 0, true),
+        (None, 0, 0, false),
+        (Some(0), BOLD, 0, true),
+        (Some(400), 0, FORCE_BOLD, true),
+    ] {
+        assert_eq!(
+            bold(weight, style, flags),
+            expected,
+            "{weight:?} {style} {flags}"
+        );
+    }
+}

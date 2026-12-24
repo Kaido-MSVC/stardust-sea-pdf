@@ -1,6 +1,6 @@
 //! 把連續的項目轉為原生清單。
 
-use crate::model::{Block, Marker, PageLayout, Paragraph, RunKind};
+use crate::model::{Block, Marker, PageLayout, Paragraph, Run, RunKind};
 
 /// 同一清單的項目左緣容許的差距（pt）。
 const ALIGNED: f32 = 2.;
@@ -81,6 +81,18 @@ fn native(paragraph: &mut Paragraph, list: usize) {
         paragraph.indent_first = (marker_x - text_x).min(0.);
     }
     let mut left = item.chars;
+    // 標記與內容之間的定位點由凸排取代。
+    let after = paragraph.runs.iter().position(Run::is_tab);
+    if let Some(tab) = after {
+        let before = paragraph.runs[..tab].iter();
+        if before
+            .map(|run| run.text.trim_end().chars().count())
+            .sum::<usize>()
+            == left
+        {
+            paragraph.runs.remove(tab);
+        }
+    }
     for run in &mut paragraph.runs {
         if run.kind != RunKind::Text {
             break;

@@ -85,6 +85,78 @@ impl Store {
     }
 }
 
+/// 逐列編碼，並讓完全透明的像素沿用相鄰的顏色。
+///
+/// Word 與 `LibreOffice` 縮放圖片時會混入透明像素的顏色，黑色會在邊緣留下灰邊。
+struct Edges {
+    encoder: Encoder,
+    /// 上一列、目前這一列與下一列的原始像素，沒有時為空。
+    rows: [Vec<u8>; 3],
+    output: Vec<u8>,
+}
+
+impl Edges {
+    fn new(size: [usize; 2]) -> std::io::Result<Self> {
+        Ok(Self {
+            encoder: Encoder::compact(size)?,
+            rows: Default::default(),
+            output: Vec::new(),
+        })
+    }
+
+    fn row(&mut self, row: &[u8]) -> std::io::Result<()> {
+        self.advance();
+        self.rows[2].extend_from_slice(row);
+        self.emit()
+    }
+
+    fn finish(mut self, output: &mut Buffer) -> std::io::Result<()> {
+        self.advance();
+        self.emit()?;
+        self.encoder.finish(output)
+    }
+
+    fn advance(&mut self) {
+        self.rows.rotate_left(1);
+        self.rows[2].clear();
+    }
+
+    fn emit(&mut self) -> std::io::Result<()> {
+        let [_, current, _] = &self.rows;
+        if current.is_empty() {
+            return Ok(());
+        }
+        self.output.clone_from(current);
+        for (x, pixel) in self.output.chunks_exact_mut(4).enumerate() {
+            if pixel[3] == 0 {
+                pixel[..3].copy_from_slice(&beside(&self.rows, x));
+            }
+        }
+        self.encoder.row(&self.output)
+    }
+}
+
+/// 周圍八個像素依不透明度加權的平均顏色，全部透明時為白色。
+fn beside(rows: &[Vec<u8>; 3], x: usize) -> [u8; 3] {
+    let (mut sums, mut total) = ([0_u32; 3], 0_u32);
+    for row in rows {
+        for column in x.saturating_sub(1)..=x + 1 {
+            let Some(&[red, green, blue, alpha]) = row.get(column * 4..column * 4 + 4) else {
+                continue;
+            };
+            let weight = u32::from(alpha);
+            total += weight;
+            for (sum, value) in sums.iter_mut().zip([red, green, blue]) {
+                *sum += weight * u32::from(value);
+            }
+        }
+    }
+    sums.map(|sum| {
+        let mean = (sum + total / 2).checked_div(total);
+        mean.map_or(255, |value| u8::try_from(value).unwrap_or(u8::MAX))
+    })
+}
+
 /// 一頁的繪製來源。
 pub(crate) struct Source<'a, 'pdf> {
     pub(crate) pdf: &'a PdfDocument<'pdf>,
@@ -145,7 +217,7 @@ impl Source<'_, '_> {
                     Failure::Render { code, .. } | Failure::Size(code) => Refusal::from(code),
                     _ => Refusal::Unsupported,
                 })?;
-        let mut encoder = Encoder::compact(image.size())?;
+        let mut encoder = Edges::new(image.size())?;
         image
             .rows(self.pdf.cancel_flag(), |row| {
                 encoder.row(row).map_err(|_| engine::Error::Render)
@@ -188,7 +260,7 @@ impl Source<'_, '_> {
         }
         let pixels = asset.rgba();
         let alpha = placement.alpha.clamp(0., 1.);
-        let mut encoder = Encoder::compact([right - left, bottom - top])?;
+        let mut encoder = Edges::new([right - left, bottom - top])?;
         let mut row = Vec::with_capacity((right - left) * 4);
         for y in top..bottom {
             row.clear();

@@ -41,7 +41,7 @@ fn marker(line: &Line) -> Option<ListItem> {
     };
     let mut rest = text.chars().skip(count);
     let follow = rest.next()?;
-    let content = follow == ' ' || (!follow.is_ascii() && !follow.is_whitespace());
+    let content = matches!(follow, ' ' | '\t') || (!follow.is_ascii() && !follow.is_whitespace());
     // 「1.5」與單獨的編號不是清單項目。
     (content && rest.next().is_some()).then(|| ListItem {
         list: 0,
@@ -71,6 +71,8 @@ fn join_same_baseline(lines: &[Line]) -> Vec<Line> {
             (p.baseline - l.baseline).abs() < 0.3 * p.size.max(l.size) && l.bbox.x0 > p.bbox.x1
         });
         if let Some(p) = previous {
+            // 標記自成片段時，下一片段提供內容的左緣。
+            p.heads.extend(&l.heads);
             if let Some(tab) = p.runs.last().map(|r| tab_after(r, Some(l.bbox.x0))) {
                 p.runs.push(tab);
                 p.runs.extend(l.runs.iter().cloned());
@@ -81,6 +83,17 @@ fn join_same_baseline(lines: &[Line]) -> Vec<Line> {
         out.push(l.clone());
     }
     out
+}
+
+/// 只在標記之後有定位點的項目，以及對齊其內容的續行。
+fn hangs(item: &Line, next: &Line) -> bool {
+    let tabs = item.runs.iter().filter(|run| run.is_tab()).count();
+    tabs == 1
+        && !next.has_tab()
+        && marker(item).is_some_and(|found| {
+            item.text().chars().nth(found.chars) == Some('\t')
+                && found.text_x.is_some_and(|x| (x - next.bbox.x0).abs() <= 2.)
+        })
 }
 
 fn push_runs(dst: &mut Vec<Run>, src: &[Run]) {
@@ -129,9 +142,10 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
     // 依段落切分
     let mut groups: Vec<Vec<&Line>> = Vec::new();
     for l in &lines {
-        let new_para = match groups.last().and_then(|g| g.last()) {
+        let new_para = match groups.last().and_then(|g| g.first().zip(g.last())) {
             None => true,
-            Some(p) => {
+            Some((head, p)) => {
+                let hanging = hangs(head, l);
                 let size = p.size.max(l.size);
                 let gap = l.baseline - p.baseline;
                 // 兩行都置中於欄（而不只是彼此中心相近）
@@ -153,11 +167,11 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
                     || gap < 0.0
                     || (prev_short && !centered)
                     || ((centered || flushed) && spare)
-                    || indented
+                    || (indented && !hanging)
                     || is_bullet_start(l)
                     // 有定位點的一行是獨立的一列欄位。
                     || l.has_tab()
-                    || p.has_tab()
+                    || (p.has_tab() && !hanging)
             }
         };
         if new_para {
@@ -248,17 +262,10 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
         } else {
             1.0
         };
-        let heading = if text_len > 150 || g.len() > 3 {
-            None
-        } else if ratio >= 1.6 {
-            Some(1)
-        } else if ratio >= 1.3 {
-            Some(2)
-        } else if ratio >= 1.12 && all_bold {
-            Some(3)
-        } else {
-            None
-        };
+        // 層級由整份文件的標題字級決定，見 `layout::headings`。
+        let heading =
+            (text_len <= 150 && g.len() <= 3 && (ratio >= 1.3 || (ratio >= 1.12 && all_bold)))
+                .then_some(1);
 
         let list = marker(first).filter(|_| heading.is_none() && align != Align::Center);
         out.push(Paragraph {
