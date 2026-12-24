@@ -1,6 +1,6 @@
 //! 以框線（水平/垂直線段）偵測表格格網與合併儲存格。
 
-use crate::model::{Rect, Ruling};
+use crate::model::{Borders, Line, Rect, Ruling};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridCell {
@@ -108,6 +108,109 @@ pub fn detect(rulings: &[Ruling], page: Rect) -> Vec<TableGrid> {
     out
 }
 
+/// 所有表格，包含以垂直分隔線分成左右的內容。
+pub fn find(rulings: &[Ruling], texts: &[Rect], page: Rect) -> Vec<TableGrid> {
+    let mut grids = detect(rulings, page);
+    if rulings.len() > MAX_RULINGS {
+        return grids;
+    }
+    let vertical = rulings.iter().filter(|r| !r.is_horizontal());
+    let mut lines = merge_collinear(vertical.copied().collect(), false);
+    lines.retain(|r| r.y1 - r.y0 >= 0.2 * page.height());
+    lines.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+    // 上下範圍相同的線分隔同一段內容。
+    for group in lines.chunk_by(|a, b| (a.y0 - b.y0).abs() <= TOL && (a.y1 - b.y1).abs() <= TOL) {
+        let free = |grid: &TableGrid| {
+            grids
+                .iter()
+                .all(|other| !other.bbox.intersects(&grid.bbox, 0.))
+        };
+        if let Some(grid) = divided(group.to_vec(), texts, page).filter(free) {
+            grids.push(grid);
+        }
+    }
+    grids
+}
+
+/// 貫穿一段頁面的垂直線把文字分成左右時，視為單列的表格。
+fn divided(mut lines: Vec<Ruling>, texts: &[Rect], page: Rect) -> Option<TableGrid> {
+    const MIN_TEXTS: usize = 20;
+    lines.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let (y0, y1) = lines.first().map(|line| (line.y0, line.y1))?;
+    if lines.len() > 12 {
+        return None;
+    }
+    let beside: Vec<&Rect> = texts
+        .iter()
+        .filter(|text| (y0..=y1).contains(&text.cy()))
+        .collect();
+    let area = beside.iter().fold(None, |area: Option<Rect>, text| {
+        Some(area.map_or(**text, |area| area.union(text)))
+    })?;
+    let mut xs = vec![(area.x0 - 2.).max(page.x0)];
+    xs.extend(lines.iter().map(|r| r.x0));
+    // 右側留到與左側相同的邊界，容許字型寬度的差異。
+    xs.push((area.x1 + 2.).max(page.x1 - area.x0).min(page.x1));
+    let separate = xs.windows(2).all(|pair| {
+        let count = beside
+            .iter()
+            .filter(|text| text.x0 >= pair[0] - 1. && text.x1 <= pair[1] + 1.)
+            .count();
+        pair[1] - pair[0] > 30. && count >= MIN_TEXTS
+    });
+    let crossed = beside.iter().any(|text| {
+        lines
+            .iter()
+            .any(|r| text.x0 < r.x0 - 1. && text.x1 > r.x0 + 1.)
+    });
+    if !separate || crossed {
+        return None;
+    }
+    Some(TableGrid {
+        bbox: Rect::new(xs[0], y0, xs[xs.len() - 1], y1),
+        cells: (0..xs.len() - 1)
+            .map(|col| GridCell {
+                row: 0,
+                col,
+                row_span: 1,
+                col_span: 1,
+            })
+            .collect(),
+        xs,
+        ys: vec![y0, y1],
+    })
+}
+
+/// 儲存格四邊實際畫出的線。
+pub fn borders(rulings: &[Ruling], grid: &TableGrid, cell: &GridCell) -> Borders {
+    let find = |horizontal: bool, at: f32, middle: f32| -> Option<Line> {
+        rulings
+            .iter()
+            .filter(|r| r.is_horizontal() == horizontal)
+            .filter(|r| {
+                let (position, start, end) = if horizontal {
+                    (r.y0, r.x0, r.x1)
+                } else {
+                    (r.x0, r.y0, r.y1)
+                };
+                (position - at).abs() <= TOL + 1.0 && start <= middle && end >= middle
+            })
+            .map(|r| r.line)
+            .max_by(|a, b| a.width.total_cmp(&b.width))
+    };
+    let (right, bottom) = (cell.col + cell.col_span, cell.row + cell.row_span);
+    let (xs, ys) = (&grid.xs, &grid.ys);
+    // 跨欄或跨列時以第一格的中點為準。
+    let x = f32::midpoint(xs[cell.col], xs[cell.col + 1]);
+    let y = f32::midpoint(ys[cell.row], ys[cell.row + 1]);
+    Borders {
+        top: find(true, ys[cell.row], x),
+        right: find(false, xs[right], y),
+        bottom: find(true, ys[bottom], x),
+        left: find(false, xs[cell.col], y),
+    }
+}
+
 fn crosses(h: &Ruling, v: &Ruling) -> bool {
     v.x0 >= h.x0 - TOL && v.x0 <= h.x1 + TOL && h.y0 >= v.y0 - TOL && h.y0 <= v.y1 + TOL
 }
@@ -144,6 +247,7 @@ fn merge_collinear(mut rs: Vec<Ruling>, horizontal: bool) -> Vec<Ruling> {
     out.into_iter()
         .filter(|(_, s, e)| e - s > 3.0)
         .map(|(p, s, e)| {
+            // 合併後只用來判斷格網，粗細與顏色另由原線段取得。
             if horizontal {
                 Ruling::horizontal(p, s, e)
             } else {

@@ -1,4 +1,7 @@
-//! 測試共用的合成 PDF。
+//! 測試共用的合成 PDF 與封裝讀取。
+
+use std::collections::BTreeMap;
+use std::io::Read;
 
 /// 依序編號為物件 1 起的文件，物件 1 是 Catalog。
 pub(crate) fn assemble(bodies: &[Vec<u8>]) -> Vec<u8> {
@@ -25,4 +28,26 @@ pub(crate) fn assemble(bodies: &[Vec<u8>]) -> Vec<u8> {
 pub(crate) fn stream(entries: &str, data: &[u8]) -> Vec<u8> {
     let head = format!("<< {entries} /Length {} >>\nstream\n", data.len());
     [head.as_bytes(), data, b"\nendstream"].concat()
+}
+
+/// 封裝內的所有部件，並核對 CRC。
+pub(crate) fn parts(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let archive = rawzip::ZipArchive::from_slice(bytes).expect("目錄");
+    let mut found = BTreeMap::new();
+    for entry in archive.entries() {
+        let entry = entry.expect("項目");
+        let part = archive.get_entry(entry.wayfinder()).expect("內容");
+        let mut data = Vec::new();
+        match entry.compression_method() {
+            rawzip::CompressionMethod::STORE => data.extend(part.data()),
+            _ => {
+                part.verifying_reader(flate2::read::DeflateDecoder::new(part.data()))
+                    .read_to_end(&mut data)
+                    .expect("CRC 相符");
+            }
+        }
+        let name = String::from_utf8(entry.file_path().as_ref().to_vec()).expect("UTF-8");
+        assert!(found.insert(name, data).is_none(), "部件名稱重複");
+    }
+    found
 }

@@ -10,17 +10,19 @@ const MAX_FILL_GLYPHS: u16 = 4096;
 /// 單頁可容納八條達到上限的底線，保留密集表單的空白欄並限制額外配置。
 const MAX_PAGE_FILL_GLYPHS: u16 = MAX_FILL_GLYPHS * 8;
 
+/// 線位於字元下方的底線位置。
+pub(super) fn below(ruling: &Ruling, g: &Glyph) -> bool {
+    let d = ruling.y0 - g.baseline;
+    !g.ch.is_whitespace() && d >= -0.05 * g.size && d <= MAX_DROP * g.size
+}
+
 /// `rulings` 應只含表格以外的線。回傳處理後的字元（含補上的空白）。
 pub fn apply(glyphs: &[&Glyph], rulings: &[Ruling]) -> Vec<Glyph> {
     let mut out: Vec<Glyph> = glyphs.iter().map(|&g| g.clone()).collect();
     let n = out.len();
     let mut page_remaining = MAX_PAGE_FILL_GLYPHS;
     for r in rulings.iter().filter(|r| r.is_horizontal()) {
-        let y = r.y0;
-        let above = |g: &Glyph| {
-            let d = y - g.baseline;
-            !g.ch.is_whitespace() && d >= -0.05 * g.size && d <= MAX_DROP * g.size
-        };
+        let above = |g: &Glyph| below(r, g);
         // 同一行、位於線上或緊鄰線兩端的字元，作為字級與字型的參考
         let Some(reference) = (0..n)
             .filter(|&i| above(&out[i]))
@@ -96,6 +98,8 @@ fn fill(proto: &Glyph, a: f32, b: f32, remaining: &mut u16, out: &mut Vec<Glyph>
             italic: false,
             space_before: false,
             underline: true,
+            strike: false,
+            figure: None,
             ..proto.clone()
         });
     }

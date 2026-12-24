@@ -4,15 +4,21 @@ pub mod blocks;
 pub mod columns;
 mod fields;
 pub mod figures;
+pub mod flow;
 pub mod lines;
+pub mod lists;
+pub mod running;
 pub mod tables;
 pub mod underlines;
 
-use crate::model::{Align, Block, Cell, Glyph, PageData, PageLayout, Rect, Row, Table, VMerge};
+use crate::model::{
+    Block, Borders, Cell, Figure, Glyph, PageData, PageLayout, Paragraph, Placement, Rect, Row,
+    Ruling, Run, RunKind, Separator, Table, VMerge,
+};
 use columns::{Item, ItemKind};
 use lines::Line;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// 全文件的本文字級：以字數加權的最常見字級
 #[expect(clippy::as_conversions, reason = "沿用相容版面的小數與取樣換算")]
@@ -43,159 +49,197 @@ pub fn body_size<'a>(pages: impl IntoIterator<Item = &'a PageData>) -> f32 {
 enum Content {
     Line(Line),
     Table(Table),
-    Image(usize),
+    Figure(Figure),
+    Rule(Ruling),
 }
 
-/// 位於頁面上下邊緣（頁首/頁尾區）
-fn in_edge_zone(r: &Rect, page_height: f32) -> bool {
-    r.y1 < page_height * 0.08 || r.y0 > page_height * 0.92
+/// 分析整份文件：取出頁首頁尾、逐頁分析、接續跨頁內容並建立清單。
+pub fn document(pages: Vec<PageData>, body_size: f32) -> Vec<PageLayout> {
+    let mut pages = pages;
+    let running = running::extract(&mut pages);
+    let mut output: Vec<PageLayout> = pages
+        .iter()
+        .zip(running)
+        .map(|(page, running)| PageLayout {
+            header: running.header,
+            footer: running.footer,
+            header_bottom: running.header_bottom,
+            footer_top: running.footer_top,
+            number: running.number,
+            ..analyze(page, body_size)
+        })
+        .collect();
+    flow::merge_across_pages(&mut output);
+    lists::apply(&mut output);
+    output
 }
 
-/// 比對頁首頁尾用的鍵：數字一律視為相同（頁碼、日期會變）
-fn running_key(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_whitespace())
-        .map(|c| if c.is_ascii_digit() { '#' } else { c })
-        .collect()
-}
-
-/// 找出在多數頁面的頁首/頁尾重複出現的行（例如每頁都印的文件標題）
-pub fn running_lines(pages: &[PageData]) -> HashSet<String> {
-    if pages.len() < 2 {
-        return HashSet::new();
+/// 把行內圖片放入鄰近文字的同一行。
+fn inline(index: usize, figure: &Figure, glyphs: &[Glyph]) -> Glyph {
+    let bbox = figure.bbox;
+    let gap = |g: &Glyph| (g.bbox.x0 - bbox.x1).max(bbox.x0 - g.bbox.x1).max(0.);
+    let near = glyphs
+        .iter()
+        .filter(|g| g.bbox.y0 < bbox.cy() && bbox.cy() < g.bbox.y1)
+        .min_by(|a, b| gap(a).total_cmp(&gap(b)));
+    let (y, baseline, size) = near.map_or((bbox, bbox.y1, bbox.height().max(1.)), |g| {
+        (g.bbox, g.baseline, g.size)
+    });
+    Glyph {
+        ch: '\u{fffc}',
+        bbox: Rect::new(bbox.x0, y.y0, bbox.x1, y.y1),
+        baseline,
+        size,
+        raise: baseline - bbox.y1,
+        figure: Some(index),
+        ..Glyph::default()
     }
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for p in pages {
-        let edge: Vec<&Glyph> = p
-            .glyphs
-            .iter()
-            .filter(|g| g.bbox.cy() < p.height * 0.08 || g.bbox.cy() > p.height * 0.92)
-            .collect();
-        let keys: HashSet<String> = lines::build_lines(&edge)
-            .iter()
-            .filter(|l| in_edge_zone(&l.bbox, p.height))
-            .map(|l| running_key(&l.text()))
-            .filter(|k| !k.is_empty())
-            .collect();
-        for k in keys {
-            *counts.entry(k).or_default() += 1;
+}
+
+/// 以圖片組成的段落。
+fn picture(figure: &Figure, col: Rect) -> Paragraph {
+    let bbox = figure.bbox;
+    Paragraph {
+        runs: vec![Run {
+            kind: RunKind::Figure(Box::new(figure.clone())),
+            size: 1.,
+            ..Run::default()
+        }],
+        indent_left: (bbox.x0 - col.x0).max(0.),
+        size: 1.,
+        baselines: [bbox.y0, bbox.y1],
+        origin: col.x0,
+        right: col.x1,
+        ..Paragraph::default()
+    }
+}
+
+/// 多欄內容改排成單欄，縮排與定位點改以整個內容區為準。
+fn single_column(block: &mut Block, content: Rect) {
+    match block {
+        Block::Paragraph(p) => {
+            let shift = content.x0 - p.origin;
+            for run in &mut p.runs {
+                if let RunKind::Tab(Some(x)) = &mut run.kind {
+                    *x += shift;
+                }
+            }
+            p.origin = content.x0;
+            p.right = content.x1;
+        }
+        Block::Table(table) if table.bbox.width() < 0.6 * content.width() => {
+            let width = table.bbox.width();
+            table.bbox.x0 = content.x0;
+            table.bbox.x1 = content.x0 + width;
+        }
+        Block::Separator(separator) => {
+            let ruling = &mut separator.ruling;
+            if ruling.x1 - ruling.x0 < 0.6 * content.width() {
+                ruling.x1 += content.x0 - ruling.x0;
+                ruling.x0 = content.x0;
+            }
+        }
+        Block::Table(_) => {}
+    }
+}
+
+/// 把行內圖片的編號換成圖片。
+fn attach(lines: &mut [Line], figures: &[Figure]) {
+    for line in lines {
+        for run in &mut line.runs {
+            if let RunKind::Inline(index) = run.kind {
+                let figure = figures.get(index).cloned().unwrap_or_default();
+                run.kind = RunKind::Figure(Box::new(figure));
+            }
         }
     }
-    let need = pages.len().div_ceil(2);
-    counts
-        .into_iter()
-        .filter(|&(_, n)| n >= need.max(2))
-        .map(|(k, _)| k)
-        .collect()
 }
 
-/// 段落跨頁時，把下一頁開頭的延續段落接回上一頁最後一段
-pub fn merge_across_pages(pages: &mut [PageLayout]) {
-    for i in 1..pages.len() {
-        let (before, after) = pages.split_at_mut(i);
-        let Some(Block::Paragraph(prev)) = before[i - 1].blocks.last_mut() else {
-            continue;
-        };
-        let Some(Block::Paragraph(next)) = after[0].blocks.first() else {
-            continue;
-        };
-        let ends_sentence = prev
-            .runs
-            .iter()
-            .rev()
-            .find_map(|r| r.text.trim_end().chars().last())
-            .is_none_or(|c| "。．.！!？?：:；;」』）)".contains(c));
-        let continues = prev.heading.is_none()
-            && next.heading.is_none()
-            && !ends_sentence
-            && (prev.size - next.size).abs() < 0.5
-            && next.indent_first <= 1.0
-            && matches!(prev.align, Align::Left | Align::Justify)
-            && matches!(next.align, Align::Left | Align::Justify);
-        if continues {
-            let Block::Paragraph(next) = after[0].blocks.remove(0) else {
-                unreachable!()
-            };
-            blocks::append_runs(&mut prev.runs, &next.runs);
-            prev.align = next.align;
-        }
-    }
-}
-
-pub fn analyze(page: &PageData, body_size: f32) -> PageLayout {
-    analyze_with(page, body_size, &HashSet::<String>::new())
-}
-
-/// `running`：要略過的頁首/頁尾（見 [`running_lines`]）
 #[expect(clippy::too_many_lines, reason = "保留已驗證的相容版面分析與分組次序")]
-pub fn analyze_with<S: std::hash::BuildHasher>(
-    page: &PageData,
-    body_size: f32,
-    running: &HashSet<String, S>,
-) -> PageLayout {
+pub fn analyze(page: &PageData, body_size: f32) -> PageLayout {
     let page_rect = Rect::new(0.0, 0.0, page.width, page.height);
-    let grids = tables::detect(&page.rulings, page_rect);
+    let texts: Vec<Rect> = page.glyphs.iter().map(|g| g.bbox).collect();
+    let grids = tables::find(&page.rulings, &texts, page_rect);
+    let owner = |x: f32, y: f32| grids.iter().position(|t| t.bbox.contains_point(x, y));
 
+    let mut parts: Vec<Inside<'_>> = grids.iter().map(|_| Inside::default()).collect();
+    let inlined: Vec<Glyph> = page
+        .figures
+        .iter()
+        .enumerate()
+        .filter(|(_, figure)| figure.placement == Placement::Inline)
+        .map(|(index, figure)| inline(index, figure, &page.glyphs))
+        .collect();
     // 字元分配到表格或一般文字
     let mut free: Vec<&Glyph> = Vec::new();
-    let mut in_table: Vec<Vec<&Glyph>> = vec![Vec::new(); grids.len()];
-    for g in &page.glyphs {
-        let (cx, cy) = (g.bbox.cx(), g.bbox.cy());
-        match grids.iter().position(|t| t.bbox.contains_point(cx, cy)) {
-            Some(i) => in_table[i].push(g),
+    for g in page.glyphs.iter().chain(&inlined) {
+        match owner(g.bbox.cx(), g.bbox.cy()) {
+            Some(i) => parts[i].glyphs.push(g),
             None => free.push(g),
         }
     }
-    let loose_rulings: Vec<_> = page
-        .rulings
-        .iter()
-        .filter(|r| {
-            !grids
-                .iter()
-                .any(|t| t.bbox.intersects(&Rect::new(r.x0, r.y0, r.x1, r.y1), 1.0))
-        })
-        .copied()
-        .collect();
-    let underlined = underlines::apply(&free, &loose_rulings);
+    let mut loose = Vec::new();
+    for ruling in &page.underlines {
+        let bbox = ruling.bbox();
+        match owner(bbox.cx(), bbox.cy()) {
+            Some(i) => parts[i].underlines.push(*ruling),
+            None => loose.push(*ruling),
+        }
+    }
+    let mut floats: Vec<Figure> = Vec::new();
+    let mut standing: Vec<&Figure> = Vec::new();
+    for figure in &page.figures {
+        let center = owner(figure.bbox.cx(), figure.bbox.cy());
+        match (figure.placement, center) {
+            (Placement::Inline, _) => {}
+            (Placement::Behind | Placement::Front, _) => floats.push(figure.clone()),
+            (Placement::Flow | Placement::Beside, Some(i)) => parts[i].figures.push(figure),
+            (Placement::Flow | Placement::Beside, None) => standing.push(figure),
+        }
+    }
+    let underlined = underlines::apply(&free, &loose);
     let free: Vec<&Glyph> = underlined.iter().collect();
 
     let mut contents: Vec<Content> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
-    for l in lines::column_lines(&free) {
-        // 頁首/頁尾的頁碼與重複文字在流式文件中沒有意義
-        if in_edge_zone(&l.bbox, page.height) {
-            let text = l.text();
-            if is_page_number(&text) || running.contains(&running_key(&text)) {
-                continue;
-            }
-        }
+    let mut lines = lines::column_lines(&free);
+    attach(&mut lines, &page.figures);
+    for l in lines {
         items.push(Item {
             bbox: l.bbox,
             kind: ItemKind::Text,
         });
         contents.push(Content::Line(l));
     }
-    for (grid, glyphs) in grids.iter().zip(in_table) {
+    let multi = columns::is_multi(&items);
+    for (grid, inside) in grids.iter().zip(parts) {
         items.push(Item {
             bbox: grid.bbox,
             kind: ItemKind::Other,
         });
-        contents.push(Content::Table(build_table(
-            grid,
-            &glyphs,
-            &page.fills,
-            body_size,
-        )));
+        contents.push(Content::Table(build_table(grid, &inside, page, body_size)));
     }
-    for (i, img) in page.images.iter().enumerate() {
+    for figure in standing {
+        // 多欄頁面改為單欄後座標不再對應，圖片依閱讀順序放入。
+        if figure.placement == Placement::Beside && !multi {
+            floats.push(figure.clone());
+            continue;
+        }
         items.push(Item {
-            bbox: img.bbox,
+            bbox: figure.bbox,
             kind: ItemKind::Other,
         });
-        contents.push(Content::Image(i));
+        contents.push(Content::Figure(figure.clone()));
+    }
+    for ruling in &page.rules {
+        items.push(Item {
+            bbox: ruling.bbox(),
+            kind: ItemKind::Other,
+        });
+        contents.push(Content::Rule(*ruling));
     }
 
-    let content = items
+    let mut content = items
         .iter()
         .map(|i| i.bbox)
         .reduce(|a, b| a.union(&b))
@@ -251,38 +295,28 @@ pub fn analyze_with<S: std::hash::BuildHasher>(
     // 單欄頁面以整體內容寬為欄寬，避免短段落被誤判為置中
     let single = order.iter().all(|o| o.1 == order[0].1) || group_box.len() <= 1;
 
+    // 橫跨多欄的標題以整個內容區為準。
+    let column = |group: usize| {
+        group_box
+            .get(&group)
+            .copied()
+            .filter(|area| area.width() <= 0.6 * content.width())
+            .unwrap_or(content)
+    };
+
     let mut contents: Vec<Option<Content>> = contents.into_iter().map(Some).collect();
     let mut blocks = Vec::new();
     let mut pending: Vec<Line> = Vec::new();
     let mut pending_group = usize::MAX;
-    let mut prev_bottom: Option<f32> = None;
 
-    let flush = |pending: &mut Vec<Line>,
-                 group: usize,
-                 blocks: &mut Vec<Block>,
-                 prev_bottom: &mut Option<f32>| {
-        let Some(last) = pending.last() else {
+    let flush = |pending: &mut Vec<Line>, group: usize, blocks: &mut Vec<Block>| {
+        if pending.is_empty() {
             return;
-        };
-        let col = if single {
-            content
-        } else {
-            group_box.get(&group).copied().unwrap_or(content)
-        };
-        let top = pending[0].bbox.y0;
-        let bottom = last.bbox.y1;
-        let grouped = fields::group(pending, fields::COLUMN_LEADING);
-        let mut ps = blocks::paragraphs(grouped.as_deref().unwrap_or(pending), col, body_size);
-        if let (Some(first), Some(b)) = (ps.first_mut(), *prev_bottom) {
-            // 換欄時（新內容在上一段之上）用一般段距
-            first.space_before = if top < b {
-                0.6 * first.size
-            } else {
-                (top - b - 0.25 * first.size).clamp(0.0, 72.0)
-            };
         }
+        let col = if single { content } else { column(group) };
+        let grouped = fields::group(pending, fields::COLUMN_LEADING);
+        let ps = blocks::paragraphs(grouped.as_deref().unwrap_or(pending), col, body_size);
         blocks.extend(ps.into_iter().map(Block::Paragraph));
-        *prev_bottom = Some(bottom);
         pending.clear();
     };
 
@@ -292,31 +326,58 @@ pub fn analyze_with<S: std::hash::BuildHasher>(
         };
         match next {
             Content::Line(l) => {
-                if group != pending_group {
-                    flush(&mut pending, pending_group, &mut blocks, &mut prev_bottom);
+                // 同一列右側的文字接在同一段，以定位點分開。
+                let same_row = pending.last().is_some_and(|last| {
+                    (last.baseline - l.baseline).abs() < 0.3 * last.size.max(l.size)
+                        && l.bbox.x0 > last.bbox.x1
+                });
+                if group != pending_group && !same_row {
+                    flush(&mut pending, pending_group, &mut blocks);
                     pending_group = group;
                 }
                 pending.push(l);
             }
             other => {
-                flush(&mut pending, pending_group, &mut blocks, &mut prev_bottom);
+                flush(&mut pending, pending_group, &mut blocks);
                 pending_group = usize::MAX;
-                prev_bottom = Some(items[i].bbox.y1);
                 blocks.push(match other {
                     Content::Table(t) => Block::Table(t),
-                    Content::Image(k) => Block::Image(page.images[k].clone()),
+                    Content::Figure(figure) => {
+                        let col = if single { content } else { column(group) };
+                        Block::Paragraph(picture(&figure, col))
+                    }
+                    Content::Rule(ruling) => Block::Separator(Separator {
+                        ruling,
+                        space_before: 0.,
+                    }),
                     Content::Line(_) => unreachable!(),
                 });
             }
         }
     }
-    flush(&mut pending, pending_group, &mut blocks, &mut prev_bottom);
+    flush(&mut pending, pending_group, &mut blocks);
 
+    if !single {
+        for block in &mut blocks {
+            single_column(block, content);
+        }
+    }
+    if let Some(top) = flow::top(&blocks) {
+        content.y0 = content.y0.min(top).max(0.);
+        let flow = if single {
+            flow::Flow::Single
+        } else {
+            flow::Flow::Columns
+        };
+        flow::arrange(&mut blocks, content.y0, flow);
+    }
     PageLayout {
         width: page.width,
         height: page.height,
         content,
         blocks,
+        floats,
+        ..PageLayout::default()
     }
 }
 
@@ -350,14 +411,88 @@ pub fn is_page_number(text: &str) -> bool {
     false
 }
 
+/// 位於表格範圍內的內容。
+#[derive(Default)]
+struct Inside<'a> {
+    glyphs: Vec<&'a Glyph>,
+    underlines: Vec<Ruling>,
+    figures: Vec<&'a Figure>,
+}
+
+/// 段落在頁面上的高度，供同一儲存格的文字與圖片排序。
+fn position(block: &Block) -> f32 {
+    match block {
+        Block::Paragraph(paragraph) => paragraph.baselines[0],
+        _ => 0.,
+    }
+}
+
+/// 儲存格內的段落，以及內容是否垂直置中。
+fn cell_content(
+    rect: Rect,
+    inside: &Inside<'_>,
+    page: &PageData,
+    body_size: f32,
+) -> (Vec<Paragraph>, bool) {
+    let glyphs: Vec<&Glyph> = inside
+        .glyphs
+        .iter()
+        .copied()
+        .filter(|g| rect.contains_point(g.bbox.cx(), g.bbox.cy()))
+        .collect();
+    let rulings: Vec<Ruling> = inside
+        .underlines
+        .iter()
+        .filter(|r| rect.contains_point(r.bbox().cx(), r.y0))
+        .copied()
+        .collect();
+    let glyphs = underlines::apply(&glyphs, &rulings);
+    let mut lines = lines::cell_lines(&glyphs.iter().collect::<Vec<_>>());
+    attach(&mut lines, &page.figures);
+    let pad = Rect::new(rect.x0 + 2.0, rect.y0, rect.x1 - 2.0, rect.y1);
+    let mut content: Vec<Block> = blocks::paragraphs(&lines, pad, body_size)
+        .into_iter()
+        .map(|mut p| {
+            p.heading = None;
+            p.list = None;
+            Block::Paragraph(p)
+        })
+        .collect();
+    for figure in &inside.figures {
+        if rect.contains_point(figure.bbox.cx(), figure.bbox.cy()) {
+            content.push(Block::Paragraph(picture(figure, pad)));
+        }
+    }
+    content.sort_by(|a, b| position(a).total_cmp(&position(b)));
+    // 文字明顯離開頂端且大致置中 → 垂直置中
+    let valign_center = match lines.iter().map(|l| l.bbox).reduce(|a, b| a.union(&b)) {
+        Some(tb) => tb.y0 - rect.y0 > 4.0 && (tb.cy() - rect.cy()).abs() < rect.height() * 0.15,
+        None => false,
+    };
+    let start = if valign_center {
+        flow::top(&content).unwrap_or(rect.y0)
+    } else {
+        rect.y0
+    };
+    flow::arrange(&mut content, start, flow::Flow::Single);
+    let paragraphs = content
+        .into_iter()
+        .filter_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
+        })
+        .collect();
+    (paragraphs, valign_center)
+}
+
 #[expect(
     clippy::needless_range_loop,
     reason = "列欄數值也代表同一表格的格位索引"
 )]
 fn build_table(
     grid: &tables::TableGrid,
-    glyphs: &[&Glyph],
-    fills: &[(Rect, [u8; 3])],
+    inside: &Inside<'_>,
+    page: &PageData,
     body_size: f32,
 ) -> Table {
     let mut rows: Vec<Row> = (0..grid.rows())
@@ -370,27 +505,15 @@ fn build_table(
     let mut placed: Vec<Vec<(usize, Cell)>> = vec![Vec::new(); grid.rows()];
     for gc in &grid.cells {
         let rect = gc.rect(grid);
-        let inside: Vec<&Glyph> = glyphs
-            .iter()
-            .copied()
-            .filter(|g| rect.contains_point(g.bbox.cx(), g.bbox.cy()))
-            .collect();
-        let lines = lines::cell_lines(&inside);
-        let pad = Rect::new(rect.x0 + 2.0, rect.y0, rect.x1 - 2.0, rect.y1);
-        let paragraphs = blocks::paragraphs(&lines, pad, body_size)
-            .into_iter()
-            .map(|mut p| {
-                p.heading = None;
-                p
-            })
-            .collect();
+        let (paragraphs, valign_center) = cell_content(rect, inside, page, body_size);
         let vmerge = if gc.row_span > 1 {
             VMerge::Restart
         } else {
             VMerge::None
         };
         // 網底：完整涵蓋儲存格的最小填色矩形
-        let shading = fills
+        let shading = page
+            .fills
             .iter()
             .filter(|(f, _)| {
                 f.x0 <= rect.x0 + 2.0
@@ -400,11 +523,8 @@ fn build_table(
             })
             .min_by(|a, b| a.0.area().total_cmp(&b.0.area()))
             .map(|f| f.1);
-        // 文字明顯離開頂端且大致置中 → 垂直置中
-        let valign_center = match lines.iter().map(|l| l.bbox).reduce(|a, b| a.union(&b)) {
-            Some(tb) => tb.y0 - rect.y0 > 4.0 && (tb.cy() - rect.cy()).abs() < rect.height() * 0.15,
-            None => false,
-        };
+        let borders = tables::borders(&page.rulings, grid, gc);
+        let last = gc.row + gc.row_span - 1;
         placed[gc.row].push((
             gc.col,
             Cell {
@@ -412,6 +532,10 @@ fn build_table(
                 vmerge,
                 shading,
                 valign_center,
+                borders: Borders {
+                    bottom: borders.bottom.filter(|_| last == gc.row),
+                    ..borders
+                },
                 paragraphs,
             },
         ));
@@ -421,6 +545,11 @@ fn build_table(
                 vmerge: VMerge::Continue,
                 shading,
                 valign_center,
+                borders: Borders {
+                    top: None,
+                    bottom: borders.bottom.filter(|_| last == r),
+                    ..borders
+                },
                 paragraphs: Vec::new(),
             };
             placed[r].push((gc.col, cont));
@@ -434,6 +563,7 @@ fn build_table(
         bbox: grid.bbox,
         col_widths: grid.xs.windows(2).map(|w| w[1] - w[0]).collect(),
         rows,
+        ..Table::default()
     }
 }
 
@@ -456,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn running_header_detected_and_removed() {
+    fn running_header_and_page_number_become_native() {
         let pages: Vec<PageData> = (1..=3)
             .map(|n| {
                 let mut p = PageData {
@@ -473,10 +603,17 @@ mod tests {
                 p
             })
             .collect();
-        let running = running_lines(&pages);
-        assert!(running.contains("AnnualReport####"));
-        let l = analyze_with(&pages[1], 10.0, &running);
-        assert_eq!(l.blocks.len(), 1);
+        let layouts = document(pages, 10.0);
+        for (index, layout) in layouts.iter().enumerate() {
+            assert_eq!(layout.blocks.len(), 1);
+            assert_eq!(layout.number, u32::try_from(index + 1).ok());
+            assert_eq!(layout.header[0].text(), "Annual Report 2026");
+            let kinds: Vec<_> = layout.footer[0].runs.iter().map(|r| &r.kind).collect();
+            assert_eq!(
+                kinds,
+                [&RunKind::Text, &RunKind::PageNumber, &RunKind::Text]
+            );
+        }
     }
 
     #[test]
@@ -499,7 +636,7 @@ mod tests {
         b.glyphs
             .extend(glyphs_at("New paragraph.", 50.0, 140.0, 10.0));
         let mut layouts = vec![analyze(&a, 10.0), analyze(&b, 10.0)];
-        merge_across_pages(&mut layouts);
+        flow::merge_across_pages(&mut layouts);
         let Block::Paragraph(p) = &layouts[0].blocks[0] else {
             panic!()
         };
@@ -594,7 +731,7 @@ mod tests {
             .map(|b| match b {
                 Block::Paragraph(_) => "p",
                 Block::Table(_) => "t",
-                Block::Image(_) => "i",
+                Block::Separator(_) => "s",
             })
             .collect();
         assert_eq!(kinds, vec!["p", "p", "t", "p"]);

@@ -81,6 +81,11 @@ pub fn reading_order(items: &[Item]) -> Vec<(usize, usize)> {
     out
 }
 
+/// 文字排成多欄。
+pub fn is_multi(items: &[Item]) -> bool {
+    !find_gutters(items).is_empty()
+}
+
 /// 回傳 gutter 的 x 範圍清單（由左到右）
 #[expect(clippy::as_conversions, reason = "沿用相容版面的小數與取樣換算")]
 #[expect(

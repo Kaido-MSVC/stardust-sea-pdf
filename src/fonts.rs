@@ -71,7 +71,12 @@ pub(crate) fn map_font(pdf_name: &str) -> (String, String) {
     let latin = match latin {
         Some(l) => l.to_string(),
         // 無法辨識（例如 Type3 或無名稱）就用預設
-        None if base.is_empty() || key.starts_with("unnamed") || key.starts_with("t3font") => {
+        None if base.is_empty()
+            || key.starts_with("unnamed")
+            || key.starts_with("t3font")
+            || key == "type3"
+            || key.starts_with("cidfont") =>
+        {
             DEFAULT_LATIN.to_string()
         }
         None => base.clone(),

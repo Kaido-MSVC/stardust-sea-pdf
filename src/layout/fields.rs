@@ -1,5 +1,6 @@
 //! 在既有欄區或單一儲存格內辨識交錯的短欄群。
-use super::{blocks::append_runs, lines::Line};
+use super::blocks::{append_runs, tab_after};
+use super::lines::Line;
 use crate::model::Run;
 
 // 超出短表單區塊的範圍時沿用原有段落規則。
@@ -75,6 +76,23 @@ fn band(lines: &[Line]) -> Option<Line> {
     if columns.len() < 2 || stacked == 0 || (stacked == 1 && !inset) {
         return None;
     }
+    // 三欄以上逐列對齊的是表格資料。
+    let tabular = columns.iter().any(|a| {
+        a.len() >= 3
+            && columns
+                .iter()
+                .filter(|b| {
+                    a.len() == b.len()
+                        && a.iter()
+                            .zip(b.iter())
+                            .all(|(a, b)| (a.baseline - b.baseline).abs() < 0.3 * a.size)
+                })
+                .count()
+                >= 3
+    });
+    if tabular {
+        return None;
+    }
     for c in &mut columns {
         // 下列較長的片段可能橫跨上列的兩個短格。保留左側起點順序，
         // 避免右側的獨立欄位插到左側值之前。
@@ -98,6 +116,7 @@ fn band(lines: &[Line]) -> Option<Line> {
     out.runs.clear();
     for l in lines {
         out.bbox = out.bbox.union(&l.bbox);
+        out.last = out.last.max(l.last);
     }
     let mut i = 0;
     while i < columns.len() {
@@ -144,9 +163,8 @@ fn continuation(a: &Line, b: &Line) -> bool {
 
 fn separate(runs: &mut Vec<Run>) {
     if let Some(last) = runs.last() {
-        let mut tab = last.clone();
-        tab.text.clear();
-        tab.tab = true;
+        // 多行併為一段，沒有單一的水平位置。
+        let tab = tab_after(last, None);
         runs.push(tab);
     }
 }

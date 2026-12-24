@@ -1,15 +1,25 @@
-//! 將 Scene 投影為 PDF 原始檢視或相容顯示檢視。
+//! 將 Scene 投影為 PDF 原始檢視或相容顯示檢視，並決定每個事件如何表達。
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 
 use stardust_sea_pdf_engine::content::{
-    Annotation, AnnotationKind, BlendMode, Event, FillRule as SceneFill, Path, PathSegment, Scene,
-    Text,
+    AnnotationKind, BlendMode, ClipShape, Event, FillRule as SceneFill, Group, Outline, Path,
+    PathSegment, Scene, Text,
 };
+use stardust_sea_pdf_engine::image::Placement;
 use stardust_sea_pdf_engine::{Error, Geometry, Mapping, Request, Result, Rotation};
 
 use crate::model::Rect;
 use crate::raw_page::{
-    FillRule, PathPoint, PathPointKind, RawGlyph, RawPage, RawPath, Rgba, SourceGroup, TextPaint,
+    FillRule, PathPoint, PathPointKind, PathRole, RawGlyph, RawLink, RawPage, RawPath, RawPicture,
+    RawPictureKind, Rgba, SourceGroup, TextPaint,
 };
+
+/// 低於此不透明度的內容視為看不見。
+const INVISIBLE: f64 = 0.02;
+/// 檢查遮蔽時採用的矩形數上限，由最後畫出的開始。
+const MAX_COVERS: usize = 256;
 
 struct Projection {
     geometry: Geometry,
@@ -46,6 +56,124 @@ impl Projection {
     }
 }
 
+/// 所在透明群組的累計狀態。
+#[derive(Clone, Copy)]
+struct Layer {
+    end: usize,
+    alpha: f64,
+    /// 內容與直接畫在頁面上相同。
+    plain: bool,
+}
+
+/// 以漸層、圖樣或圖片填滿字形的裁切。
+struct Inked {
+    /// 填色事件。
+    paints: Vec<usize>,
+    glyphs: Vec<usize>,
+}
+
+struct Walker<'a> {
+    scene: &'a Scene,
+    projection: Projection,
+    page: RawPage,
+    /// 由其他事件填色的字形與代表色。
+    colors: HashMap<usize, [f64; 3]>,
+    /// 已保留為文字的事件。
+    kept: Vec<bool>,
+    /// 完全不透明的矩形。
+    covers: Vec<(usize, Rect)>,
+    role: PathRole,
+}
+
+/// 將頁面內容、註解與表單欄位的繪製證據轉為版面輸入。
+///
+/// 原始檢視保留 PDF 軸向，相容檢視套用頁面旋轉。能取出的文字一律保留，
+/// 不能以文字與簡單路徑表達的內容列於 [`RawPage::pictures`]。
+///
+/// # Errors
+///
+/// 頁框無效、超過資源上限或事件結構不一致。
+pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
+    let (projection, page) = prepare(scene, view)?;
+    let inked = inked(scene);
+    let mut walker = Walker {
+        scene,
+        projection,
+        page,
+        colors: HashMap::new(),
+        kept: vec![false; scene.events.len()],
+        covers: Vec::new(),
+        role: PathRole::Content,
+    };
+    for found in inked.values() {
+        let color = walker.ink_color(found.paints.first().copied());
+        walker
+            .colors
+            .extend(found.glyphs.iter().map(|&glyph| (glyph, color)));
+    }
+    let end = scene
+        .annotations
+        .first()
+        .map_or(scene.events.len(), |first| first.events.start);
+    walker.walk(0..end)?;
+    for annotation in &scene.annotations {
+        walker.role = match annotation.kind {
+            AnnotationKind::Highlight => PathRole::Highlight,
+            AnnotationKind::Underline | AnnotationKind::StrikeOut => PathRole::Content,
+            _ => PathRole::Annotation,
+        };
+        walker.walk(annotation.events.clone())?;
+    }
+    Ok(walker.finish(inked.into_values()))
+}
+
+fn visible(chars: impl Iterator<Item = char>) -> usize {
+    chars.filter(|ch| !ch.is_whitespace()).count()
+}
+
+/// 依裁切編號列出以字形裁切的填色。
+fn inked(scene: &Scene) -> BTreeMap<usize, Inked> {
+    let mut found: BTreeMap<usize, Inked> = BTreeMap::new();
+    let mut hidden = 0;
+    for (index, event) in scene.events.iter().enumerate() {
+        if index < hidden {
+            continue;
+        }
+        let clip = match event {
+            Event::Hidden(end) => {
+                hidden = *end;
+                continue;
+            }
+            Event::Path(path) if !path.glyph_path => path.clip_id,
+            Event::Image(placement) => placement.clip_id,
+            Event::Shade(shade) => shade.clip_id,
+            Event::Tile(tile) => tile.clip_id,
+            _ => None,
+        };
+        let Some(clip) = clip else { continue };
+        if let Some(known) = found.get_mut(&clip) {
+            known.paints.push(index);
+            continue;
+        }
+        let glyphs = match scene.clips.get(clip).map(|node| &node.shape) {
+            Some(ClipShape::Text(text)) => text.glyph_events().to_vec(),
+            Some(ClipShape::Stroke(stroke)) => match stroke.outline {
+                Outline::Glyph(glyph) => vec![glyph],
+                Outline::Path(_) => continue,
+            },
+            _ => continue,
+        };
+        found.insert(
+            clip,
+            Inked {
+                paints: vec![index],
+                glyphs,
+            },
+        );
+    }
+    found
+}
+
 /// 建立頁面座標換算與空白頁。
 #[expect(
     clippy::many_single_char_names,
@@ -67,154 +195,426 @@ fn prepare(scene: &Scene, view: Request) -> Result<(Projection, RawPage)> {
         view,
         height,
     };
+    let mut links = Vec::new();
+    for link in &scene.links {
+        append(
+            &mut links,
+            RawLink {
+                bounds: projection.rect(link.rect)?,
+                uri: link.uri.clone(),
+            },
+        )?;
+    }
     let page = RawPage {
         width,
         height,
         glyphs: Vec::new(),
         paths: Vec::new(),
+        pictures: Vec::new(),
+        links,
         source_map: Vec::new(),
+        skip: vec![false; scene.events.len()],
+        hidden: 0,
+        unmapped: 0,
+        lost: 0,
     };
     Ok((projection, page))
 }
 
-/// 將頁面內容的繪製證據轉為版面輸入。原始檢視保留 PDF 軸向，相容檢視套用頁面旋轉。
-///
-/// 不含註解與表單欄位，見 [`annotations`]。
-///
-/// # Errors
-///
-/// 缺少字碼對照、度量或有效座標時停止。
-pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
-    let (projection, mut page) = prepare(scene, view)?;
-    let end = scene
-        .annotations
-        .first()
-        .map_or(scene.events.len(), |first| first.events.start);
-    let mut previous_text = None;
-    let mut visible = 0;
-    let events = scene.events.get(..end).ok_or(Error::Malformed)?;
-    for (index, event) in events.iter().enumerate() {
-        if index < visible {
-            continue;
-        }
-        match event {
-            // 不顯示的圖層，或只供圖樣與遮罩引用的內容。引用者本身另行檢查。
-            Event::Hidden(end) => visible = *end,
-            Event::Text(text) => {
-                if text.blend_mode != BlendMode::Normal
-                    || text.clip_id.is_some()
-                    || !(opaque(text.fill_alpha) && opaque(text.stroke_alpha))
-                {
-                    return Err(Error::Unsupported);
-                }
-                if previous_text.is_some_and(|previous| same_text_paint(previous, text)) {
-                    continue;
-                }
-                append_text(&projection, text, &mut page)?;
-                previous_text = Some(text);
-            }
-            // 內容緊接在後，且結果與沒有群組相同。
-            Event::Group(group) if group.direct => {}
-            Event::TextClip(_)
-            | Event::Image(_)
-            | Event::Shade(_)
-            | Event::Tile(_)
-            | Event::Group(_) => return Err(Error::Unsupported),
-            Event::Path(path) => {
-                previous_text = None;
-                if path.blend_mode != BlendMode::Normal
-                    || path.clip_id.is_some()
-                    || !(opaque(path.fill_alpha) && opaque(path.stroke_alpha))
-                {
-                    return Err(Error::Unsupported);
-                }
-                if path.glyph_path {
-                    continue;
-                }
-                if let Some(path) = project_path(&projection, path)? {
-                    append(&mut page.paths, path)?;
-                }
-            }
+impl Walker<'_> {
+    /// 代表填色的單一顏色。圖樣與圖片以黑色代表。
+    fn ink_color(&self, paint: Option<usize>) -> [f64; 3] {
+        match paint.and_then(|index| self.scene.events.get(index)) {
+            Some(Event::Shade(shade)) => shade.shading.color(0.5).unwrap_or_default(),
+            Some(Event::Path(path)) => path.fill.map(|(color, _)| color).unwrap_or_default(),
+            _ => [0.; 3],
         }
     }
-    Ok(page)
-}
 
-/// 把註解與表單欄位的文字加入 `page`，回傳有內容沒有納入的類型與數量。
-///
-/// 只納入文字。同時有文字與框線、底色的外觀，視為已納入。
-///
-/// # Errors
-///
-/// 超過資源上限時停止。單一註解無法投影時不影響其他註解。
-pub fn annotations(
-    scene: &Scene,
-    view: Request,
-    page: &mut RawPage,
-) -> Result<Vec<(AnnotationKind, usize)>> {
-    let (projection, _) = prepare(scene, view)?;
-    let mut omitted: Vec<(AnnotationKind, usize)> = Vec::new();
-    for annotation in &scene.annotations {
-        let (glyphs, sources) = (page.glyphs.len(), page.source_map.len());
-        let complete = match annotation_text(&projection, scene, annotation, page) {
-            Err(Error::Unsupported | Error::Malformed | Error::InvalidGeometry) => {
-                page.glyphs.truncate(glyphs);
-                page.source_map.truncate(sources);
-                false
+    fn walk(&mut self, range: Range<usize>) -> Result<()> {
+        let scene = self.scene;
+        let mut layers: Vec<Layer> = Vec::new();
+        let mut previous: Option<&Text> = None;
+        let mut next = range.start;
+        while next < range.end {
+            let index = next;
+            next += 1;
+            while layers.last().is_some_and(|layer| layer.end <= index) {
+                layers.pop();
             }
-            complete => complete?,
-        };
-        if complete {
-            continue;
+            let layer = layers.last().copied().unwrap_or(Layer {
+                end: range.end,
+                alpha: 1.,
+                plain: true,
+            });
+            match scene.events.get(index).ok_or(Error::Malformed)? {
+                // 不顯示的圖層，或只供圖樣與遮罩引用的內容。
+                Event::Hidden(end) => next = next.max(*end),
+                Event::TextClip(_) => {}
+                Event::Group(group) => append(&mut layers, enter(layer, group))?,
+                Event::Text(text) => {
+                    // Type 3 的字形內容由文字代表。
+                    next = next.saturating_add(text.glyph_events);
+                    if previous.is_some_and(|previous| same_text_paint(previous, text)) {
+                        self.keep(index, text);
+                    } else {
+                        self.text(index, text, layer)?;
+                    }
+                    previous = Some(text);
+                }
+                Event::Path(path) => {
+                    previous = None;
+                    self.path(index, path, layer)?;
+                }
+                Event::Image(placement) => self.image(index, placement, layer)?,
+                Event::Shade(shade) => {
+                    if shade.alpha * layer.alpha > INVISIBLE {
+                        self.drawing(index, None, shade.clip, shade.clip_id)?;
+                    }
+                }
+                Event::Tile(tile) => {
+                    if tile.alpha * layer.alpha > INVISIBLE {
+                        self.drawing(index, None, tile.clip, tile.clip_id)?;
+                    }
+                }
+            }
         }
-        if let Some((_, count)) = omitted
-            .iter_mut()
-            .find(|(kind, _)| *kind == annotation.kind)
-        {
-            *count += 1;
+        Ok(())
+    }
+
+    /// 標記為已由文字表達，不再畫入圖片。
+    fn keep(&mut self, index: usize, text: &Text) {
+        let end = index
+            .saturating_add(text.glyph_events)
+            .min(self.kept.len().saturating_sub(1));
+        self.kept[index..=end].fill(true);
+    }
+
+    fn text(&mut self, index: usize, text: &Text, layer: Layer) -> Result<()> {
+        let actual = text.cluster.mapping == Mapping::ActualText;
+        if actual && text.cluster.text.is_empty() {
+            self.keep(index, text);
+            return Ok(());
+        }
+        let ink = self.colors.get(&index).copied();
+        let alpha = layer.alpha
+            * if text.mode & 3 == 1 {
+                text.stroke_alpha
+            } else {
+                text.fill_alpha
+            };
+        let count = text.cluster.text.chars().count();
+        // 警告只計非空白字元。
+        let shown = if count == 0 {
+            1
         } else {
-            append(&mut omitted, (annotation.kind, 1))?;
+            visible(text.cluster.text.chars())
+        };
+        let painted = ink.is_some() || actual || !matches!(text.mode, 3 | 7);
+        if !painted || alpha <= INVISIBLE {
+            self.page.hidden += shown;
+            self.keep(index, text);
+            return Ok(());
         }
-    }
-    Ok(omitted)
-}
-
-/// 加入單一註解的文字。有內容無法以文字表達時回傳 `false`。
-fn annotation_text(
-    projection: &Projection,
-    scene: &Scene,
-    annotation: &Annotation,
-    page: &mut RawPage,
-) -> Result<bool> {
-    let before = page.glyphs.len();
-    let (mut drawing, mut picture) = (false, false);
-    let mut previous = None;
-    let mut next = annotation.events.start;
-    while next < annotation.events.end {
-        let event = scene.events.get(next).ok_or(Error::Malformed)?;
-        next += 1;
-        match event {
-            Event::Text(text) => {
-                if text.clip_id.is_some() {
-                    return Err(Error::Unsupported);
-                }
-                if !previous.is_some_and(|previous| same_text_paint(previous, text)) {
-                    append_text(projection, text, page)?;
-                }
-                previous = Some(text);
+        let bounds = self
+            .projection
+            .rect(text.bounds.unwrap_or_else(|| estimate(text)))?;
+        let clip = self.clip(text.clip, text.clip_id)?;
+        let Some(visible) = collect_bounds(bounds, clip) else {
+            self.page.hidden += shown;
+            return Ok(());
+        };
+        let outlined = text
+            .outline
+            .as_ref()
+            .map_or(text.char_proc && text.glyph_events > 0, |outline| {
+                !outline.segments().is_empty()
+            });
+        if text.cluster.mapping == Mapping::Unknown || (outlined && unreadable(text)) {
+            if outlined {
+                self.page.unmapped += 1;
+                let end = index.saturating_add(text.glyph_events).saturating_add(1);
+                return self.picture(index..end, visible, RawPictureKind::Glyph);
             }
-            Event::Path(path) => drawing |= !path.glyph_path,
-            Event::Image(_) | Event::Shade(_) | Event::Tile(_) => picture = true,
-            Event::Hidden(end) => next = next.max(*end),
-            _ => {}
+            if text.outline.is_none() && text.synthetic_blank.is_none() {
+                self.page.lost += 1;
+            }
+            return Ok(());
+        }
+        self.keep(index, text);
+        if count == 0 {
+            return Ok(());
+        }
+        let color = ink.unwrap_or(if text.mode & 3 == 1 {
+            text.stroke
+        } else {
+            text.fill
+        });
+        let shape = Shape {
+            bounds,
+            visible,
+            color: rgba(color, alpha),
+        };
+        append_text(&self.projection, index, text, &shape, &mut self.page)
+    }
+
+    fn path(&mut self, index: usize, path: &Path, layer: Layer) -> Result<()> {
+        let alphas = [path.fill_alpha, path.stroke_alpha].map(|alpha| alpha * layer.alpha);
+        let seen = (path.fill.is_some() && alphas[0] > INVISIBLE)
+            || (path.stroke.is_some() && alphas[1] > INVISIBLE);
+        if !seen {
+            return Ok(());
+        }
+        let clip = self.clip(path.clip, path.clip_id)?;
+        let native = path.blend_mode == BlendMode::Normal && path.clip_id.is_none() && layer.plain;
+        if !native && self.role != PathRole::Highlight {
+            let Some(raw) = project_path(&self.projection, index, path, alphas, clip)? else {
+                return Ok(());
+            };
+            let Some(bounds) = raw.bounds else {
+                return Ok(());
+            };
+            let bounds = widened(bounds, raw.line_width, raw.stroked);
+            return self.picture(index..index + 1, bounds, RawPictureKind::Drawing);
+        }
+        let Some(mut raw) = project_path(&self.projection, index, path, alphas, clip)? else {
+            return Ok(());
+        };
+        raw.role = self.role;
+        if let Some(bounds) = raw.bounds.filter(|_| {
+            native && alphas[0] >= 1. && path.fill.is_some() && rectangular(&raw.points)
+        }) {
+            append(&mut self.covers, (index, bounds))?;
+        }
+        append(&mut self.page.paths, raw)
+    }
+
+    fn image(&mut self, index: usize, placement: &Placement, layer: Layer) -> Result<()> {
+        if placement.alpha * layer.alpha <= INVISIBLE {
+            return Ok(());
+        }
+        let mut bounds: Option<Rect> = None;
+        for corner in placement.corners {
+            let (x, y) = self.projection.point(corner)?;
+            let point = Rect::new(x, y, x, y);
+            bounds = Some(bounds.map_or(point, |previous| previous.union(&point)));
+        }
+        let clip = self.clip(placement.clip, placement.clip_id)?;
+        let Some(bounds) = bounds.and_then(|bounds| collect_bounds(bounds, clip)) else {
+            return Ok(());
+        };
+        let native =
+            placement.blend_mode == BlendMode::Normal && placement.clip_id.is_none() && layer.plain;
+        let [a, b, c, d, ..] = placement.transform.0;
+        let straight = (b == 0. && c == 0.) || (a == 0. && d == 0.);
+        if native && straight && placement.asset.is_opaque() && placement.alpha >= 1. {
+            append(&mut self.covers, (index, bounds))?;
+        }
+        let kind = if native {
+            RawPictureKind::Bitmap
+        } else {
+            RawPictureKind::Drawing
+        };
+        self.picture(index..index + 1, bounds, kind)
+    }
+
+    fn drawing(
+        &mut self,
+        index: usize,
+        bounds: Option<Rect>,
+        clip: Option<[f64; 4]>,
+        clip_id: Option<usize>,
+    ) -> Result<()> {
+        let page = Rect::new(0., 0., self.page.width, self.page.height);
+        let clip = self.clip(clip, clip_id)?;
+        match collect_bounds(bounds.unwrap_or(page), clip) {
+            Some(bounds) => self.picture(index..index + 1, bounds, RawPictureKind::Drawing),
+            None => Ok(()),
         }
     }
-    Ok(!picture && (!drawing || page.glyphs.len() > before))
+
+    fn picture(&mut self, events: Range<usize>, bounds: Rect, kind: RawPictureKind) -> Result<()> {
+        append(
+            &mut self.page.pictures,
+            RawPicture {
+                events,
+                bounds,
+                kind,
+            },
+        )
+    }
+
+    /// 矩形裁切與其他裁切形狀外框的交集。
+    fn clip(&self, clip: Option<[f64; 4]>, clip_id: Option<usize>) -> Result<Option<Rect>> {
+        let mut output = clip.map(|rect| self.projection.rect(rect)).transpose()?;
+        let mut current = clip_id;
+        while let Some(node) = current.and_then(|id| self.scene.clips.get(id)) {
+            let segments = match &node.shape {
+                ClipShape::Path(path) => path.segments(),
+                _ => &[],
+            };
+            if let Some(bounds) = extent(segments) {
+                let bounds = self.projection.rect(bounds)?;
+                output = Some(match output {
+                    // 沒有交集時留下零面積的範圍。
+                    Some(known) => collect_bounds(known, Some(bounds))
+                        .unwrap_or(Rect::new(known.x0, known.y0, known.x0, known.y0)),
+                    None => bounds,
+                });
+            }
+            // 父索引一律指向較早的狀態，不會循環。
+            current = node.parent;
+        }
+        Ok(output)
+    }
+
+    /// 移除被遮住的文字，並決定不畫入圖片的事件。
+    fn finish(mut self, inked: impl Iterator<Item = Inked>) -> RawPage {
+        // 字形全部保留為文字時，填色也由文字表達。
+        for found in inked {
+            if found
+                .glyphs
+                .iter()
+                .all(|&glyph| self.kept.get(glyph).copied().unwrap_or(false))
+            {
+                for paint in found.paints {
+                    self.kept[paint] = true;
+                }
+            }
+        }
+        let kept = &self.kept;
+        self.page
+            .pictures
+            .retain(|picture| !kept[picture.events.start]);
+        self.page.paths.retain(|path| !kept[path.event]);
+        let covers: Vec<_> = self
+            .covers
+            .iter()
+            .rev()
+            .filter(|(event, _)| !kept[*event])
+            .take(MAX_COVERS)
+            .copied()
+            .collect();
+        let before = visible(self.page.glyphs.iter().map(|glyph| glyph.ch));
+        self.page.glyphs.retain(|glyph| {
+            let Some(bounds) = glyph.loose_bounds else {
+                return true;
+            };
+            let (dx, dy) = (bounds.width() * 0.1, bounds.height() * 0.1);
+            !covers.iter().any(|(event, cover)| {
+                *event > glyph.event
+                    && cover.x0 <= bounds.x0 + dx
+                    && cover.x1 >= bounds.x1 - dx
+                    && cover.y0 <= bounds.y0 + dy
+                    && cover.y1 >= bounds.y1 - dy
+            })
+        });
+        self.page.hidden += before - visible(self.page.glyphs.iter().map(|glyph| glyph.ch));
+        self.page.skip = self.kept;
+        self.page
+    }
 }
 
-#[expect(clippy::float_cmp, reason = "相容投影只交付完全不透明的事件")]
-fn opaque(alpha: f64) -> bool {
-    alpha == 1.
+fn enter(outer: Layer, group: &Group) -> Layer {
+    let same = group.direct
+        || (group.mask.is_none()
+            && group.clip_id.is_none()
+            && group.blend_mode == BlendMode::Normal
+            && !group.blended
+            && group.alpha >= 1.);
+    Layer {
+        end: group.end.min(outer.end),
+        alpha: outer.alpha * if group.direct { 1. } else { group.alpha },
+        plain: outer.plain && same,
+    }
+}
+
+/// 沒有度量時，以原點、字寬與字級估計的範圍。
+fn estimate(text: &Text) -> [f64; 4] {
+    let [x, y] = text.origin;
+    let (width, size) = (text.cluster.advance_pt.max(0.), text.font_size);
+    [x, y - 0.2 * size, x + width, y + 0.8 * size]
+}
+
+/// 有可見字形，但對照的文字無法顯示成相同內容。
+fn unreadable(text: &Text) -> bool {
+    let symbols = symbol_font(&text.font);
+    text.cluster.mapping != Mapping::ActualText
+        && text.cluster.text.chars().all(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '\u{fffd}'..='\u{ffff}')
+                || (matches!(ch, '\u{e000}'..='\u{f8ff}') && !(symbols && symbol(ch).is_some()))
+        })
+}
+
+/// 產生器自行編號的字型名稱，例如 `CIDFont+F1`。
+fn anonymous(name: &str) -> bool {
+    let name = name.strip_prefix("CIDFont+").unwrap_or(name);
+    name.strip_prefix(['F', 'T'])
+        .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn symbol_font(name: &[u8]) -> bool {
+    let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+    name.contains("wingdings") || name.contains("symbol")
+}
+
+/// 微軟符號字型常用項目符號的標準字元。
+fn symbol(ch: char) -> Option<char> {
+    Some(match ch {
+        '\u{f0b7}' => '•',
+        '\u{f0a7}' => '▪',
+        '\u{f0d8}' => '➢',
+        '\u{f0fc}' => '✓',
+        '\u{f06e}' => '■',
+        '\u{f075}' => '◆',
+        _ => return None,
+    })
+}
+
+fn extent(segments: &[PathSegment]) -> Option<[f64; 4]> {
+    let mut output: Option<[f64; 4]> = None;
+    let mut add = |[x, y]: [f64; 2]| {
+        output = Some(output.map_or([x, y, x, y], |[l, b, r, t]| {
+            [l.min(x), b.min(y), r.max(x), t.max(y)]
+        }));
+    };
+    for segment in segments {
+        match segment {
+            PathSegment::Move(point) | PathSegment::Line(point) => add(*point),
+            PathSegment::Cubic(points) => points.iter().copied().for_each(&mut add),
+            PathSegment::Close => {}
+        }
+    }
+    output
+}
+
+/// 只由水平與垂直邊圍成的單一矩形。
+fn rectangular(points: &[PathPoint]) -> bool {
+    matches!(points.len(), 4 | 5)
+        && points[1..].iter().all(|p| p.kind == PathPointKind::Line)
+        && points.windows(2).all(|pair| {
+            let (a, b) = (pair[0].point, pair[1].point);
+            (a.0 - b.0).abs() < 0.01 || (a.1 - b.1).abs() < 0.01
+        })
+        && (points.len() == 4 || points[0].point == points[4].point)
+        && (points[0].point.0 - points[2].point.0).abs() > 0.01
+        && (points[0].point.1 - points[2].point.1).abs() > 0.01
+}
+
+fn widened(bounds: Rect, width: f32, stroked: Option<bool>) -> Rect {
+    let pad = if stroked == Some(true) {
+        width / 2.
+    } else {
+        0.
+    };
+    Rect::new(
+        bounds.x0 - pad,
+        bounds.y0 - pad,
+        bounds.x1 + pad,
+        bounds.y1 + pad,
+    )
 }
 
 #[expect(clippy::float_cmp, reason = "僅略過幾何及繪製狀態精確相同的相鄰文字")]
@@ -258,43 +658,63 @@ fn collect_bounds(bounds: Rect, clip: Option<Rect>) -> Option<Rect> {
     (l <= r && b <= t).then(|| Rect::new(l, b, r, t))
 }
 
-fn append_text(proj: &Projection, text: &Text, page: &mut RawPage) -> Result<()> {
-    if (matches!(text.mode, 3 | 7) && text.cluster.mapping != Mapping::ActualText)
-        || (text.cluster.mapping == Mapping::ActualText && text.cluster.text.is_empty())
-    {
-        return Ok(());
+struct Shape {
+    bounds: Rect,
+    visible: Rect,
+    color: Rgba,
+}
+
+/// 基線方向在顯示畫面上的單位向量，Y 軸向上。
+fn direction(proj: &Projection, text: &Text) -> Result<(f32, f32)> {
+    let [a, b, ..] = text.transform.0;
+    let length = a.hypot(b);
+    if !(length > 0. && length.is_finite()) {
+        return Ok((1., 0.));
     }
-    if text.cluster.mapping == Mapping::Unknown {
-        return Err(Error::Unsupported);
-    }
-    let raw_bounds = text.bounds.ok_or(Error::Unsupported)?;
-    let bounds = proj.rect(raw_bounds)?;
-    let clip = text.clip.map(|r| proj.rect(r)).transpose()?;
-    let Some(visible) = collect_bounds(bounds, clip) else {
-        return Ok(());
-    };
+    let [x, y] = text.origin;
+    let start = proj.point([x, y])?;
+    // 取一個字身的長度，避免 f32 捨入影響方向。
+    let reach = text.font_size.max(1.);
+    let end = proj.point([x + a / length * reach, y + b / length * reach])?;
+    let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+    let length = dx.hypot(dy);
+    Ok(if length > 0. {
+        (dx / length, dy / length)
+    } else {
+        (1., 0.)
+    })
+}
+
+fn append_text(
+    proj: &Projection,
+    index: usize,
+    text: &Text,
+    shape: &Shape,
+    page: &mut RawPage,
+) -> Result<()> {
     let count = text.cluster.text.chars().count();
-    if count == 0 {
-        return Ok(());
-    }
     if page.glyphs.len() + count > 1_000_000 {
         return Err(Error::Limit);
     }
+    let bounds = shape.bounds;
     let origin = proj.point(text.origin)?;
-    let font_name = String::from_utf8_lossy(text.font.as_ref());
+    let mut font_name = String::from_utf8_lossy(text.font.as_ref());
+    if let Some(family) = text.family.as_deref().filter(|_| anonymous(&font_name)) {
+        font_name = family.into();
+    }
+    let symbols = symbol_font(&text.font);
     let size = coord(text.font_size * proj.geometry.unit)?;
     let source = text.cluster.source.ok_or(Error::Malformed)?;
-    let paint = match text.mode {
-        0 | 3 | 4 | 7 => TextPaint::Fill,
-        1 | 5 => TextPaint::Stroke,
-        2 | 6 => TextPaint::FillStroke,
-        _ => return Err(Error::Unsupported),
+    let paint = match text.mode & 3 {
+        1 => TextPaint::Stroke,
+        2 => TextPaint::FillStroke,
+        _ => TextPaint::Fill,
     };
-    let color = Some(rgba(if paint == TextPaint::Stroke {
-        text.stroke
-    } else {
-        text.fill
-    }));
+    let (dx, dy) = direction(proj, text)?;
+    // Y 軸向上，顯示畫面的順時針為負。
+    let angle = -dy.atan2(dx).to_degrees();
+    let level = angle.abs() < 1.;
+    let advance = coord(text.cluster.advance_pt * proj.geometry.unit)?;
     let first = page.glyphs.len();
     let base_count = text
         .cluster
@@ -304,32 +724,42 @@ fn append_text(proj: &Projection, text: &Text, page: &mut RawPage) -> Result<()>
         .count()
         .max(1);
     let divisor = f32::from(u16::try_from(base_count).map_err(|_| Error::Limit)?);
-    let step = bounds.width() / divisor;
-    let mut left = bounds.x0;
+    let step = if level { bounds.width() } else { advance } / divisor;
+    let mut offset = 0.;
     for ch in text.cluster.text.chars() {
-        let no_advance = combining(ch);
-        let right = if no_advance { left } else { left + step };
-        let cell = if count == 1 {
-            visible
+        let width = if combining(ch) { 0. } else { step };
+        let left = bounds.x0 + offset;
+        let cell = if count == 1 || !level {
+            shape.visible
         } else {
-            Rect::new(left, bounds.y0, right, bounds.y1)
+            Rect::new(left, bounds.y0, left + width, bounds.y1)
+        };
+        let origin = if count == 1 {
+            origin
+        } else if level {
+            (left, origin.1)
+        } else {
+            (origin.0 + dx * offset, origin.1 + dy * offset)
         };
         let glyph = RawGlyph {
             index: page.glyphs.len(),
-            ch,
+            event: index,
+            ch: symbol(ch).filter(|_| symbols).unwrap_or(ch),
             generated: Some(false),
             loose_bounds: Some(cell),
-            origin: Some((if count == 1 { origin.0 } else { left }, origin.1)),
+            origin: Some(origin),
+            angle,
+            advance: if count == 1 { advance } else { width },
             font_name: font_name.clone().into_owned(),
             font_size: size,
             font_weight: None,
-            bold_flag: false,
-            italic_flag: false,
+            bold_flag: text.style.bold,
+            italic_flag: text.style.italic,
             paint: Some(paint),
-            fill: color,
+            fill: Some(shape.color),
         };
         append(&mut page.glyphs, glyph)?;
-        left = right;
+        offset += width;
     }
     append(
         &mut page.source_map,
@@ -348,10 +778,15 @@ fn combining(ch: char) -> bool {
     matches!(ch,'\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
 }
 
-fn project_path(proj: &Projection, path: &Path) -> Result<Option<RawPath>> {
+fn project_path(
+    proj: &Projection,
+    index: usize,
+    path: &Path,
+    [fill_alpha, stroke_alpha]: [f64; 2],
+    clip: Option<Rect>,
+) -> Result<Option<RawPath>> {
     let mut points: Vec<PathPoint> = Vec::new();
     let mut bbox = None::<Rect>;
-    let clip = path.clip.map(|r| proj.rect(r)).transpose()?;
     let emit = |points: &mut Vec<PathPoint>, bbox: &mut Option<Rect>, kind, point| {
         let (x, y) = proj.point(point)?;
         let rect = Rect::new(x, y, x, y);
@@ -387,13 +822,18 @@ fn project_path(proj: &Projection, path: &Path) -> Result<Option<RawPath>> {
         SceneFill::NonZero => FillRule::NonZero,
         SceneFill::EvenOdd => FillRule::EvenOdd,
     });
+    let [a, b, c, d, ..] = path.stroke_ctm.0;
+    let scale = (a * d - b * c).abs().sqrt() * proj.geometry.unit;
     Ok(Some(RawPath {
+        event: index,
+        role: PathRole::Content,
         bounds: Some(bounds),
         points,
         stroked: Some(path.stroke.is_some()),
         fill_rule,
-        fill: path.fill.map(|(color, _)| rgba(color)),
-        stroke: path.stroke.map(rgba),
+        fill: path.fill.map(|(color, _)| rgba(color, fill_alpha)),
+        stroke: path.stroke.map(|color| rgba(color, stroke_alpha)),
+        line_width: coord(path.line_width * scale)?,
     }))
 }
 
@@ -416,8 +856,13 @@ fn coord(value: f64) -> Result<f32> {
     clippy::cast_sign_loss,
     reason = "色彩已限制至 0 至 255"
 )]
-fn rgba([r, g, b]: [f64; 3]) -> Rgba {
-    let rgb = [r, g, b].map(|channel| (channel.clamp(0., 1.) * 255.).round() as u8);
+/// 畫在白紙上的顏色。
+fn rgba(color: [f64; 3], alpha: f64) -> Rgba {
+    let alpha = alpha.clamp(0., 1.);
+    let rgb = color.map(|channel| {
+        let mixed = channel.clamp(0., 1.) * alpha + 1. - alpha;
+        (mixed * 255.).round() as u8
+    });
     [rgb[0], rgb[1], rgb[2], 255]
 }
 
@@ -444,8 +889,11 @@ mod tests {
         };
         let make_text = |source| Text {
             char_proc: false,
+            glyph_events: 0,
             stroke_style: stardust_sea_pdf_engine::content::TextStroke::default(),
             synthetic_blank: None,
+            style: stardust_sea_pdf_engine::content::FontStyle::default(),
+            family: None,
             blend_mode: stardust_sea_pdf_engine::content::BlendMode::Normal,
             outline: None,
             glyph_transform: Matrix([1., 0., 0., 1., 0., 0.]),
@@ -479,6 +927,7 @@ mod tests {
             substitutions: Vec::new(),
             annotations: Vec::new(),
             warnings: Vec::new(),
+            links: Vec::new(),
             events: vec![
                 Event::Text(make_text(source)),
                 Event::Text(make_text(Source { op: 8, ..source })),

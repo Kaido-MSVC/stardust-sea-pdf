@@ -1,6 +1,6 @@
 //! 把字元依基線聚合成行，並在大間距處切成「行片段」。
 
-use crate::model::{Glyph, Rect, Run};
+use crate::model::{Glyph, Rect, Run, RunKind};
 
 /// 一個行片段：同一基線、間距正常的一串字元
 #[derive(Debug, Clone)]
@@ -9,15 +9,29 @@ pub struct Line {
     pub baseline: f32,
     pub size: f32,
     pub runs: Vec<Run>,
+    /// 前幾個字元的左緣，供清單標記之後的文字對齊。
+    pub heads: Vec<f32>,
+    /// 第一個詞的寬度。
+    pub first_word: f32,
+    /// 最後一列的基線，只有合併多列的欄位才與 `baseline` 不同。
+    pub last: f32,
 }
+
+/// [`Line::heads`] 保留的字元數。
+const HEADS: usize = 8;
 
 impl Line {
     pub fn text(&self) -> String {
         self.runs
             .iter()
-            .map(|r| if r.tab { "\t" } else { r.text.as_str() })
+            .map(|r| if r.is_tab() { "\t" } else { r.text.as_str() })
             .collect()
     }
+
+    pub fn has_tab(&self) -> bool {
+        self.runs.iter().any(Run::is_tab)
+    }
+
     pub fn first_char(&self) -> Option<char> {
         self.runs.iter().find_map(|r| r.text.chars().next())
     }
@@ -34,6 +48,9 @@ pub fn is_cjk(c: char) -> bool {
         0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF |
         0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x2FA1F)
 }
+
+/// 上標與下標相對於鄰近文字的字級上限。
+const SCRIPT: f32 = 0.8;
 
 /// 切成不同片段的最小間距（以字級倍數計）
 const SEGMENT_GAP: f32 = 1.8;
@@ -91,6 +108,7 @@ fn segments(glyphs: &[&Glyph], region: Region) -> Vec<Line> {
         }
     }
 
+    let mut rows = attach_scripts(rows);
     for row in &mut rows {
         row.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
     }
@@ -106,6 +124,38 @@ fn segments(glyphs: &[&Glyph], region: Region) -> Vec<Line> {
         Region::Plain
     };
     split_rows(&rows, fallback)
+}
+
+/// 上標與下標是緊鄰大字右側的小字，併入大字所在的一行。
+fn attach_scripts(mut rows: Vec<Vec<&Glyph>>) -> Vec<Vec<&Glyph>> {
+    for index in 0..rows.len() {
+        let mut small = std::mem::take(&mut rows[index]);
+        small.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
+        let mut kept = Vec::with_capacity(small.len());
+        for word in small.chunk_by(|a, b| b.bbox.x0 - a.bbox.x1 < 0.3 * a.size) {
+            let first = word[0];
+            let near = |row: &Vec<&Glyph>| {
+                word.len() <= 6
+                    && row.iter().any(|g| {
+                        let gap = first.bbox.x0 - g.bbox.x1;
+                        first.size < SCRIPT * g.size
+                            && (-0.2 * g.size..=0.25 * g.size).contains(&gap)
+                            && (first.baseline - g.baseline).abs() < 0.6 * g.size
+                    })
+            };
+            let target = [index.checked_sub(1), Some(index + 1)]
+                .into_iter()
+                .flatten()
+                .find(|&other| rows.get(other).is_some_and(near));
+            match target {
+                Some(other) => rows[other].extend(word),
+                None => kept.extend(word),
+            }
+        }
+        rows[index].splice(0..0, kept);
+    }
+    rows.retain(|row| !row.is_empty());
+    rows
 }
 
 fn split_rows(rows: &[Vec<&Glyph>], region: Region) -> Vec<Line> {
@@ -158,28 +208,64 @@ fn repeated_gap(rows: &[Vec<&Glyph>], idx: usize, g: &Glyph) -> bool {
     })
 }
 
-fn same_style(r: &Run, g: &Glyph) -> bool {
-    r.font == g.font
-        && (r.size - g.size).abs() < 0.6
-        && r.bold == g.bold
-        && r.italic == g.italic
-        && r.underline == g.underline
-        && r.color == g.color
+/// 接上一個字元，樣式相同時併入最後一段文字。
+#[expect(clippy::fn_params_excessive_bools, reason = "只表示是否先補空白")]
+pub(super) fn append_glyph(runs: &mut Vec<Run>, g: &Glyph, raise: f32, space: bool) {
+    // 行內圖片先記錄編號，由版面分析換成圖片。
+    let (kind, text) = match g.figure {
+        Some(index) => (RunKind::Inline(index), String::new()),
+        None => (RunKind::Text, g.ch.to_string()),
+    };
+    let run = Run {
+        kind,
+        text,
+        font: g.font.clone(),
+        size: g.size,
+        bold: g.bold,
+        italic: g.italic,
+        underline: g.underline,
+        strike: g.strike,
+        raise,
+        color: g.color,
+        shade: g.shade,
+        link: g.link.clone(),
+    };
+    if space {
+        if let Some(last) = runs.last_mut().filter(|run| run.kind == RunKind::Text) {
+            last.text.push(' ');
+        }
+    }
+    match runs.last_mut() {
+        Some(last) if last.joins(&run) => last.text.push(g.ch),
+        _ => runs.push(run),
+    }
 }
 
-#[expect(clippy::as_conversions, reason = "沿用相容版面的小數與取樣換算")]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "取樣數量受相容頁面與字形上限約束，保留原版浮點度量"
-)]
 fn make_line(gs: &[&Glyph]) -> Line {
     let mut bbox = gs[0].bbox;
     let mut runs: Vec<Run> = Vec::new();
-    let mut size_sum = 0.0;
+    // 上標與下標不計入整行的基線與字級。
+    let main = gs
+        .iter()
+        .copied()
+        .reduce(|a, b| if b.size > a.size { b } else { a })
+        .unwrap_or(gs[0]);
+    let raise = |g: &Glyph| {
+        let distance = main.baseline - g.baseline;
+        let script = g.size < SCRIPT * main.size && distance.abs() > 0.12 * main.size;
+        if script { distance } else { 0. }
+    };
+    let (mut size_sum, mut baseline_sum, mut count) = (0., 0., 0.);
+    let mut first_word = 0.;
     let mut prev: Option<&Glyph> = None;
     for &g in gs {
         bbox = bbox.union(&g.bbox);
-        size_sum += g.size;
+        let raise = raise(g);
+        if raise == 0. {
+            size_sum += g.size;
+            baseline_sum += g.baseline;
+            count += 1.;
+        }
         // 依間距補空白；中日韓文字之間只有很大的間距才補
         let mut space = false;
         if let Some(p) = prev {
@@ -196,39 +282,24 @@ fn make_line(gs: &[&Glyph]) -> Line {
                         gap > 0.15 * size
                     });
         }
-        match runs.last_mut() {
-            Some(r) if same_style(r, g) => {
-                if space {
-                    r.text.push(' ');
-                }
-                r.text.push(g.ch);
-            }
-            _ => {
-                if space {
-                    if let Some(r) = runs.last_mut() {
-                        r.text.push(' ');
-                    }
-                }
-                runs.push(Run {
-                    text: g.ch.to_string(),
-                    font: g.font.clone(),
-                    size: g.size,
-                    bold: g.bold,
-                    italic: g.italic,
-                    underline: g.underline,
-                    color: g.color,
-                    tab: false,
-                });
-            }
+        if first_word == 0. && prev.is_some_and(|p| space || is_cjk(p.ch) || is_cjk(g.ch)) {
+            first_word = prev.map_or(0., |p| p.bbox.x1 - gs[0].bbox.x0);
         }
+        append_glyph(&mut runs, g, raise + g.raise, space);
         prev = Some(g);
     }
-    let baseline = gs.iter().map(|g| g.baseline).sum::<f32>() / gs.len() as f32;
+    let baseline = baseline_sum / count;
+    if first_word == 0. {
+        first_word = bbox.width();
+    }
     Line {
         bbox,
         baseline,
-        size: size_sum / gs.len() as f32,
+        size: size_sum / count,
         runs,
+        first_word,
+        last: baseline,
+        heads: gs.iter().take(HEADS).map(|g| g.bbox.x0).collect(),
     }
 }
 
@@ -252,11 +323,8 @@ pub(crate) mod tests {
                     baseline,
                     size,
                     font: "Test".into(),
-                    bold: false,
-                    italic: false,
-                    color: [0, 0, 0],
                     space_before: std::mem::take(&mut space),
-                    underline: false,
+                    ..Glyph::default()
                 });
             }
             cx += if ch == ' ' { size * 0.3 } else { w };

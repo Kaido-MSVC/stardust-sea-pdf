@@ -1,7 +1,7 @@
 //! 把同一欄（或同一儲存格）的行片段合併成段落，判斷對齊、縮排與標題。
 
 use super::lines::{Line, is_cjk};
-use crate::model::{Align, Paragraph, Rect, Run};
+use crate::model::{Align, ListItem, Marker, Paragraph, Rect, Run, RunKind};
 
 fn is_bullet_start(l: &Line) -> bool {
     let t = l.text();
@@ -20,6 +20,49 @@ fn is_bullet_start(l: &Line) -> bool {
     }
 }
 
+/// 行首的清單標記：項目符號，或阿拉伯數字與句點、括號、頓號。
+fn marker(line: &Line) -> Option<ListItem> {
+    let text = line.text();
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    let (marker, count) = if "•·●○◦▪■◆►➢✓".contains(first) {
+        (Marker::Bullet(first), 1)
+    } else {
+        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() || digits.len() > 4 || digits.starts_with('0') {
+            return None;
+        }
+        let suffix = text.chars().nth(digits.len())?;
+        if !matches!(suffix, '.' | ')' | '、') {
+            return None;
+        }
+        let value = digits.parse().ok()?;
+        (Marker::Number { value, suffix }, digits.len() + 1)
+    };
+    let mut rest = text.chars().skip(count);
+    let follow = rest.next()?;
+    let content = follow == ' ' || (!follow.is_ascii() && !follow.is_whitespace());
+    // 「1.5」與單獨的編號不是清單項目。
+    (content && rest.next().is_some()).then(|| ListItem {
+        list: 0,
+        marker,
+        chars: count,
+        text_x: line.heads.get(count).copied(),
+    })
+}
+
+/// 沿用樣式的定位點，`x` 為其後文字在頁面上的起點。
+pub(super) fn tab_after(run: &Run, x: Option<f32>) -> Run {
+    Run {
+        kind: RunKind::Tab(x),
+        text: String::new(),
+        shade: None,
+        link: None,
+        strike: false,
+        ..run.clone()
+    }
+}
+
 /// 同一基線、彼此分開的片段（例如「標籤 … 數值」）以 Tab 合為一行
 fn join_same_baseline(lines: &[Line]) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
@@ -28,9 +71,7 @@ fn join_same_baseline(lines: &[Line]) -> Vec<Line> {
             (p.baseline - l.baseline).abs() < 0.3 * p.size.max(l.size) && l.bbox.x0 > p.bbox.x1
         });
         if let Some(p) = previous {
-            if let Some(mut tab) = p.runs.last().cloned() {
-                tab.text.clear();
-                tab.tab = true;
+            if let Some(tab) = p.runs.last().map(|r| tab_after(r, Some(l.bbox.x0))) {
                 p.runs.push(tab);
                 p.runs.extend(l.runs.iter().cloned());
                 p.bbox = p.bbox.union(&l.bbox);
@@ -42,21 +83,10 @@ fn join_same_baseline(lines: &[Line]) -> Vec<Line> {
     out
 }
 
-fn same_style(a: &Run, b: &Run) -> bool {
-    !a.tab
-        && !b.tab
-        && a.font == b.font
-        && (a.size - b.size).abs() < 0.6
-        && a.bold == b.bold
-        && a.italic == b.italic
-        && a.underline == b.underline
-        && a.color == b.color
-}
-
 fn push_runs(dst: &mut Vec<Run>, src: &[Run]) {
     for r in src {
         match dst.last_mut() {
-            Some(last) if same_style(last, r) => last.text.push_str(&r.text),
+            Some(last) if last.joins(r) => last.text.push_str(&r.text),
             _ => dst.push(r.clone()),
         }
     }
@@ -77,7 +107,7 @@ pub fn append_runs(runs: &mut Vec<Run>, next: &[Run]) {
                 r.text.pop();
             }
         } else if !(is_cjk(p) || is_cjk(n)) {
-            if let Some(r) = runs.iter_mut().rev().find(|r| !r.tab) {
+            if let Some(r) = runs.iter_mut().rev().find(|r| r.kind == RunKind::Text) {
                 r.text.push(' ');
             }
         }
@@ -111,15 +141,23 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
                     && near_center(&l.bbox)
                     && p.bbox.x0 > col.x0 + 2.0 * size;
                 let prev_short = p.bbox.x1 < col.x1 - 2.5 * size;
+                let flushed = [&p.bbox, &l.bbox]
+                    .iter()
+                    .all(|r| (col.x1 - r.x1).abs() < 3. && r.x0 > col.x0 + 0.3 * col.width());
+                // 上一行放得下這一行的第一個詞，因此是另一段。
+                let spare = p.bbox.width() + 0.3 * size + l.first_word < 0.95 * col.width() - size;
                 // 比上一行更縮排 → 新段落的首行縮排
                 let indented = l.bbox.x0 > p.bbox.x0 + 1.2 * size && !centered;
                 (l.size - p.size).abs() > 0.2 * p.size
                     || gap > 1.75 * size
                     || gap < 0.0
                     || (prev_short && !centered)
+                    || ((centered || flushed) && spare)
                     || indented
                     || is_bullet_start(l)
-                    || l.runs.iter().any(|r| r.tab) != p.runs.iter().any(|r| r.tab)
+                    // 有定位點的一行是獨立的一列欄位。
+                    || l.has_tab()
+                    || p.has_tab()
             }
         };
         if new_para {
@@ -129,9 +167,23 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
         }
     }
 
+    // 與上下行左緣相同但寬度不同的一行是靠左，不是置中。
+    let flush_left: Vec<bool> = (0..groups.len())
+        .map(|index| {
+            let line = groups[index][0];
+            let neighbors = [index.checked_sub(1), Some(index + 1)];
+            neighbors.into_iter().flatten().any(|at| {
+                groups.get(at).is_some_and(|other| {
+                    let other = other[0];
+                    (other.bbox.x0 - line.bbox.x0).abs() < 1.
+                        && (other.bbox.x1 - line.bbox.x1).abs() > line.size
+                })
+            })
+        })
+        .collect();
     let mut out = Vec::new();
     let mut prev_bottom: Option<f32> = None;
-    for g in groups {
+    for (g, flush_left) in groups.into_iter().zip(flush_left) {
         let first = g[0];
         let size = g.iter().map(|l| l.size).sum::<f32>() / g.len() as f32;
         let left = if g.len() > 1 {
@@ -150,9 +202,12 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
             .iter()
             .all(|l| (l.bbox.cx() - col.cx()).abs() < 0.04 * width + 2.0)
             && first.bbox.x0 > col.x0 + 2.0 * size
-            && !cjk_indent;
-        let right_aligned =
-            g.iter().all(|l| (col.x1 - l.bbox.x1).abs() < 3.0) && left > col.x0 + 0.3 * width;
+            && !cjk_indent
+            && !flush_left
+            && !first.has_tab();
+        let right_aligned = !first.has_tab()
+            && g.iter().all(|l| (col.x1 - l.bbox.x1).abs() < 3.0)
+            && left > col.x0 + 0.3 * width;
         let justified = g.len() >= 2
             && g[..g.len() - 1]
                 .iter()
@@ -187,7 +242,7 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
         prev_bottom = g.last().map(|line| line.bbox.y1);
 
         let text_len: usize = runs.iter().map(|r| r.text.chars().count()).sum();
-        let all_bold = runs.iter().filter(|r| !r.tab).all(|r| r.bold);
+        let all_bold = runs.iter().filter(|r| !r.is_tab()).all(|r| r.bold);
         let ratio = if body_size > 0.0 {
             size / body_size
         } else {
@@ -205,17 +260,70 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
             None
         };
 
+        let list = marker(first).filter(|_| heading.is_none() && align != Align::Center);
         out.push(Paragraph {
+            line_height: leading(&g, &runs),
             runs,
             align,
             heading,
             indent_left,
             indent_first,
             space_before,
+            space_after: 0.,
             size,
+            list,
+            lines: g.iter().map(|line| rows(line, width)).sum(),
+            baselines: [first.baseline, g[g.len() - 1].last],
+            origin: col.x0,
+            right: col.x1,
         });
     }
     out
+}
+
+/// 一行所佔的列數。合併多列的欄位可能需要換行。
+fn rows(line: &Line, width: f32) -> usize {
+    let height = 1.2 * line.size;
+    let mut count = 1;
+    let mut at = line.baseline + 0.8 * height;
+    // 短欄位接在一起後的寬度，中日韓以外的文字約為半形。
+    let mut natural = line
+        .runs
+        .iter()
+        .map(|run| {
+            let ems = run
+                .text
+                .chars()
+                .map(|c| if is_cjk(c) { 1. } else { 0.55 })
+                .sum::<f32>();
+            run.size * if run.is_tab() { 1.2 } else { ems }
+        })
+        .sum::<f32>()
+        - width;
+    while at < line.last && natural > 0. && count < 8 {
+        natural -= width;
+        at += height;
+        count += 1;
+    }
+    count
+}
+
+/// 依 PDF 行距決定的固定行高。含圖片時由內容決定。
+fn leading(lines: &[&Line], runs: &[Run]) -> Option<f32> {
+    if runs.iter().any(|r| matches!(r.kind, RunKind::Figure(_))) {
+        return None;
+    }
+    let size = runs.iter().map(|r| r.size).fold(0., f32::max);
+    if !(size > 0. && size.is_finite()) {
+        return None;
+    }
+    let mut gaps: Vec<f32> = lines
+        .windows(2)
+        .map(|pair| pair[1].baseline - pair[0].baseline)
+        .collect();
+    gaps.sort_by(f32::total_cmp);
+    let gap = gaps.get(gaps.len() / 2).copied().unwrap_or(1.2 * size);
+    Some(gap.clamp(size, 3. * size))
 }
 
 #[cfg(test)]

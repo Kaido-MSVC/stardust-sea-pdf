@@ -15,15 +15,15 @@ use stardust_sea_pdf::jpg::Quality;
 use stardust_sea_pdf::pages::{self, PageReport};
 use stardust_sea_pdf::{Result, convert, output};
 use stardust_sea_pdf_engine::candidate::Dpi;
-use stardust_sea_pdf_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::document::{PdfDocument, ReadError};
 use stardust_sea_pdf_engine::{InstalledFonts, Limits, MAX_INPUT_BYTES};
 
-const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑>\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑>\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts]（逐頁輸出 JPG，預設 144 DPI、品質 90。--system-fonts 以已安裝的同名字型繪製未嵌入的字型）";
+const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑>\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts]\n      stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts]（--dpi 為圖形轉成圖片的解析度，預設 200）\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts]（逐頁輸出 JPG，預設 144 DPI、品質 90。--system-fonts 以已安裝的同名字型繪製未嵌入的字型）";
 
 /// 輸出資料夾之後的參數。
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
-    dpi: Dpi,
+    dpi: Option<Dpi>,
     quality: Option<Quality>,
     system_fonts: bool,
 }
@@ -56,7 +56,7 @@ fn options(rest: &[OsString]) -> Option<Options> {
         }
     }
     Some(Options {
-        dpi: dpi.unwrap_or_default(),
+        dpi,
         quality,
         system_fonts,
     })
@@ -112,13 +112,45 @@ fn finish(result: Result<Vec<PageReport>>) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// 產生 DOCX，並列出沒有納入的內容。
-fn convert(input: &[u8], target: &Path, cancel: &AtomicBool) -> Result<()> {
-    let document = convert::prepare(input, cancel, |_| {})?;
-    output::commit_docx(target, &document.pages, document.body_size, cancel)?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Docx,
+    Odt,
+}
+
+/// 產生文件，並列出以圖片表達或沒有納入的內容。
+fn convert(
+    input: &[u8],
+    target: &Path,
+    format: Format,
+    options: &convert::Options,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let document = convert::prepare(input, options, cancel, |_| {})?;
+    match format {
+        Format::Docx => output::commit_docx(target, &document, cancel)?,
+        Format::Odt => output::commit_odt(target, &document, cancel)?,
+    }
     for warning in &document.warnings {
         println!("第 {} 頁警告：{warning}", warning.page);
     }
+    Ok(())
+}
+
+/// 檢查結構與每頁內容串流能否解讀。
+fn inspect(input: &[u8], cancel: &AtomicBool) -> std::result::Result<(), ReadError> {
+    let mut document = PdfDocument::open(input, Limits::default(), cancel)?;
+    let count = document.pages().len();
+    for index in 0..count {
+        document.visit_page_contents(index, |_| {})?;
+    }
+    let structure = document.structure();
+    let [major, minor] = structure.version;
+    println!(
+        "PDF {major}.{minor}，startxref 位移 {}",
+        structure.startxref
+    );
+    println!("頁數 {count}");
     Ok(())
 }
 
@@ -131,10 +163,14 @@ fn main() -> ExitCode {
     let rest: Vec<_> = args.collect();
     let render = command == "--render-candidate" && output.is_some();
     let export = command == "--jpg" && output.is_some();
+    let format = match command.to_str().filter(|_| output.is_some()) {
+        Some("--convert") => Some(Format::Docx),
+        Some("--odt") => Some(Format::Odt),
+        _ => None,
+    };
     let options = options(&rest);
     if !((command == "--inspect" && output.is_none())
-        || (command == "--convert" && output.is_some() && rest.is_empty())
-        || (render && options.as_ref().is_some_and(|o| o.quality.is_none()))
+        || ((render || format.is_some()) && options.as_ref().is_some_and(|o| o.quality.is_none()))
         || (export && options.is_some()))
     {
         eprintln!("{USAGE}");
@@ -156,13 +192,17 @@ fn main() -> ExitCode {
     let cancel = AtomicBool::new(false);
     if let Some(output) = output {
         let folder = Path::new(&output);
-        if let Some(options) = options.filter(|_| render || export) {
+        let Some(options) = options else {
+            return ExitCode::from(2);
+        };
+        let installed_fonts = options
+            .system_fonts
+            .then(|| Arc::new(InstalledFonts::system()));
+        let Some(format) = format else {
             let options = pages::Options {
-                dpi: options.dpi,
+                dpi: options.dpi.unwrap_or_default(),
                 quality: options.quality.unwrap_or_default(),
-                installed_fonts: options
-                    .system_fonts
-                    .then(|| Arc::new(InstalledFonts::system())),
+                installed_fonts,
             };
             let mut out = io::stdout().lock();
             // 沒有人讀取結果時停止處理。
@@ -186,8 +226,14 @@ fn main() -> ExitCode {
                 );
             }
             return finish(result);
-        }
-        return match convert(&input, Path::new(&output), &cancel) {
+        };
+        let options = convert::Options {
+            picture_dpi: options
+                .dpi
+                .unwrap_or(convert::Options::default().picture_dpi),
+            installed_fonts,
+        };
+        return match convert(&input, folder, format, &options, &cancel) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");
@@ -195,24 +241,8 @@ fn main() -> ExitCode {
             }
         };
     }
-    match PdfDocument::open(&input, Limits::default(), &cancel) {
-        Ok(mut document) => {
-            let count = document.pages().len();
-            for index in 0..count {
-                if let Err(error) = document.visit_page_contents(index, |_| {}) {
-                    eprintln!("{error}");
-                    return ExitCode::FAILURE;
-                }
-            }
-            let structure = document.structure();
-            let [major, minor] = structure.version;
-            println!(
-                "PDF {major}.{minor}，startxref 位移 {}",
-                structure.startxref
-            );
-            println!("頁數 {count}");
-            ExitCode::SUCCESS
-        }
+    match inspect(&input, &cancel) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE
@@ -228,12 +258,12 @@ mod tests {
     fn options_accept_only_listed_values() {
         let parse = |rest: &[&str]| {
             let rest: Vec<_> = rest.iter().map(OsString::from).collect();
-            options(&rest).map(|o| (o.dpi, o.quality))
+            options(&rest).map(|o| (o.dpi.unwrap_or_default(), o.quality))
         };
         let quality = |value| Quality::new(value);
         let system_fonts = |rest: &[&str]| {
             let rest: Vec<_> = rest.iter().map(OsString::from).collect();
-            options(&rest).map(|o| (o.dpi, o.system_fonts))
+            options(&rest).map(|o| (o.dpi.unwrap_or_default(), o.system_fonts))
         };
         assert_eq!(system_fonts(&[]), Some((Dpi::D144, false)));
         for rest in [

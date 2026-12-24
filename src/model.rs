@@ -1,4 +1,6 @@
-//! 與 `PDFium` 無關的頁面資料模型。座標單位為 pt，原點在頁面左上角，y 向下。
+//! 頁面資料與版面模型。座標單位為 pt，原點在頁面左上角，y 向下。
+
+use std::sync::Arc;
 
 /// 左上角與右下角座標組成的矩形。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -67,10 +69,24 @@ impl Rect {
             && self.y0 - pad <= o.y1
             && o.y0 - pad <= self.y1
     }
+
+    /// 四邊向外擴張。
+    #[must_use]
+    pub fn expand(&self, pad: f32) -> Rect {
+        Rect::new(self.x0 - pad, self.y0 - pad, self.x1 + pad, self.y1 + pad)
+    }
+
+    /// 完整包含另一個矩形（含 `pad` 容差）。
+    pub fn contains(&self, o: &Rect, pad: f32) -> bool {
+        self.x0 - pad <= o.x0
+            && self.y0 - pad <= o.y0
+            && self.x1 + pad >= o.x1
+            && self.y1 + pad >= o.y1
+    }
 }
 
 /// 一個字元及其位置與樣式。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "粗斜體、底線及空白為彼此獨立的呈現屬性"
@@ -88,15 +104,65 @@ pub struct Glyph {
     pub space_before: bool,
     /// 字元下方有底線（填空欄位的底線以加底線的全形空白表示）
     pub underline: bool,
+    pub strike: bool,
+    /// 文字底色。
+    pub shade: Option<[u8; 3]>,
+    /// 外部連結。
+    pub link: Option<Arc<str>>,
+    /// 行內圖片下緣高於基線的距離。
+    pub raise: f32,
+    /// 行內圖片，指向 [`PageData::figures`]。
+    pub figure: Option<usize>,
 }
 
-/// 以 PNG 保存的圖片。
+/// 圖片的檔案格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureFormat {
+    Png,
+    Jpeg,
+}
+
+/// 文件內的圖片檔。相同內容只有一份。
 #[derive(Debug, Clone)]
-pub struct ImageItem {
+pub struct Picture {
+    pub format: PictureFormat,
+    pub data: Vec<u8>,
+}
+
+/// 圖上的一行可編輯文字。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Label {
+    /// 旋轉前的範圍，以中心為軸旋轉。
     pub bbox: Rect,
-    pub png: Vec<u8>,
-    pub px_w: u32,
-    pub px_h: u32,
+    /// 順時針角度。
+    pub angle: f32,
+    pub runs: Vec<Run>,
+}
+
+/// 圖片與文字的相對關係。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Placement {
+    /// 自成一段。
+    #[default]
+    Flow,
+    /// 排在文字行內。
+    Inline,
+    /// 固定在頁面座標，文字繞過。
+    Beside,
+    /// 固定在頁面座標，位於文字後方。
+    Behind,
+    /// 固定在頁面座標，位於文字前方。
+    Front,
+}
+
+/// 圖片與圖上的文字。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Figure {
+    pub bbox: Rect,
+    /// [`Prepared::pictures`](crate::convert::Prepared::pictures) 的索引。只有文字時為 `None`。
+    pub picture: Option<usize>,
+    pub labels: Vec<Label>,
+    pub placement: Placement,
 }
 
 /// 水平或垂直的線段（表格框線候選）
@@ -106,6 +172,24 @@ pub struct Ruling {
     pub y0: f32,
     pub x1: f32,
     pub y1: f32,
+    pub line: Line,
+}
+
+/// 線條的粗細與顏色。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Line {
+    /// 寬度（pt）。
+    pub width: f32,
+    pub color: [u8; 3],
+}
+
+impl Default for Line {
+    fn default() -> Self {
+        Self {
+            width: 0.5,
+            color: [0; 3],
+        }
+    }
 }
 
 impl Ruling {
@@ -116,6 +200,7 @@ impl Ruling {
             y0: y,
             x1: xa.max(xb),
             y1: y,
+            line: Line::default(),
         }
     }
 
@@ -126,21 +211,25 @@ impl Ruling {
             y0: ya.min(yb),
             x1: x,
             y1: ya.max(yb),
+            line: Line::default(),
         }
+    }
+
+    /// 指定粗細與顏色。
+    #[must_use]
+    pub fn styled(self, line: Line) -> Self {
+        Self { line, ..self }
     }
 
     /// 水平延伸是否大於垂直延伸。
     pub fn is_horizontal(&self) -> bool {
         (self.y1 - self.y0).abs() < (self.x1 - self.x0).abs()
     }
-}
 
-/// 非框線的向量圖形（用於偵測圖表等需點陣化的區域）
-#[derive(Debug, Clone, Copy)]
-pub struct VectorShape {
-    pub bbox: Rect,
-    /// 只由水平/垂直邊組成的填色矩形（長條圖、網底等）
-    pub rect_only: bool,
+    /// 涵蓋的範圍，不含線寬。
+    pub fn bbox(&self) -> Rect {
+        Rect::new(self.x0, self.y0, self.x1, self.y1)
+    }
 }
 
 /// 版面分析前的頁面內容。
@@ -149,43 +238,115 @@ pub struct PageData {
     pub width: f32,
     pub height: f32,
     pub glyphs: Vec<Glyph>,
-    pub images: Vec<ImageItem>,
+    /// 表格框線。
     pub rulings: Vec<Ruling>,
+    /// 文字底線與填空欄。
+    pub underlines: Vec<Ruling>,
+    /// 段落之間的水平分隔線。
+    pub rules: Vec<Ruling>,
     /// 非白色的填色矩形（表格網底）
     pub fills: Vec<(Rect, [u8; 3])>,
+    pub figures: Vec<Figure>,
 }
 
 // ---- 版面分析結果 ----
 
 /// 段落對齊方式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Align {
+    #[default]
     Left,
     Center,
     Right,
     Justify,
 }
 
+/// [`Run`] 代表的內容。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum RunKind {
+    #[default]
+    Text,
+    /// 定位點。有值時為下一段文字在頁面上的起點（pt）。
+    Tab(Option<f32>),
+    /// 目前頁碼。`text` 為第一頁的值。
+    PageNumber,
+    /// 尚未取出的行內圖片，指向 [`PageData::figures`]。只在分析期間存在。
+    Inline(usize),
+    Figure(Box<Figure>),
+}
+
 /// 樣式相同的一段文字。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "粗斜體、底線及空白為彼此獨立的呈現屬性"
+    reason = "粗斜體、底線及刪除線為彼此獨立的呈現屬性"
 )]
 pub struct Run {
+    pub kind: RunKind,
+    /// 定位點與圖片為空字串。
     pub text: String,
     pub font: String,
     pub size: f32,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub strike: bool,
+    /// 基線高於整行的距離，上標為正。
+    pub raise: f32,
     pub color: [u8; 3],
-    /// 此 Run 代表一個 Tab（text 為空）
-    pub tab: bool,
+    pub shade: Option<[u8; 3]>,
+    /// 外部連結，只含 http、https 與 mailto。
+    pub link: Option<Arc<str>>,
+}
+
+impl Run {
+    /// 此 Run 代表一個定位點。
+    pub fn is_tab(&self) -> bool {
+        matches!(self.kind, RunKind::Tab(_))
+    }
+
+    /// 樣式與種類相同，文字可以合併。
+    pub fn joins(&self, other: &Run) -> bool {
+        self.kind == RunKind::Text
+            && other.kind == RunKind::Text
+            && self.font == other.font
+            && (self.size - other.size).abs() < 0.6
+            && self.bold == other.bold
+            && self.italic == other.italic
+            && self.underline == other.underline
+            && self.strike == other.strike
+            && (self.raise - other.raise).abs() < 0.3
+            && self.color == other.color
+            && self.shade == other.shade
+            && self.link == other.link
+    }
+}
+
+/// 清單項目的標記。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Marker {
+    Bullet(char),
+    /// 阿拉伯數字與其後的符號，例如 `1.`。
+    Number {
+        value: u32,
+        suffix: char,
+    },
+}
+
+/// 清單項目。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ListItem {
+    /// 文件內的清單編號，由 0 起算。相同者為同一清單。
+    pub list: usize,
+    pub marker: Marker,
+    /// 標記的字元數。
+    pub(crate) chars: usize,
+    /// 標記之後的文字在頁面上的 x 座標。
+    pub(crate) text_x: Option<f32>,
 }
 
 /// 一個段落。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Paragraph {
     pub runs: Vec<Run>,
     pub align: Align,
@@ -197,67 +358,119 @@ pub struct Paragraph {
     pub indent_first: f32,
     /// 段前距（pt）
     pub space_before: f32,
+    /// 段後距（pt）
+    pub space_after: f32,
+    /// 固定行高（pt）。`None` 時依內容決定。
+    pub line_height: Option<f32>,
     /// 主要字級（pt）
     pub size: f32,
+    /// 清單項目的標記，不包含在 `runs` 內。
+    pub list: Option<ListItem>,
+    /// PDF 中的行數、首行基線與末行基線。
+    pub lines: usize,
+    pub baselines: [f32; 2],
+    /// 所在欄或儲存格的左右邊界在頁面上的 x 座標。
+    pub origin: f32,
+    pub right: f32,
 }
 
 impl Paragraph {
-    /// 串接所有文字，定位點以 `\t` 表示。
+    /// 串接所有文字，定位點以 `\t` 表示，不含清單標記與圖片。
     pub fn text(&self) -> String {
         self.runs
             .iter()
-            .map(|r| if r.tab { "\t" } else { r.text.as_str() })
+            .map(|r| if r.is_tab() { "\t" } else { r.text.as_str() })
             .collect()
+    }
+
+    /// 沒有文字、定位點與圖片。
+    pub fn is_blank(&self) -> bool {
+        self.runs
+            .iter()
+            .all(|r| r.kind == RunKind::Text && r.text.trim().is_empty())
     }
 }
 
 /// 表格儲存格的垂直合併狀態。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VMerge {
+    #[default]
     None,
     Restart,
     Continue,
 }
 
+/// 儲存格四邊的框線。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Borders {
+    pub top: Option<Line>,
+    pub right: Option<Line>,
+    pub bottom: Option<Line>,
+    pub left: Option<Line>,
+}
+
 /// 表格儲存格。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cell {
     pub col_span: usize,
     pub vmerge: VMerge,
     pub shading: Option<[u8; 3]>,
     pub valign_center: bool,
+    pub borders: Borders,
     pub paragraphs: Vec<Paragraph>,
 }
 
 /// 表格列。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Row {
     pub height: f32,
     pub cells: Vec<Cell>,
 }
 
 /// 表格。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Table {
     pub bbox: Rect,
     pub col_widths: Vec<f32>,
     pub rows: Vec<Row>,
+    /// 跨頁時重複的標題列數。
+    pub header_rows: usize,
+    /// 與前一個區塊的距離（pt），前方為段落時已計入該段落。
+    pub space_before: f32,
+}
+
+/// 段落之間的水平分隔線。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Separator {
+    pub ruling: Ruling,
+    pub space_before: f32,
 }
 
 /// 頁面上的一個區塊。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     Paragraph(Paragraph),
     Table(Table),
-    Image(ImageItem),
+    Separator(Separator),
 }
 
-/// 一頁分析後的版面，可寫成 DOCX。
-#[derive(Debug, Clone)]
+/// 一頁分析後的版面。
+#[derive(Debug, Clone, Default)]
 pub struct PageLayout {
     pub width: f32,
     pub height: f32,
     /// 內容區域（用於推算頁邊界）
     pub content: Rect,
     pub blocks: Vec<Block>,
+    /// 固定在頁面座標的圖片與文字，依繪製順序排列。
+    pub floats: Vec<Figure>,
+    /// 開頭接續上一頁的段落或表格，前面不分頁。
+    pub continues: bool,
+    pub header: Vec<Paragraph>,
+    pub footer: Vec<Paragraph>,
+    /// 頁首底端與頁尾頂端的 y 座標。
+    pub header_bottom: f32,
+    pub footer_top: f32,
+    /// 頁尾或頁首的頁碼。
+    pub number: Option<u32>,
 }

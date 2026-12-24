@@ -1,4 +1,4 @@
-//! 純 Rust 的 PDF 轉換函式庫：逐頁輸出 JPG，或轉成可編輯的 DOCX。
+//! 純 Rust 的 PDF 轉換函式庫：逐頁輸出 JPG，或轉成可編輯的 DOCX 與 ODT。
 //!
 //! 早期版本，介面仍可能變動。支援範圍與限制見專案的 README。
 //!
@@ -34,7 +34,7 @@
 //! # }
 //! ```
 //!
-//! 轉成 DOCX：
+//! 轉成 DOCX 與 ODT，版面只分析一次：
 //!
 //! ```
 //! use std::sync::atomic::AtomicBool;
@@ -46,8 +46,12 @@
 //! # std::fs::create_dir_all(&folder)?;
 //! # let target = folder.join("out.docx");
 //! let cancel = AtomicBool::new(false);
-//! let document = convert::prepare(pdf, &cancel, |_| {})?;
-//! output::commit_docx(&target, &document.pages, document.body_size, &cancel)?;
+//! let document = convert::prepare(pdf, &convert::Options::default(), &cancel, |_| {})?;
+//! for warning in &document.warnings {
+//!     eprintln!("第 {} 頁：{warning}", warning.page);
+//! }
+//! output::commit_docx(&target, &document, &cancel)?;
+//! output::commit_odt(&target.with_extension("odt"), &document, &cancel)?;
 //! assert!(target.is_file());
 //! # std::fs::remove_dir_all(&folder)?;
 //! # Ok(())
@@ -62,6 +66,7 @@ pub mod jpg;
 pub mod model;
 pub mod output;
 pub mod pages;
+mod pictures;
 mod png;
 #[cfg(test)]
 mod testing;

@@ -1,28 +1,66 @@
-//! 以相容模式分析整份文件。
+//! 分析整份文件，產生 DOCX 與 ODT 共用的版面。
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use stardust_sea_pdf_engine::content::{self, AnnotationKind};
+use stardust_sea_pdf_engine::candidate::Dpi;
+use stardust_sea_pdf_engine::content::{self, Scene};
 use stardust_sea_pdf_engine::document::PdfDocument;
-use stardust_sea_pdf_engine::{Limits, Request};
+use stardust_sea_pdf_engine::{self as engine, InstalledFonts, Limits, Request};
 
 use crate::error::{Error, Progress, Result};
-use crate::model::PageLayout;
+use crate::layout::figures::Region;
+use crate::model::{Figure, PageData, PageLayout, Picture, Placement, Rect};
+use crate::pictures::{Refusal, Source, Store};
+use crate::raw_page::RawPage;
 use crate::{extract, layout};
 
-/// 一份文件的版面。
+/// 無法對照文字的字形達到此數量，且多於可取出的文字時，整頁改為圖片。
+const MIN_UNREADABLE: usize = 20;
+
+/// 轉換的選項。
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// 圖形轉為圖片時的解析度。獨立的點陣圖保留原本的像素。
+    pub picture_dpi: Dpi,
+    /// 圖形內未嵌入的字型，以同名的已安裝字型繪製。預設不使用。
+    pub installed_fonts: Option<Arc<InstalledFonts>>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            picture_dpi: Dpi::D200,
+            installed_fonts: None,
+        }
+    }
+}
+
+/// 一份文件的版面，可寫成 DOCX 與 ODT。
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Prepared {
     pub pages: Vec<PageLayout>,
     /// 文件主要字級。
     pub body_size: f32,
-    /// 沒有納入的註解與表單欄位，依頁碼排列。
+    /// 版面引用的圖片，相同內容只有一份。
+    pub pictures: Vec<Picture>,
+    /// 以圖片表達或沒有納入的內容，依頁碼排列。
     pub warnings: Vec<Warning>,
 }
 
-/// 一頁內沒有完整納入的內容。
+impl Prepared {
+    /// 整頁改為圖片的頁碼，由 1 起算。
+    pub fn picture_pages(&self) -> impl Iterator<Item = usize> + '_ {
+        self.warnings
+            .iter()
+            .filter(|warning| warning.cause == WarningCause::PageAsPicture)
+            .map(|warning| warning.page)
+    }
+}
+
+/// 一頁內沒有以可編輯內容表達的部分。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Warning {
@@ -31,28 +69,45 @@ pub struct Warning {
     pub cause: WarningCause,
 }
 
-/// 內容沒有完整納入的原因。
+/// 內容沒有以可編輯內容表達的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WarningCause {
     /// 註解或表單欄位的外觀缺少、過時或無法解譯。
     Appearance(content::Warning),
-    /// 內容無法以文字表達，例如圖形。
-    NotText { kind: AnnotationKind, count: usize },
+    /// 圖形已轉成圖片，放在原本的位置。獨立的點陣圖不計入。
+    Redrawn { count: usize },
+    /// 沒有 Unicode 對照的字形已轉成圖片。
+    GlyphsAsPicture { count: usize },
+    /// 整頁改為圖片，沒有可編輯的文字。
+    PageAsPicture,
+    /// 圖形含有無法繪製的內容，沒有納入。
+    NotDrawn { count: usize },
+    /// 頁面上看不見的文字，沒有納入。
+    HiddenText { count: usize },
+    /// 沒有 Unicode 對照也沒有字形的文字，沒有納入。
+    MissingText { count: usize },
 }
 
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.cause {
             WarningCause::Appearance(warning) => warning.fmt(f),
-            WarningCause::NotText { kind, count } => {
-                write!(f, "{count} 個{kind}的內容無法以文字表達，未納入 DOCX")
+            WarningCause::Redrawn { count } => write!(f, "{count} 處圖形以圖片表達"),
+            WarningCause::GlyphsAsPicture { count } => {
+                write!(f, "{count} 個字形沒有對應的文字，以圖片表達")
+            }
+            WarningCause::PageAsPicture => f.write_str("無法重建為可編輯內容，整頁以圖片表達"),
+            WarningCause::NotDrawn { count } => write!(f, "{count} 處圖形無法繪製，未納入"),
+            WarningCause::HiddenText { count } => write!(f, "{count} 個看不見的文字未納入"),
+            WarningCause::MissingText { count } => {
+                write!(f, "{count} 個字元缺少文字對照與字形，未納入")
             }
         }
     }
 }
 
-/// 產生相容頁面版面與文件主要字級。註解與表單欄位只納入文字。
+/// 分析整份文件。文字、表格與線條盡量保留為可編輯內容，其餘轉成圖片並列出警告。
 ///
 /// 每讀取一頁呼叫一次 `on_progress`。`cancel` 可由其他執行緒設定。
 ///
@@ -60,37 +115,35 @@ impl fmt::Display for Warning {
 ///
 /// # Errors
 ///
-/// 視覺內容無法可靠投影、解析失敗、超限或取消。
+/// 解析失敗、頁面無法讀取、超過資源上限或取消。
 pub fn prepare(
     bytes: &[u8],
+    options: &Options,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Prepared> {
     let mut pdf = PdfDocument::open(bytes, Limits::default(), cancel)?;
+    if let Some(fonts) = &options.installed_fonts {
+        pdf.use_installed_fonts(Arc::clone(fonts));
+    }
     let mut pages = Vec::new();
     let mut warnings = Vec::new();
+    let mut store = Store::default();
     let mut count = 0_usize;
     let total = pdf.pages().len();
     pages
         .try_reserve_exact(total)
         .map_err(|_| Error::limit("無法配置頁面空間"))?;
     for page in 1..=total {
-        let error = |code| Error::projection(code, page);
         let scene = pdf.read_scene(page - 1)?;
-        let mut raw = extract::rust::project(&scene, Request::Compatibility).map_err(error)?;
-        let omitted =
-            extract::rust::annotations(&scene, Request::Compatibility, &mut raw).map_err(error)?;
-        let appearances = scene.warnings.iter().cloned().map(WarningCause::Appearance);
-        let omitted = omitted
-            .into_iter()
-            .map(|(kind, count)| WarningCause::NotText { kind, count });
-        warnings.extend(
-            appearances
-                .chain(omitted)
-                .map(|cause| Warning { page, cause }),
-        );
-        drop(scene);
-        let data = extract::compatibility::project(raw).map_err(error)?;
+        let source = Source {
+            pdf: &pdf,
+            input: bytes,
+            scene: &scene,
+            dpi: f64::from(options.picture_dpi.value()),
+        };
+        let (data, causes) = read_page(&source, page, &mut store)?;
+        warnings.extend(causes.into_iter().map(|cause| Warning { page, cause }));
         count = count
             .checked_add(data.glyphs.len())
             .filter(|&count| count <= 1_000_000)
@@ -98,24 +151,145 @@ pub fn prepare(
         pages.push(data);
         on_progress(Progress::new(page, total));
     }
-    let body_size = layout::body_size(&pages);
-    let running = layout::running_lines(&pages);
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(pages.len())
-        .map_err(|_| Error::limit("無法配置版面空間"))?;
-    for page in pages {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
-        result.push(layout::analyze_with(&page, body_size, &running));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
     }
-    layout::merge_across_pages(&mut result);
+    let body_size = layout::body_size(&pages);
+    let pages = layout::document(pages, body_size);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
     Ok(Prepared {
-        pages: result,
+        pages,
         body_size,
+        pictures: store.finish(),
         warnings,
     })
+}
+
+fn refused(refusal: &Refusal) -> Option<Error> {
+    match refusal {
+        Refusal::Cancelled => Some(Error::Cancelled),
+        Refusal::Full => Some(Error::limit("文件的圖片超出總量上限")),
+        Refusal::Unsupported => None,
+    }
+}
+
+/// 讀取一頁並產生圖片。
+fn read_page(
+    source: &Source<'_, '_>,
+    page: usize,
+    store: &mut Store,
+) -> Result<(PageData, Vec<WarningCause>)> {
+    let mut causes: Vec<_> = source
+        .scene
+        .warnings
+        .iter()
+        .cloned()
+        .map(WarningCause::Appearance)
+        .collect();
+    let raw = match extract::rust::project(source.scene, Request::Compatibility) {
+        Ok(raw) if readable(&raw) => raw,
+        Err(code @ (engine::Error::Cancelled | engine::Error::Limit)) => {
+            return Err(Error::projection(code, page));
+        }
+        outcome => {
+            if let Some(data) = whole_page(source, store)? {
+                causes.push(WarningCause::PageAsPicture);
+                return Ok((data, causes));
+            }
+            outcome.map_err(|code| Error::projection(code, page))?
+        }
+    };
+    let (hidden, unmapped, lost) = (raw.hidden, raw.unmapped, raw.lost);
+    let (mut data, regions) = extract::compatibility::project(raw);
+    let (mut redrawn, mut missing) = (0, 0);
+    for region in regions {
+        let glyphs = region.glyphs;
+        match source.region(&region, store) {
+            Ok((picture, bbox, drawn)) => {
+                redrawn += usize::from(drawn && !glyphs);
+                data.figures.push(figure(region, bbox, Some(picture)));
+            }
+            Err(refusal) => {
+                if let Some(error) = refused(&refusal) {
+                    return Err(error);
+                }
+                missing += 1;
+                if !region.labels.is_empty() {
+                    // 圖形無法繪製時仍保留其中的文字。
+                    let bounds = region.bounds;
+                    data.figures.push(figure(region, bounds, None));
+                }
+            }
+        }
+    }
+    causes.extend(
+        [
+            (redrawn, WarningCause::Redrawn { count: redrawn }),
+            (unmapped, WarningCause::GlyphsAsPicture { count: unmapped }),
+            (missing, WarningCause::NotDrawn { count: missing }),
+            (hidden, WarningCause::HiddenText { count: hidden }),
+            (lost, WarningCause::MissingText { count: lost }),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(_, cause)| cause),
+    );
+    Ok((data, causes))
+}
+
+fn figure(region: Region, bbox: Rect, picture: Option<usize>) -> Figure {
+    Figure {
+        bbox,
+        picture,
+        labels: region.labels,
+        placement: region.placement,
+    }
+}
+
+/// 可取出的文字不少於無法對照的字形。
+fn readable(raw: &RawPage) -> bool {
+    let unreadable = raw.unmapped + raw.lost;
+    unreadable < MIN_UNREADABLE || unreadable <= raw.glyphs.len()
+}
+
+/// 整頁轉成圖片。無法繪製時為 `None`。
+fn whole_page(source: &Source<'_, '_>, store: &mut Store) -> Result<Option<PageData>> {
+    let Some([width, height]) = page_size(source.scene) else {
+        return Ok(None);
+    };
+    match source.page(Rect::new(0., 0., width, height), store) {
+        Ok((picture, bbox)) => Ok(Some(PageData {
+            width,
+            height,
+            figures: vec![Figure {
+                bbox,
+                picture: Some(picture),
+                labels: Vec::new(),
+                placement: Placement::Behind,
+            }],
+            ..PageData::default()
+        })),
+        Err(refusal) => refused(&refusal).map_or(Ok(None), Err),
+    }
+}
+
+/// 套用旋轉後的頁面尺寸（pt）。
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "先驗證尺寸為有限的正數"
+)]
+fn page_size(scene: &Scene) -> Option<[f32; 2]> {
+    let geometry = scene.geometry;
+    let [left, bottom, right, top] = geometry.visible;
+    let [x0, y0] = geometry.display([left, bottom]).ok()?;
+    let [x1, y1] = geometry.display([right, top]).ok()?;
+    let size = [(x1 - x0).abs(), (y1 - y0).abs()];
+    size.iter()
+        .all(|side| (1. ..=1e6).contains(side))
+        .then(|| size.map(|side| side as f32))
 }
 
 #[cfg(test)]
@@ -137,7 +311,7 @@ mod tests {
             .collect()
     }
 
-    /// 表單文字納入 DOCX，只有圖形、裁切不明與沒有外觀的註解列為警告。
+    /// 註解與表單的文字保留，圖形轉成圖片，沒有外觀的欄位列為警告。
     #[test]
     fn form_text_is_included_and_the_rest_is_reported() {
         const FONT: &str = "/Resources << /Font << /F 5 0 R >> >>";
@@ -180,8 +354,9 @@ mod tests {
             form(&format!("0 0 m 50 20 l 100 0 l h W n {text} (Clip) Tj ET")),
             form(&format!("1 0 0 rg {text} (Memo) Tj ET")),
         ]);
-        let document = prepare(&pdf, &AtomicBool::new(false), |_| {}).expect("版面");
-        assert_eq!(words(&document.pages), "PageNameMemo");
+        let document =
+            prepare(&pdf, &Options::default(), &AtomicBool::new(false), |_| {}).expect("版面");
+        assert_eq!(words(&document.pages), "PageNameClipMemo");
         let texts = document.warnings.iter().map(|warning| {
             assert_eq!(warning.page, 1);
             warning.to_string()
@@ -190,8 +365,7 @@ mod tests {
             texts.collect::<Vec<_>>(),
             [
                 "1 個文字欄位有可見內容但檔案沒有提供外觀，未畫出",
-                "1 個螢光筆（Highlight）的內容無法以文字表達，未納入 DOCX",
-                "1 個印章（Stamp）的內容無法以文字表達，未納入 DOCX",
+                "2 處圖形以圖片表達",
             ]
         );
     }
@@ -217,7 +391,10 @@ mod tests {
         ]);
         let mut seen = Vec::new();
         let cancel = AtomicBool::new(false);
-        let document = prepare(&pdf, &cancel, |progress| seen.push(progress)).expect("版面");
+        let document = prepare(&pdf, &Options::default(), &cancel, |progress| {
+            seen.push(progress);
+        })
+        .expect("版面");
         assert_eq!(words(&document.pages), "PageShown");
         assert_eq!(document.warnings, []);
         assert_eq!(seen, [Progress::new(1, 1)]);
@@ -246,12 +423,10 @@ mod tests {
         assert_eq!(scene.events.len(), 3);
         let raw = extract::rust::project(&scene, Request::Compatibility).expect("相容投影");
         assert_eq!(raw.glyphs.len(), 3);
-        let Prepared {
-            pages, body_size, ..
-        } = prepare(pdf, &cancel, |_| {}).expect("產品相容入口");
-        assert_eq!(words(&pages), "漢漢漢");
-        let docx = crate::writer::write_docx(&pages, body_size, Vec::new(), &cancel)
-            .expect("垂直文字輸出 DOCX");
+        let document = prepare(pdf, &Options::default(), &cancel, |_| {}).expect("產品相容入口");
+        assert_eq!(words(&document.pages), "漢漢漢");
+        let docx =
+            crate::writer::docx::write(&document, Vec::new(), &cancel).expect("垂直文字輸出 DOCX");
         assert!(docx.starts_with(b"PK\x03\x04"));
     }
 }

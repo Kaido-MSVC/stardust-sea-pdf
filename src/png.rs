@@ -12,6 +12,8 @@ pub(crate) struct Encoder {
     stride: usize,
     rows: u32,
     data: ZlibEncoder<Vec<u8>>,
+    /// 選擇逐列濾鏡時的前一列，`None` 表示一律不使用濾鏡。
+    previous: Option<Vec<u8>>,
 }
 
 impl Encoder {
@@ -19,15 +21,31 @@ impl Encoder {
     ///
     /// 寬或高為零或超出 PNG 的整數範圍。
     pub(crate) fn new(size: [usize; 2]) -> io::Result<Self> {
+        Self::with(size, Compression::fast(), false)
+    }
+
+    /// 逐列選擇濾鏡，檔案較小但較慢，供嵌入文件使用。
+    ///
+    /// # Errors
+    ///
+    /// 與 [`Self::new`] 相同。
+    pub(crate) fn compact(size: [usize; 2]) -> io::Result<Self> {
+        Self::with(size, Compression::default(), true)
+    }
+
+    #[expect(clippy::fn_params_excessive_bools, reason = "只由上方兩個函式呼叫")]
+    fn with(size: [usize; 2], level: Compression, filtered: bool) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "圖片尺寸無效");
         let [width, height] = size.map(|v| i32::try_from(v).ok().filter(|v| *v > 0));
         let width = width.ok_or_else(invalid)?.unsigned_abs();
         let height = height.ok_or_else(invalid)?.unsigned_abs();
+        let stride = size[0].checked_mul(4).ok_or_else(invalid)?;
         Ok(Self {
             size: [width, height],
-            stride: size[0].checked_mul(4).ok_or_else(invalid)?,
+            stride,
             rows: 0,
-            data: ZlibEncoder::new(Vec::new(), Compression::fast()),
+            data: ZlibEncoder::new(Vec::new(), level),
+            previous: filtered.then(|| vec![0; stride]),
         })
     }
 
@@ -44,6 +62,12 @@ impl Encoder {
             ));
         }
         self.rows += 1;
+        if let Some(previous) = &mut self.previous {
+            let (kind, filtered) = best_filter(row, previous);
+            previous.copy_from_slice(row);
+            self.data.write_all(&[kind])?;
+            return self.data.write_all(&filtered);
+        }
         // 每列以濾鏡 0 開頭。
         self.data.write_all(&[0])?;
         self.data.write_all(row)
@@ -70,6 +94,49 @@ impl Encoder {
         chunk(&mut out, *b"sRGB", &[0])?;
         chunk(&mut out, *b"IDAT", &data)?;
         chunk(&mut out, *b"IEND", &[])
+    }
+}
+
+/// 差值絕對值總和最小的濾鏡：無、左、上、Paeth。
+fn best_filter(row: &[u8], previous: &[u8]) -> (u8, Vec<u8>) {
+    let mut best: Option<(u64, u8, Vec<u8>)> = None;
+    for kind in [0, 1, 2, 4] {
+        let filtered: Vec<u8> = row
+            .iter()
+            .enumerate()
+            .map(|(index, &value)| {
+                let left = index.checked_sub(4).map_or(0, |i| row[i]);
+                let up = previous[index];
+                let corner = index.checked_sub(4).map_or(0, |i| previous[i]);
+                value.wrapping_sub(match kind {
+                    1 => left,
+                    2 => up,
+                    4 => paeth(left, up, corner),
+                    _ => 0,
+                })
+            })
+            .collect();
+        let cost = filtered
+            .iter()
+            .map(|&value| u64::from(value.min(value.wrapping_neg())))
+            .sum();
+        if best.as_ref().is_none_or(|(known, ..)| cost < *known) {
+            best = Some((cost, kind, filtered));
+        }
+    }
+    best.map_or_else(|| (0, row.to_vec()), |(_, kind, filtered)| (kind, filtered))
+}
+
+fn paeth(left: u8, up: u8, corner: u8) -> u8 {
+    let [a, b, c] = [left, up, corner].map(i16::from);
+    let estimate = a + b - c;
+    let distance = [a, b, c].map(|value| (estimate - value).abs());
+    if distance[0] <= distance[1] && distance[0] <= distance[2] {
+        left
+    } else if distance[1] <= distance[2] {
+        up
+    } else {
+        corner
     }
 }
 
@@ -126,6 +193,37 @@ mod tests {
             .expect("解壓");
         assert_eq!(raw[1..13], pixels[..12]);
         assert_eq!(raw[14..], pixels[12..]);
+
+        let mut compact = Encoder::compact([3, 2]).expect("尺寸");
+        compact.row(&pixels[..12]).expect("第一列");
+        compact.row(&pixels[12..]).expect("第二列");
+        let mut file = Vec::new();
+        compact.finish(&mut file).expect("寫出");
+        let start = file
+            .windows(4)
+            .position(|part| part == b"IDAT")
+            .expect("資料")
+            + 4;
+        let mut raw = Vec::new();
+        flate2::read::ZlibDecoder::new(&file[start..])
+            .read_to_end(&mut raw)
+            .expect("解壓");
+        let mut previous = [0; 12];
+        for (row, expected) in raw.chunks_exact(13).zip(pixels.chunks_exact(12)) {
+            let mut output = [0; 12];
+            for index in 0..12_usize {
+                let left = index.checked_sub(4).map_or(0, |i| output[i]);
+                let corner = index.checked_sub(4).map_or(0, |i| previous[i]);
+                output[index] = row[index + 1].wrapping_add(match row[0] {
+                    1 => left,
+                    2 => previous[index],
+                    4 => paeth(left, previous[index], corner),
+                    _ => 0,
+                });
+            }
+            assert_eq!(output, expected);
+            previous = output;
+        }
 
         let short = Encoder::new([1, 1]).expect("尺寸");
         assert!(short.finish(Vec::new()).is_err());
