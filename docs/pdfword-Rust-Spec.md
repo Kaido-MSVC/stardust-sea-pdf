@@ -57,6 +57,8 @@
 
 **入口選擇**　預設 DOCX 使用 Compatibility → compatibility::project → layout → writer。結構 DOCX 與 ODT 使用 Original → analyzer → native::eligible → native。版面證據不足時沿用 convert.rs 的相容決策。不得重新開檔或重置硬限制以取得成功。若需重播，沿用同一文件預算。保留現有批次取消和 output::commit 的單次提交。
 
+> 結構 DOCX 與 ODT 的入口已由 [ADR-023 §1](adr/ADR-023.md) 取代：兩種格式共用同一次版面分析。
+
 **2026-12-15 P2 正式決策**　依 [ADR-001](adr/ADR-001.md)，在根套件補齊目前缺少的應用模組。參考版只作唯讀移植來源。全工作區 Rust 2024、MSRV 1.85.0。核心維持獨立，輸出格式、字型替換、版面及檔案提交歸根套件。適用範圍與驗證依 [複審報告](history/P2-ARCHITECTURE.md)。
 
 ## 03　PDF 解析能力與里程碑

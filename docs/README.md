@@ -29,6 +29,7 @@
 - [ADR-020](adr/ADR-020.md)：JPG 輸出
 - [ADR-021](adr/ADR-021.md)：真實 PDF 相容性
 - [ADR-022](adr/ADR-022.md)：註解、已安裝字型、錯誤型別與圖層
+- [ADR-023](adr/ADR-023.md)：結構 DOCX 與 ODT、降級規則與上限
 
 ## 歷史報告
 

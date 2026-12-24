@@ -1,20 +1,19 @@
 # Stardust Sea PDF
 
-Stardust Sea PDF is a pure-Rust library and command-line tool that renders PDF pages to JPG and converts simple PDFs to editable DOCX files.
+Stardust Sea PDF is a pure-Rust library and command-line tool that renders PDF pages to JPG and converts PDFs to editable DOCX and ODT files.
 It has its own parser and renderer, uses no native PDF library, and forbids `unsafe` code in its own crates.
 This is an early version for personal use: APIs may change, and unsupported features are reported as errors instead of being guessed.
 
 ## 現況
 
 - 用途：供其他 Rust 專案引用的函式庫，另附命令列程式。
-- 早期版本（0.2.0），介面仍可能變動。沒有發佈到 crates.io。
+- 早期版本（0.3.0），介面仍可能變動。沒有發佈到 crates.io。
 - JPG：可處理多數含文字、向量圖與圖片的 PDF，未支援的項目見下方清單。
 - 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。沒有外觀而畫不出來的欄位會列為警告。
-- DOCX：適合以文字、線條與表格為主的 PDF，也納入表單與註解的文字。**含圖片的 PDF 目前無法轉換**，漸層、圖樣與需要離屏合成的透明群組也不行。
-- ODT 尚未完成。
+- DOCX 與 ODT：文字與表格保留為可編輯內容，圖形、漸層與圖表轉成圖片並列為警告。版面只求接近原稿，不保證相同。
 - 只在 Windows 11 x64（MSVC）建置與測試過。
 
-遇到無法正確處理的內容時會報錯：JPG 略過該頁，DOCX 整份不輸出。錯誤訊息會盡可能指出功能名稱，例如「未嵌入的字型 標楷體」。
+遇到無法正確處理的內容時會報錯：JPG 略過該頁。DOCX 與 ODT 會把無法表達的內容改為圖片並警告，頁面本身無法讀取時整份不輸出。錯誤訊息會盡可能指出功能名稱，例如「未嵌入的字型 標楷體」。
 
 ## 整合到 Rust 專案
 
@@ -22,7 +21,7 @@ This is an early version for personal use: APIs may change, and unsupported feat
 
 ```toml
 [dependencies]
-stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.2.0" }
+stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.3.0" }
 ```
 
 倉庫為私人時，本機的 Git 必須已能存取它。若 Cargo 內建的 Git 無法使用你的登入資訊，在專案的 `.cargo/config.toml` 加上：
@@ -93,7 +92,9 @@ let options = Options {
 - 同一個 `InstalledFonts` 可以給多份文件共用，只掃描一次。
 - 結果會隨電腦上的字型而異。只在 Windows 有預設的字型資料夾，其他系統請用 `InstalledFonts::from_folders`。
 
-### 轉成 DOCX
+### 轉成 DOCX 與 ODT
+
+版面只分析一次，可以寫成任一種或兩種格式。
 
 ```rust,no_run
 use std::path::Path;
@@ -103,8 +104,9 @@ use stardust_sea_pdf::{convert, output};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pdf = std::fs::read("input.pdf")?;
     let cancel = AtomicBool::new(false);
-    let document = convert::prepare(&pdf, &cancel, |_progress| {})?;
-    output::commit_docx(Path::new("output.docx"), &document.pages, document.body_size, &cancel)?;
+    let document = convert::prepare(&pdf, &convert::Options::default(), &cancel, |_progress| {})?;
+    output::commit_docx(Path::new("output.docx"), &document, &cancel)?;
+    output::commit_odt(Path::new("output.odt"), &document, &cancel)?;
     for warning in &document.warnings {
         eprintln!("第 {} 頁警告：{warning}", warning.page);
     }
@@ -112,7 +114,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-任何一頁無法轉換時，整份都不輸出。目標檔案已存在時報錯，不覆寫。
+- 目標檔案已存在時報錯，不覆寫。任何一頁無法讀取時，整份都不輸出。
+- `document.picture_pages()` 列出整頁改為圖片的頁碼。
+- `convert::Options` 可設定圖形轉成圖片的解析度（預設 200 DPI），以及是否使用已安裝的字型。
+- 不寫入檔案時，可用 `output::write_docx` 與 `output::write_odt` 寫到任何 `Write`。
 
 ### 取消與錯誤
 
@@ -139,12 +144,14 @@ fn explain(error: &Error) -> String {
 
 ```text
 stardust-sea-pdf --inspect <PDF 路徑>
-stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑>
+stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts]
+stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts]
 stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts]
 stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts]
 ```
 
 - `--inspect` 檢查結構與內容串流，列出版本與頁數。
+- `--convert` 與 `--odt` 的 `--dpi` 只影響由圖形轉成的圖片，預設 200。
 - `--jpg` 預設 144 DPI、品質 90。
 - `--render-candidate` 輸出 PNG，供驗收比對。
 - `--system-fonts` 以已安裝的同名字型繪製未嵌入的字型，並列出替代的字型。預設關閉。
@@ -164,15 +171,27 @@ stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|20
 | 表單與註解 | 檔案內現有的外觀，含核取方塊與單選鈕的狀態、印章、螢光筆、手繪與文字框 | 產生缺少的外觀（列為警告） |
 | 圖層 | 依文件預設設定顯示，含基本的圖層組合 | `VE` 運算式、依列印或螢幕自動切換 |
 
+DOCX 與 ODT 的內容：
+
+| 項目 | 可編輯 | 以圖片表達或未支援 |
+|---|---|---|
+| 文字 | 段落、標題、清單、對齊、縮排、字級、顏色、粗斜體、底線、刪除線、底色、超連結 | 沒有 Unicode 對照的字形 |
+| 表格 | 有框線的表格，含合併儲存格、底色與跨頁延續 | 沒有框線的表格以定位點排列 |
+| 版面 | 頁面大小與方向、頁首、頁尾、頁碼 | 多欄依閱讀順序接成單欄 |
+| 圖片 | 保留位置、旋轉與透明度，相同圖片只存一份 | |
+| 圖形 | 圖表內的短文字 | 向量圖、漸層、圖樣、透明群組、註解圖形 |
+
 已知限制：
 
 - CMYK 以簡單公式換算，沒有色彩管理，也不模擬疊印。
 - 沒有外觀的表單欄位不會畫出，只列為警告。
-- DOCX 只納入表單與註解的文字，不含框線、底色與圖形。
+- DOCX 與 ODT 記錄原本的字型名稱，不內嵌字型。電腦上沒有該字型時，換行與頁數可能改變。
+- 表單中上下並排的選項會接成一行，內容與順序不變，位置會不同。
+- 掃描的 PDF 只會得到圖片，沒有文字辨識。
 - 有加密的 PDF 一律無法開啟，即使不需要密碼。評估見 [encryption-assessment.md](docs/encryption-assessment.md)。
 - 很多層整頁半透明群組重疊時會很慢。
 
-完整說明見 [ADR-021](docs/adr/ADR-021.md) 與 [ADR-022](docs/adr/ADR-022.md)。
+完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md) 與 [ADR-023](docs/adr/ADR-023.md)。
 
 ## 資源上限
 
@@ -189,6 +208,8 @@ stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|20
 | 單張圖片 | 3,600 萬像素 |
 | 每頁圖片合計 | 2,400 萬像素（縮減後） |
 | 單頁 JPG | 64 MiB |
+| DOCX 或 ODT 的圖片合計 | 96 MiB |
+| DOCX 或 ODT 檔案，以及其中的 XML 原文 | 各 128 MiB |
 | 單一已安裝的字型檔 | 48 MiB |
 
 大尺寸頁面用 300 DPI 可能超過長邊上限，請改用較低的 DPI。
