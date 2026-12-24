@@ -28,9 +28,12 @@ pub(super) fn group(lines: &[Line], leading: f32) -> Option<Vec<Line>> {
             }
             end += 1;
         }
-        if let Some(line) = band(&lines[start..end]) {
+        let around = start.saturating_sub(MAX_PARTS)..(end + MAX_PARTS).min(lines.len());
+        let part = &lines[start..end];
+        let found = rows(part, &lines[around]).or_else(|| band(part).map(|line| vec![line]));
+        if let Some(found) = found {
             output.extend_from_slice(&lines[copied..start]);
-            output.push(line);
+            output.extend(found);
             copied = end;
         }
         start = end;
@@ -55,6 +58,98 @@ fn written(line: &Line) -> f32 {
     line.bbox.width() - blanks
 }
 
+/// 水平範圍互相重疊的片段屬於同一欄，欄與欄內都由左到右。
+fn columns(lines: &[Line]) -> Vec<Vec<&Line>> {
+    let mut sorted: Vec<_> = lines.iter().collect();
+    sorted.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
+    let mut columns: Vec<Vec<&Line>> = Vec::new();
+    let mut right = f32::NEG_INFINITY;
+    for line in sorted {
+        match columns.last_mut() {
+            Some(column) if line.bbox.x0 < right => column.push(line),
+            _ => columns.push(vec![line]),
+        }
+        right = right.max(line.bbox.x1);
+    }
+    columns
+}
+
+/// 以定位點排列的多列資料，部分欄位有兩行以上的字。依左欄的基線分成各列。
+///
+/// 左欄的基線必須落在每個欄位的首行與末行之間，否則是表單的交錯欄位。
+/// 左欄只有一個項目時，`around` 內須有兩列以上在相同的位置並排。
+fn rows(lines: &[Line], around: &[Line]) -> Option<Vec<Line>> {
+    const ALIGNED: f32 = 0.2;
+    if !(3..=MAX_PARTS).contains(&lines.len()) {
+        return None;
+    }
+    let mut columns = columns(lines).into_iter();
+    let mut labels = columns.next()?;
+    let values: Vec<_> = columns.collect();
+    labels.sort_by(|a, b| a.baseline.total_cmp(&b.baseline));
+    let apart = labels.windows(2).all(|pair| {
+        let size = pair[0].size.max(pair[1].size);
+        (pair[0].bbox.x0 - pair[1].bbox.x0).abs() < ALIGNED * size
+            && pair[1].baseline - pair[0].baseline > size
+    });
+    if !apart || values.is_empty() {
+        return None;
+    }
+    let mut output = Vec::with_capacity(lines.len());
+    let mut stacked = false;
+    for (index, label) in labels.iter().enumerate() {
+        // 以與相鄰項目的中線分列。
+        let middle = |other: usize| (labels[other].baseline + label.baseline) / 2.;
+        let top = index.checked_sub(1).map_or(f32::NEG_INFINITY, middle);
+        let bottom = labels
+            .get(index + 1)
+            .map_or(f32::INFINITY, |_| middle(index + 1));
+        let mut parts: Vec<(usize, &Line)> = Vec::new();
+        for column in &values {
+            let mut cell: Vec<_> = column
+                .iter()
+                .filter(|line| top <= line.baseline && line.baseline < bottom)
+                .collect();
+            cell.sort_by(|a, b| a.baseline.total_cmp(&b.baseline));
+            let (Some(first), Some(last)) = (cell.first(), cell.last()) else {
+                continue;
+            };
+            let slack = ALIGNED * label.size.max(first.size);
+            let span = first.baseline - slack..=last.baseline + slack;
+            if !span.contains(&label.baseline) {
+                return None;
+            }
+            stacked |= cell.len() > 1;
+            parts.extend(cell.into_iter().copied().enumerate());
+        }
+        // 各欄的第一行與左欄同列，其餘依序排在下方。
+        parts.sort_by_key(|(level, _)| *level);
+        output.push((*label).clone());
+        for level in parts.chunk_by(|a, b| a.0 == b.0) {
+            let baseline = if level[0].0 == 0 {
+                label.baseline
+            } else {
+                level[0].1.baseline
+            };
+            output.extend(level.iter().map(|(_, line)| Line {
+                baseline,
+                last: baseline,
+                ..(*line).clone()
+            }));
+        }
+    }
+    let same = |a: f32, b: f32| (a - b).abs() < 1.;
+    let listed = || {
+        let beside = |pair: &&[Line]| {
+            same(pair[0].bbox.x0, labels[0].bbox.x0)
+                && same(pair[1].bbox.x0, values[0][0].bbox.x0)
+                && same(pair[0].baseline, pair[1].baseline)
+        };
+        around.windows(2).filter(beside).count() >= 2
+    };
+    (stacked && (labels.len() > 1 || listed())).then_some(output)
+}
+
 fn band(lines: &[Line]) -> Option<Line> {
     if !(3..=MAX_PARTS).contains(&lines.len()) {
         return None;
@@ -68,17 +163,7 @@ fn band(lines: &[Line]) -> Option<Line> {
     if !staggered {
         return None;
     }
-    let mut sorted: Vec<_> = lines.iter().collect();
-    sorted.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
-    let mut columns: Vec<Vec<&Line>> = Vec::new();
-    let mut right = f32::NEG_INFINITY;
-    for l in sorted {
-        if l.bbox.x0 >= right {
-            columns.push(Vec::new());
-        }
-        columns.last_mut()?.push(l);
-        right = right.max(l.bbox.x1);
-    }
+    let mut columns = columns(lines);
     // 至少兩欄跨列，或有單列欄位位於上下選項之間。
     let stacked = columns.iter().filter(|c| c.len() > 1).count();
     let inset = columns.iter().any(|c| {
@@ -216,5 +301,45 @@ mod tests {
         let text = grouped[0].text();
         let at = |word: &str| text.find(word).expect("文字");
         assert!(at("乙稅") < at("稅額"), "{text}");
+    }
+
+    fn texts(parts: &[(&str, f32, f32)]) -> Vec<String> {
+        let glyphs: Vec<_> = parts
+            .iter()
+            .flat_map(|&(text, x, y)| glyphs_at(text, x, y, 10.))
+            .collect();
+        let lines = crate::layout::lines::cell_lines(&glyphs.iter().collect::<Vec<_>>());
+        let area = crate::model::Rect::new(0., 0., 400., 200.);
+        crate::layout::blocks::paragraphs(&lines, area, 10.)
+            .iter()
+            .map(crate::model::Paragraph::text)
+            .collect()
+    }
+
+    /// 右側有兩行字的列依左欄的基線分開，不併成一段。
+    #[test]
+    fn rows_with_two_line_values_stay_apart() {
+        let parts = [
+            ("C6", 10., 50.),
+            ("One", 150., 50.),
+            ("C7", 10., 66.),
+            ("Two", 150., 66.),
+            ("C8", 10., 81.),
+            ("Hu", 150., 76.),
+            ("ht", 150., 86.),
+            ("C9", 10., 101.),
+            ("Lu", 150., 96.),
+            ("lt", 150., 106.),
+        ];
+        let expected = ["C6\tOne", "C7\tTwo", "C8\tHu", "ht", "C9\tLu", "lt"];
+        assert_eq!(texts(&parts), expected);
+        // 只有一列有兩行字時，由其他列得知欄位的位置。
+        let single = [
+            &parts[..4],
+            &[("C8", 10., 91.), ("Hu", 150., 86.), ("ht", 150., 96.)],
+        ];
+        assert_eq!(texts(&single.concat()), expected[..4]);
+        // 沒有其他列可以對照時，仍是一個欄位與上下並排的選項。
+        assert_eq!(texts(&single[1..].concat()), ["C8\tHu ht"]);
     }
 }
