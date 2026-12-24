@@ -108,13 +108,17 @@ pub fn arrange(blocks: &mut [Block], start: f32, flow: Flow) {
 /// 段落或表格跨頁時，把下一頁開頭的延續部分接回上一頁。
 pub fn merge_across_pages(pages: &mut [PageLayout]) {
     let mut target = 0;
+    let mut endings: Vec<Option<f32>> = pages.iter().map(ending).collect();
     for i in 1..pages.len() {
         let (before, after) = pages.split_at_mut(i);
         let (previous, next) = (&mut before[target], &mut after[0]);
         // 固定位置的圖片必須留在原本的頁面。
-        if next.floats.is_empty() && (join_paragraph(previous, next) || join_table(previous, next))
+        if next.floats.is_empty()
+            && (join_paragraph(previous, next, endings[target]) || join_table(previous, next))
         {
             next.continues = true;
+            // 整頁都屬於同一段時，由這一頁的結尾決定是否繼續。
+            endings[target] = endings[i];
         }
         if !next.blocks.is_empty() || !next.continues {
             target = i;
@@ -122,7 +126,38 @@ pub fn merge_across_pages(pages: &mut [PageLayout]) {
     }
 }
 
-fn join_paragraph(previous: &mut PageLayout, next: &mut PageLayout) -> bool {
+/// 頁首與頁尾之間的高度，`part` 為由上往下的比例。
+fn level(page: &PageLayout, part: f32) -> f32 {
+    let bottom = if page.footer_top > 0. {
+        page.footer_top
+    } else {
+        page.height
+    };
+    page.header_bottom + part * (bottom - page.header_bottom)
+}
+
+/// 最後一段接近內文區底部時，末行右側空出的寬度。
+fn ending(page: &PageLayout) -> Option<f32> {
+    match page.blocks.last() {
+        Some(Block::Paragraph(p)) if p.baselines[1] >= level(page, 0.75) => page.slack,
+        _ => None,
+    }
+}
+
+/// 末行寫滿可用的寬度，而且兩頁的行寬相近。
+fn filled(slack: f32, prev: &Paragraph, first: &Paragraph) -> bool {
+    let (last, next) = (prev.reach, first.reach);
+    // 不齊右的文字，以放不下下一個詞為準。
+    let word = next.first_word + 0.3 * first.size;
+    let full = slack <= 2.5 * prev.size || (slack < word && slack <= 0.3 * last.last_width);
+    full && last.last_width >= 0.6 * next.widest
+}
+
+/// `slack` 見 [`ending`]。位置或寬度沒有依據時不接續。
+fn join_paragraph(previous: &mut PageLayout, next: &mut PageLayout, slack: Option<f32>) -> bool {
+    let Some(slack) = slack else { return false };
+    let opening = level(next, 0.25);
+    let start = next.content.y0;
     let (Some(Block::Paragraph(prev)), Some(Block::Paragraph(first))) =
         (previous.blocks.last_mut(), next.blocks.first())
     else {
@@ -142,7 +177,10 @@ fn join_paragraph(previous: &mut PageLayout, next: &mut PageLayout) -> bool {
         && first.list.is_none()
         && !ends_sentence
         && (prev.size - first.size).abs() < 0.5
-        && first.indent_first <= 1.0;
+        && first.indent_first <= 1.0
+        && first.baselines[0] <= opening
+        && first.baselines[0] - start <= 2. * line_height(first)
+        && filled(slack, prev, first);
     if !continues {
         return false;
     }
@@ -152,6 +190,7 @@ fn join_paragraph(previous: &mut PageLayout, next: &mut PageLayout) -> bool {
     blocks::append_runs(&mut prev.runs, &first.runs);
     prev.align = first.align;
     prev.lines += first.lines;
+    prev.reach = first.reach;
     true
 }
 

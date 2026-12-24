@@ -372,6 +372,22 @@ pub struct Paragraph {
     /// 所在欄或儲存格的左右邊界在頁面上的 x 座標。
     pub origin: f32,
     pub right: f32,
+    /// 各行在頁面上的寬度，供判斷是否跨頁接續。
+    pub reach: Reach,
+}
+
+/// 段落各行的水平範圍（pt）。沒有資料時都是零。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Reach {
+    /// 第一行第一個詞的寬度。
+    pub first_word: f32,
+    /// 最寬一行的寬度。
+    pub widest: f32,
+    /// 最後一行的寬度與右緣。
+    pub last_width: f32,
+    pub last_right: f32,
+    /// 最後一行以外的最大右緣，只有一行時為 `None`。
+    pub others_right: Option<f32>,
 }
 
 impl Paragraph {
@@ -473,4 +489,6 @@ pub struct PageLayout {
     pub footer_top: f32,
     /// 頁尾或頁首的頁碼。
     pub number: Option<u32>,
+    /// 最後一段的末行右側還空出的寬度。沒有其他文字可供比較時為 `None`。
+    pub slack: Option<f32>,
 }

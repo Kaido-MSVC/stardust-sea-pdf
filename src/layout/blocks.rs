@@ -1,7 +1,7 @@
 //! 把同一欄（或同一儲存格）的行片段合併成段落，判斷對齊、縮排與標題。
 
 use super::lines::{Line, is_cjk};
-use crate::model::{Align, ListItem, Marker, Paragraph, Rect, Run, RunKind};
+use crate::model::{Align, ListItem, Marker, Paragraph, Reach, Rect, Run, RunKind};
 
 fn is_bullet_start(l: &Line) -> bool {
     let t = l.text();
@@ -283,9 +283,23 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
             baselines: [first.baseline, g[g.len() - 1].last],
             origin: col.x0,
             right: col.x1,
+            reach: reach(&g),
         });
     }
     out
+}
+
+fn reach(lines: &[&Line]) -> Reach {
+    let [others @ .., last] = lines else {
+        return Reach::default();
+    };
+    Reach {
+        first_word: lines[0].first_word,
+        widest: lines.iter().map(|l| l.bbox.width()).fold(0., f32::max),
+        last_width: last.bbox.width(),
+        last_right: last.bbox.x1,
+        others_right: others.iter().map(|l| l.bbox.x1).reduce(f32::max),
+    }
 }
 
 /// 一行所佔的列數。合併多列的欄位可能需要換行。

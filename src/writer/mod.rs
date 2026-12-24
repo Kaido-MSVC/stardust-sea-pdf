@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use quick_xml::Writer;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 
+use crate::fonts::map_font;
 use crate::layout::flow;
-use crate::model::{Align, Block, PageLayout, Paragraph, Rect};
+use crate::model::{Align, Block, ListItem, Marker, PageLayout, Paragraph, Rect, RunKind};
 
 /// 封裝後的大小上限，也是所有 XML 原文的合計上限。
 const MAX_OUTPUT: usize = 128 << 20;
@@ -45,6 +46,42 @@ impl<W: Write> Write for Capped<W> {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// 一個清單的標記外觀。
+struct ListStyle {
+    marker: Marker,
+    /// 標記之後對齊到固定位置。
+    tabbed: bool,
+    font: String,
+    /// 各項的字級不同時為 `None`，由各段落決定。
+    size: Option<f32>,
+}
+
+/// 記錄項目所屬的清單。清單編號必須由 0 起連續出現。
+fn register(lists: &mut Vec<ListStyle>, item: ListItem, p: &Paragraph) -> io::Result<()> {
+    let text = p.runs.iter().find(|run| run.kind == RunKind::Text);
+    let size = text.map(|run| run.size);
+    if let Some(known) = lists.get_mut(item.list) {
+        let same = known.size.zip(size).filter(|(a, b)| (a - b).abs() < 0.3);
+        known.size = same.map(|(size, _)| size);
+        return Ok(());
+    }
+    if item.list > lists.len() {
+        return Err(invalid("清單編號不連續"));
+    }
+    lists.push(ListStyle {
+        marker: item.marker,
+        tabbed: p.indent_first < -1.,
+        font: match item.marker {
+            // Arial 沒有這三個符號。
+            Marker::Bullet('◆' | '➢' | '✓') => "Segoe UI Symbol".to_owned(),
+            Marker::Bullet(_) => "Arial".to_owned(),
+            Marker::Number { .. } => map_font(text.map_or("", |run| &run.font)).0,
+        },
+        size,
+    });
+    Ok(())
 }
 
 fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {

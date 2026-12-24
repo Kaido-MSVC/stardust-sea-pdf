@@ -7,13 +7,14 @@ use std::sync::atomic::AtomicBool;
 
 use super::package::Package;
 use super::{
-    Frame, Section, TINY, Xml, check_cancel, closes_table, hex, invalid, sections, tab_stops,
+    Frame, ListStyle, Section, TINY, Xml, check_cancel, closes_table, hex, invalid, register,
+    sections, tab_stops,
 };
 use crate::convert::Prepared;
 use crate::fonts::{DEFAULT_EAST_ASIA, DEFAULT_LATIN, map_font};
 use crate::model::{
-    Align, Block, Borders, Cell, Figure, Label, Line, ListItem, Marker, PageLayout, Paragraph,
-    PictureFormat, Placement, Rect, Run, RunKind, Separator, Table, VMerge,
+    Align, Block, Borders, Cell, Figure, Label, Line, Marker, PageLayout, Paragraph, PictureFormat,
+    Placement, Rect, Run, RunKind, Separator, Table, VMerge,
 };
 
 const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -228,24 +229,36 @@ fn settings(out: &mut dyn Write) -> io::Result<()> {
 }
 
 /// 每個清單各有一組編號定義，起始值取自第一個項目。
-fn numbering(out: &mut dyn Write, lists: &[(Marker, bool)]) -> io::Result<()> {
+fn numbering(out: &mut dyn Write, lists: &[ListStyle]) -> io::Result<()> {
     let mut xml = Xml::new(out);
     xml.declaration()?;
     xml.start("w:numbering", &[("xmlns:w", WORD)])?;
-    for (index, (marker, tabbed)) in lists.iter().enumerate() {
+    for (index, list) in lists.iter().enumerate() {
         let id = index.to_string();
         xml.start("w:abstractNum", &[("w:abstractNumId", &id)])?;
         val(&mut xml, "w:multiLevelType", "singleLevel")?;
         xml.start("w:lvl", &[("w:ilvl", "0")])?;
-        let (start, format, text) = match *marker {
+        let (start, format, text) = match list.marker {
             Marker::Bullet(ch) => (1, "bullet", ch.to_string()),
             Marker::Number { value, suffix } => (value, "decimal", format!("%1{suffix}")),
         };
         val(&mut xml, "w:start", &start.to_string())?;
         val(&mut xml, "w:numFmt", format)?;
-        val(&mut xml, "w:suff", if *tabbed { "tab" } else { "space" })?;
+        val(
+            &mut xml,
+            "w:suff",
+            if list.tabbed { "tab" } else { "space" },
+        )?;
         val(&mut xml, "w:lvlText", &text)?;
         val(&mut xml, "w:lvlJc", "left")?;
+        xml.start("w:rPr", &[])?;
+        fonts(&mut xml, &list.font, &list.font)?;
+        if let Some(size) = list.size {
+            let size = half_points(size, 2, 3276)?;
+            val(&mut xml, "w:sz", &size)?;
+            val(&mut xml, "w:szCs", &size)?;
+        }
+        xml.end("w:rPr")?;
         xml.end("w:lvl")?;
         xml.end("w:abstractNum")?;
     }
@@ -378,7 +391,7 @@ struct Body<'a> {
     cancel: &'a AtomicBool,
     links: BTreeMap<Arc<str>, usize>,
     /// 標記與標記後是否有定位點。
-    lists: Vec<(Marker, bool)>,
+    lists: Vec<ListStyle>,
     drawings: usize,
 }
 
@@ -537,7 +550,8 @@ impl Body<'_> {
             xml.empty("w:pageBreakBefore", &[])?;
         }
         if let Some(item) = p.list {
-            let number = self.list(item, p.indent_first < -1.)?;
+            register(&mut self.lists, item, p)?;
+            let number = item.list + 1;
             xml.start("w:numPr", &[])?;
             val(xml, "w:ilvl", "0")?;
             val(xml, "w:numId", &number.to_string())?;
@@ -588,18 +602,6 @@ impl Body<'_> {
         self.runs(xml, &p.runs)?;
         xml.end("w:p")?;
         Ok(true)
-    }
-
-    /// 清單的編號，由 1 起算。
-    #[expect(clippy::fn_params_excessive_bools, reason = "只記錄標記後是否對齊")]
-    fn list(&mut self, item: ListItem, tabbed: bool) -> io::Result<usize> {
-        if item.list == self.lists.len() {
-            self.lists.push((item.marker, tabbed));
-        }
-        if item.list > self.lists.len() {
-            return Err(invalid("清單編號不連續"));
-        }
-        Ok(item.list + 1)
     }
 
     fn runs(&mut self, xml: &mut Xml<impl Write>, runs: &[Run]) -> io::Result<()> {

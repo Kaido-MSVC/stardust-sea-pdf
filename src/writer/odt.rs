@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicBool;
 use super::docx::label_area;
 use super::package::Package;
 use super::{
-    Capped, Frame, MAX_OUTPUT, Section, TINY, Xml, check_cancel, closes_table, hex, invalid,
-    sections, tab_stops,
+    Capped, Frame, ListStyle, MAX_OUTPUT, Section, TINY, Xml, check_cancel, closes_table, hex,
+    invalid, register, sections, tab_stops,
 };
 use crate::convert::Prepared;
 use crate::fonts::{DEFAULT_EAST_ASIA, DEFAULT_LATIN, map_font};
@@ -375,7 +375,7 @@ struct Styles {
     names: HashMap<String, String>,
     /// 名稱、類別與內容。
     items: Vec<Vec<u8>>,
-    lists: Vec<(Marker, bool)>,
+    lists: Vec<ListStyle>,
 }
 
 impl Styles {
@@ -410,22 +410,16 @@ impl Styles {
         for item in &self.items {
             xml.raw(item)?;
         }
-        for (index, (marker, tabbed)) in self.lists.iter().enumerate() {
-            list_style(xml, &format!("{}L{index}", self.prefix), *marker, *tabbed)?;
+        for (index, list) in self.lists.iter().enumerate() {
+            list_style(xml, &format!("{}L{index}", self.prefix), list)?;
         }
         Ok(())
     }
 }
 
-#[expect(clippy::fn_params_excessive_bools, reason = "只記錄標記後是否對齊")]
-fn list_style(
-    xml: &mut Xml<impl Write>,
-    name: &str,
-    marker: Marker,
-    tabbed: bool,
-) -> io::Result<()> {
+fn list_style(xml: &mut Xml<impl Write>, name: &str, list: &ListStyle) -> io::Result<()> {
     xml.start("text:list-style", &[("style:name", name)])?;
-    let element = match marker {
+    let element = match list.marker {
         Marker::Bullet(ch) => {
             xml.start(
                 "text:list-level-style-bullet",
@@ -450,12 +444,28 @@ fn list_style(
         "style:list-level-properties",
         &[("text:list-level-position-and-space-mode", "label-alignment")],
     )?;
-    let follow = if tabbed { "listtab" } else { "space" };
+    let follow = if list.tabbed { "listtab" } else { "space" };
     xml.empty(
         "style:list-level-label-alignment",
         &[("text:label-followed-by", follow)],
     )?;
     xml.end("style:list-level-properties")?;
+    let font = list.font.as_str();
+    let mut properties: Properties<'_> = vec![
+        ("fo:font-family", font.to_owned()),
+        ("style:font-family-generic", generic(font).to_owned()),
+        ("style:font-family-asian", font.to_owned()),
+        ("style:font-family-complex", font.to_owned()),
+    ];
+    if let Some(size) = list.size {
+        let size = font_size(size)?;
+        properties.extend([
+            ("fo:font-size", size.clone()),
+            ("style:font-size-asian", size.clone()),
+            ("style:font-size-complex", size),
+        ]);
+    }
+    xml.empty("style:text-properties", &borrowed(&properties))?;
     xml.end(element)?;
     xml.end("text:list-style")
 }
@@ -578,10 +588,7 @@ impl<'a> Body<'a> {
                         index += 1;
                         continue;
                     };
-                    let tabbed = paragraph.indent_first < -1.;
-                    if item.list == self.styles.lists.len() {
-                        self.styles.lists.push((item.marker, tabbed));
-                    }
+                    register(&mut self.styles.lists, item, paragraph)?;
                     let name = format!("{}L{}", self.styles.prefix, item.list);
                     xml.start(
                         "text:list",
@@ -1143,12 +1150,16 @@ fn cell_at(cells: &[Cell], col: usize) -> Option<&Cell> {
     })
 }
 
-fn text_properties(xml: &mut Xml<impl Write>, r: &Run) -> io::Result<()> {
-    if !r.size.is_finite() {
+fn font_size(size: f32) -> io::Result<String> {
+    if !size.is_finite() {
         return Err(invalid("字級無效"));
     }
+    pt((size * 2.).round().clamp(2., 3276.) / 2.)
+}
+
+fn text_properties(xml: &mut Xml<impl Write>, r: &Run) -> io::Result<()> {
     let (latin, east) = map_font(&r.font);
-    let size = pt((r.size * 2.).round().clamp(2., 3276.) / 2.)?;
+    let size = font_size(r.size)?;
     let mut properties = vec![
         ("fo:font-family", latin.clone()),
         ("style:font-family-generic", generic(&latin).to_owned()),

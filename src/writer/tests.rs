@@ -625,3 +625,160 @@ fn transparent_pixels_take_the_color_beside_them() {
         }
     }
 }
+
+const LINE: &str = "words that fill the whole line of this paragraph to the edge";
+
+/// 由 `top` 起每 14 pt 一行的內文，回傳內容與下一行的高度。
+fn body(font: &str, x: u32, top: u32, lines: &[&str]) -> String {
+    let rows = lines.iter().zip((0..).map(|row| top - 14 * row));
+    rows.map(|(line, y)| text(font, 10, x, y, line)).collect()
+}
+
+/// 各頁的段落文字。接續上一頁的部分屬於前面的頁。
+fn flowing(pages: &[String]) -> Vec<Vec<String>> {
+    let pages: Vec<_> = pages.iter().map(|page| (page.as_str(), "", "")).collect();
+    let output = convert(&document(&pages, Vec::new()));
+    let layout = &output.prepared.pages;
+    let breaks = layout.iter().skip(1).filter(|page| !page.continues).count();
+    assert_eq!(
+        output.word().matches("<w:pageBreakBefore/>").count(),
+        breaks
+    );
+    assert_eq!(
+        output
+            .open()
+            .matches("fo:break-before=\"page\"")
+            .count()
+            .min(1),
+        breaks.min(1)
+    );
+    let words = |page: &crate::model::PageLayout| {
+        let blocks = page.blocks.iter();
+        blocks
+            .filter_map(|block| match block {
+                crate::model::Block::Paragraph(paragraph) => Some(paragraph.text()),
+                _ => None,
+            })
+            .collect()
+    };
+    layout.iter().map(words).collect()
+}
+
+#[test]
+fn unrelated_pages_are_not_joined() {
+    // 每頁只有一短行，位於頁面上方、下方，或上一頁在下方而下一頁在上方。
+    for heights in [[540, 540, 540], [70, 70, 70], [70, 540, 70]] {
+        let pages = heights.map(|y| text("F", 10, 40, y, "short line"));
+        assert_eq!(
+            flowing(&pages),
+            [["short line"], ["short line"], ["short line"]],
+            "{heights:?}"
+        );
+    }
+    let full = [LINE; 34];
+    // 最後一行很短，沒有句號。
+    let mut short = full;
+    short[33] = "short end";
+    let pages = flowing(&[body("F", 40, 540, &short), body("F", 40, 540, &full)]);
+    assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+    // 上一頁在頁面中間結束，或下一頁由中間開始。
+    for (lines, top) in [(12, 540), (34, 300)] {
+        let first = body("F", 40, 540, &full[..lines]);
+        let pages = flowing(&[first, body("F", 40, top, &full[..12])]);
+        assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+    }
+}
+
+#[test]
+fn text_filling_the_page_continues_on_the_next() {
+    let chinese = "ab".repeat(16);
+    for (font, line) in [("F", LINE), ("C", chinese.as_str())] {
+        let full = [line; 34];
+        // 中間一頁全部屬於同一段。
+        let pages = flowing(&[
+            body(font, 40, 540, &full),
+            body(font, 40, 540, &full),
+            body(font, 40, 540, &[line, "ab"]),
+        ]);
+        assert_eq!(
+            pages.iter().map(Vec::len).collect::<Vec<_>>(),
+            [1, 0, 0],
+            "{font}"
+        );
+    }
+    // 不齊右的英文，最後一行放不下下一頁的第一個詞。
+    let mut ragged = [LINE; 34];
+    ragged[33] = "words that fill the whole line of this paragraph to";
+    let next = ["extraordinarily long words follow here", "and"];
+    let pages = flowing(&[body("F", 40, 540, &ragged), body("F", 40, 540, &next)]);
+    assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0]);
+}
+
+#[test]
+fn headers_and_footers_do_not_stop_the_continuation() {
+    let pages: Vec<String> = (1..=3)
+        .map(|number| {
+            let lines = if number == 3 { 4 } else { 32 };
+            [
+                text("F", 9, 40, 575, "Annual report"),
+                body("F", 40, 530, &[LINE; 32][..lines]),
+                text("F", 9, 190, 25, &format!("Page {number} of 3")),
+            ]
+            .concat()
+        })
+        .collect();
+    let pages = flowing(&pages);
+    assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0, 0]);
+}
+
+#[test]
+fn columns_continue_on_the_next_page() {
+    let line = "words filling a narrow column";
+    let page = |lines: usize| {
+        let rows = &[line; 34][..lines];
+        [body("F", 40, 540, rows), body("F", 220, 540, rows)].concat()
+    };
+    let pages = flowing(&[page(34), page(34)]);
+    // 第二頁的左欄接到第一頁的右欄之後。
+    let counts: Vec<_> = pages.iter().map(Vec::len).collect();
+    assert_eq!(counts, [2, 1]);
+    // 右欄在中間結束時不接。
+    let pages = flowing(&[page(12), page(34)]);
+    assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
+}
+
+/// 清單標記有自己的字型，字級與項目的文字相同。
+#[test]
+fn list_markers_have_a_font_and_the_size_of_the_text() {
+    let content = [
+        text("F", 11, 40, 540, "\\225 round"),
+        text("F", 11, 40, 525, "\\225 square"),
+        text("F", 9, 40, 500, "1. first"),
+        text("F", 9, 40, 488, "2. second"),
+        body("F", 40, 460, &[LINE; 6]),
+    ]
+    .concat();
+    let output = convert(&document(&[(&content, "", "")], Vec::new()));
+    let numbering = Output::part(&output.docx, "word/numbering.xml");
+    let levels: Vec<_> = numbering.split("<w:lvl ").skip(1).collect();
+    assert_eq!(levels.len(), 2);
+    for (level, size) in levels.iter().zip([22, 18]) {
+        let level = level.split("</w:lvl>").next().expect("層級");
+        assert!(
+            level.contains(&format!("<w:sz w:val=\"{size}\"/>")),
+            "{level}"
+        );
+        assert!(level.contains("w:hAnsi=\"Arial\""), "{level}");
+        assert!(level.find("<w:rPr>") > level.find("<w:lvlJc"));
+    }
+    let styles: Vec<_> = output.open().split("<text:list-style ").skip(1).collect();
+    assert_eq!(styles.len(), 2);
+    for (style, size) in styles.iter().zip(["11.00pt", "9.00pt"]) {
+        let style = style.split("</text:list-style>").next().expect("清單");
+        assert!(
+            style.contains(&format!("fo:font-size=\"{size}\"")),
+            "{style}"
+        );
+        assert!(style.contains("fo:font-family=\"Arial\""), "{style}");
+    }
+}

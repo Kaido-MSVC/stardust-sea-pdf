@@ -381,6 +381,10 @@ pub fn analyze(page: &PageData, body_size: f32) -> PageLayout {
     }
     flush(&mut pending, pending_group, &mut blocks);
 
+    let slack = match blocks.last() {
+        Some(Block::Paragraph(p)) if p.lines > 0 => slack(p, &items),
+        _ => None,
+    };
     if !single {
         for block in &mut blocks {
             single_column(block, content);
@@ -401,8 +405,26 @@ pub fn analyze(page: &PageData, body_size: f32) -> PageLayout {
         content,
         blocks,
         floats,
+        slack,
         ..PageLayout::default()
     }
+}
+
+/// 末行右側空出的寬度。只有一行的段落改與同欄上方的文字比較。
+fn slack(p: &Paragraph, items: &[Item]) -> Option<f32> {
+    let above = || {
+        let same_column = |item: &&Item| {
+            item.kind == ItemKind::Text
+                && item.bbox.y1 < p.baselines[1]
+                && item.bbox.x0 >= p.origin - 1.
+                && item.bbox.x1 <= p.right + 1.
+        };
+        let texts = items.iter().filter(same_column);
+        texts.map(|item| item.bbox.x1).reduce(f32::max)
+    };
+    let right = p.reach.others_right.or_else(above)?;
+    // 末行明顯比其他文字長時，沒有依據判斷可用的寬度。
+    (right >= p.reach.last_right - 2.5 * p.size).then_some(right - p.reach.last_right)
 }
 
 /// 「12」「- 12 -」「12 / 30」「第 12 頁」「Page 12 of 30」等頁碼樣式
