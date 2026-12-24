@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "stardust-sea-pdf"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "jpeg-encoder",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "stardust-sea-pdf-engine"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "jpeg-decoder",

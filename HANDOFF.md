@@ -1,12 +1,33 @@
 # 交接紀錄
 
-2026-12-24，版本 0.3.2。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-24，版本 0.4.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
 - PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.3.0 與 v0.3.1 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.3.0 至 v0.4.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.4.0 的變更
+
+修正整合 pdfword 時發現的問題。判定規則與門檻見 ADR-023。
+
+| 項目 | 0.3.2 | 0.4.0 |
+|---|---|---|
+| 圖形區域的遮罩與圖樣 | 遮罩內容被略過，光暈、陰影與白色線條遺漏 | 與同範圍的頁面繪製結果相同 |
+| 以定位點排列、格內有兩行的列 | 後面數列誤併成一段 | 依左欄基線各自成段 |
+| 交叉引用損壞 | 報錯 | 由物件標頭重建一次，文件層級警告 |
+| 整個標誌做成一個字形 | 變成一般字型的字母 | 以圖片輸出並警告 |
+| 左右並列的圖片 | 上下排成兩段，可能多出一頁 | 固定在原本位置 |
+| 大部分透明的大圖 | 整張編碼 | 裁切並分開輸出，218 張圖的測試檔時間約為三分之一 |
+
+公開介面的相容性：
+
+- 新增 `PdfDocument::warnings`、`Image::alpha`、`Image::part`。
+- 引擎的 `content::WarningCause` 新增 `Rebuilt`；`convert::WarningCause` 新增 `Rebuilt` 與 `ShapesAsPicture`。兩者都是 `non_exhaustive`，既有的 `match` 可照常編譯。
+- `convert::Warning::page` 可能為 0，表示整份文件。以頁碼索引陣列的程式要先檢查。
+- `pages::PageReport::warnings` 的第一頁可能多出文件層級的警告。
+- 交叉引用損壞的檔案由回傳錯誤改為成功，呼叫端應顯示警告。
 
 ## 0.3.2 的變更
 
@@ -39,6 +60,8 @@ pwsh -File scripts/fuzz.ps1 -Target convert -Seconds 60
 
 ## 已知限制
 
+- 重建的檔案可能缺內容。頁面長邊超過 2,048 pt 時無法輸出 JPG。
+- 直排的圖片字形夾在文字之間時，LibreOffice 的繞排會使列距不均、文字重疊。Word 顯示正常。
 - 多欄接成單欄，沒有框線的表格以定位點排列，表單中上下並排的選項接成一行。
 - 不內嵌字型，電腦缺少字型時換行與頁數可能改變。掃描檔只有圖片。
 - 頁首頁尾不在頁面上下 8% 的範圍內時留在正文，跨頁段落因此不會接續。

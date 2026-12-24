@@ -7,7 +7,7 @@ This is an early version for personal use: APIs may change, and unsupported feat
 ## 現況
 
 - 用途：供其他 Rust 專案引用的函式庫，另附命令列程式。
-- 早期版本（0.3.2），介面仍可能變動。沒有發佈到 crates.io。
+- 早期版本（0.4.0），介面仍可能變動。沒有發佈到 crates.io。
 - JPG：可處理多數含文字、向量圖與圖片的 PDF，未支援的項目見下方清單。
 - 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。沒有外觀而畫不出來的欄位會列為警告。
 - DOCX 與 ODT：文字與表格保留為可編輯內容，圖形、漸層與圖表轉成圖片並列為警告。版面只求接近原稿，不保證相同。
@@ -21,7 +21,7 @@ This is an early version for personal use: APIs may change, and unsupported feat
 
 ```toml
 [dependencies]
-stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.3.2" }
+stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.4.0" }
 ```
 
 倉庫為私人時，本機的 Git 必須已能存取它。若 Cargo 內建的 Git 無法使用你的登入資訊，在專案的 `.cargo/config.toml` 加上：
@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-單頁失敗不會使函式回傳錯誤，請檢查每頁的 `result` 與 `warnings`。每處理完一頁會呼叫一次最後的參數，可用於更新進度。
+單頁失敗不會使函式回傳錯誤，請檢查每頁的 `result` 與 `warnings`。整份文件的警告列在第一頁。每處理完一頁會呼叫一次最後的參數，可用於更新進度。
 
 ### 未嵌入的字型
 
@@ -108,13 +108,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     output::commit_docx(Path::new("output.docx"), &document, &cancel)?;
     output::commit_odt(Path::new("output.odt"), &document, &cancel)?;
     for warning in &document.warnings {
-        eprintln!("第 {} 頁警告：{warning}", warning.page);
+        match warning.page {
+            0 => eprintln!("警告：{warning}"),
+            page => eprintln!("第 {page} 頁警告：{warning}"),
+        }
     }
     Ok(())
 }
 ```
 
 - 目標檔案已存在時報錯，不覆寫。任何一頁無法讀取時，整份都不輸出。
+- 警告的 `page` 為 0 時屬於整份文件，例如檔案結構損壞而重建。
 - `document.picture_pages()` 列出整頁改為圖片的頁碼。
 - `convert::Options` 可設定圖形轉成圖片的解析度（預設 200 DPI），以及是否使用已安裝的字型。
 - 不寫入檔案時，可用 `output::write_docx` 與 `output::write_odt` 寫到任何 `Write`。
@@ -162,7 +166,7 @@ stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|20
 
 | 項目 | 支援 | 未支援 |
 |---|---|---|
-| 檔案結構 | 傳統與串流 xref、物件串流、混合與增量更新 | 加密的 PDF、修復損壞的檔案 |
+| 檔案結構 | 傳統與串流 xref、物件串流、混合與增量更新。交叉引用損壞時由物件重建一次並警告 | 加密的 PDF、物件或頁面內容本身損壞的檔案 |
 | 字型 | 內嵌的 TrueType、CFF、OpenType、Type 1、Type 3，以及 Identity-H 與 Identity-V。未嵌入的字型可選用已安裝的字型 | 只有 CID 而沒有 Unicode 對照的未嵌入字型、合成粗體與斜體、其他預先定義的 CMap |
 | 色彩空間 | Device 系列、ICCBased（只依通道數）、CalGray、CalRGB、Indexed、Separation、DeviceN | Lab |
 | 圖片壓縮 | Flate、LZW、JPEG、CCITT G3 與 G4、RunLength、ASCII85、ASCIIHex | JPEG 2000、JBIG2 |
@@ -175,7 +179,7 @@ DOCX 與 ODT 的內容：
 
 | 項目 | 可編輯 | 以圖片表達或未支援 |
 |---|---|---|
-| 文字 | 段落、標題、清單、對齊、縮排、字級、顏色、粗斜體、底線、刪除線、底色、超連結 | 沒有 Unicode 對照的字形 |
+| 文字 | 段落、標題、清單、對齊、縮排、字級、顏色、粗斜體、底線、刪除線、底色、超連結 | 沒有 Unicode 對照的字形、做成單一字形的標誌 |
 | 表格 | 有框線的表格，含合併儲存格、底色與跨頁延續 | 沒有框線的表格以定位點排列 |
 | 版面 | 頁面大小與方向、頁首、頁尾、頁碼 | 多欄依閱讀順序接成單欄 |
 | 圖片 | 保留位置、旋轉與透明度，相同圖片只存一份 | |
@@ -187,6 +191,8 @@ DOCX 與 ODT 的內容：
 - 沒有外觀的表單欄位不會畫出，只列為警告。
 - DOCX 與 ODT 記錄原本的字型名稱，不內嵌字型。電腦上沒有該字型時，換行與頁數可能改變。
 - 表單中上下並排的選項會接成一行，內容與順序不變，位置會不同。
+- 重建的檔案可能缺少內容，請與原稿核對。只有字型或圖片的位移錯誤、頁面結構仍可讀取時不會重建，該頁會報錯。
+- 頁面長邊超過 2,048 pt 時，最低的 144 DPI 也超過輸出上限，無法輸出 JPG，仍可轉成 DOCX 與 ODT。
 - 掃描的 PDF 只會得到圖片，沒有文字辨識。
 - 有加密的 PDF 一律無法開啟，即使不需要密碼。評估見 [encryption-assessment.md](docs/encryption-assessment.md)。
 - 很多層整頁半透明群組重疊時會很慢。
