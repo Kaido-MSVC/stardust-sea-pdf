@@ -21,8 +21,8 @@ pub(super) fn group(lines: &[Line], leading: f32) -> Option<Vec<Line>> {
             let b = &lines[end];
             let size = a.size.max(b.size);
             if (b.baseline - a.baseline).abs() > leading * size
-                || b.bbox.width() > 24. * size
-                || a.bbox.width() > 24. * size
+                || written(b) > 24. * size
+                || written(a) > 24. * size
             {
                 break;
             }
@@ -40,6 +40,19 @@ pub(super) fn group(lines: &[Line], leading: f32) -> Option<Vec<Line>> {
     }
     output.extend_from_slice(&lines[copied..]);
     Some(output)
+}
+
+/// 扣除填空底線後的寬度。填空以加底線的全形空白表示。
+fn written(line: &Line) -> f32 {
+    let blanks: f32 = line
+        .runs
+        .iter()
+        .filter(|run| run.underline)
+        .flat_map(|run| run.text.chars().map(move |ch| (ch, run.size)))
+        .filter(|(ch, _)| ch.is_whitespace())
+        .map(|(_, size)| size)
+        .sum();
+    line.bbox.width() - blanks
 }
 
 fn band(lines: &[Line]) -> Option<Line> {
@@ -166,5 +179,42 @@ fn separate(runs: &mut Vec<Run>) {
         // 多行併為一段，沒有單一的水平位置。
         let tab = tab_after(last, None);
         runs.push(tab);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::lines::{build_lines, tests::glyphs_at};
+
+    /// 長填空不影響欄位群組的判斷，上下選項仍排在金額之前。
+    #[test]
+    fn long_blanks_do_not_split_stacked_choices() {
+        let mut glyphs = Vec::new();
+        for (text, x, y) in [
+            ("甲稅", 40., 60.),
+            ("乙稅", 40., 84.),
+            ("二", 10., 72.),
+            ("稅額", 90., 66.),
+            ("備註", 90., 78.),
+        ] {
+            glyphs.extend(glyphs_at(text, x, y, 10.));
+        }
+        let mut lines = build_lines(&glyphs.iter().collect::<Vec<_>>());
+        let amount = lines
+            .iter_mut()
+            .find(|line| line.text() == "稅額")
+            .expect("金額");
+        amount.runs.push(Run {
+            text: "\u{3000}".repeat(30),
+            size: 10.,
+            underline: true,
+            ..Run::default()
+        });
+        amount.bbox.x1 += 300.;
+        let grouped = group(&lines, CELL_LEADING).expect("欄位群組");
+        let text = grouped[0].text();
+        let at = |word: &str| text.find(word).expect("文字");
+        assert!(at("乙稅") < at("稅額"), "{text}");
     }
 }
