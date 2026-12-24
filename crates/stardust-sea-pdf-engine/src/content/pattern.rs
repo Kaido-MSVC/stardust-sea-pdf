@@ -171,6 +171,16 @@ pub(super) struct Painting {
     tally: Tally,
 }
 
+impl Painting {
+    /// 移除指向已撤回事件、裁切與遮罩的快取。
+    pub(super) fn forget(&mut self, events: usize, clips: usize, masks: usize) {
+        self.cells.retain(|_, cell| *cell < events);
+        self.masks.retain(|_, mask| *mask < masks);
+        self.masked
+            .retain(|&(_, mask), clip| mask < masks && *clip < clips);
+    }
+}
+
 /// 判斷群組能否直接繪製所需的事件統計。
 #[derive(Default, Clone, Copy)]
 struct Tally {
@@ -191,7 +201,7 @@ fn array<const N: usize>(resolver: &mut Resolver<'_>, value: &Value) -> Result<[
     numbers(direct.as_deref().unwrap_or(value).array()?)
 }
 
-fn matrix(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Matrix> {
+pub(super) fn matrix(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Matrix> {
     field(dict, b"Matrix").map_or(Ok(Matrix::IDENTITY), |value| {
         array(resolver, value).map(Matrix)
     })

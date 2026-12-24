@@ -16,8 +16,10 @@ use crate::syntax::resolver::Object;
 use crate::syntax::resolver::{Resolver, printable};
 use crate::{Cluster, Error, Geometry, Limits, Mapping, Result, Source};
 
+mod annotation;
 mod pattern;
 
+pub use annotation::{Annotation, AnnotationKind, Warning, WarningCause};
 pub use pattern::{Gradient, Group, Outline, Shade, Shading, SoftMask, StrokeClip, Tile};
 use pattern::{MaskRequest, Painting, Pattern};
 
@@ -355,6 +357,10 @@ pub struct Scene {
     pub masks: Vec<SoftMask>,
     /// 缺少輪廓的字型說明，供錯誤訊息使用，列出的種類有上限。
     pub missing: Vec<String>,
+    /// 已畫出的註解與表單欄位，依繪製順序排列。頁面內容在第一個註解之前結束。
+    pub annotations: Vec<Annotation>,
+    /// 沒有如實畫出的註解與表單欄位。
+    pub warnings: Vec<Warning>,
 }
 
 /// 錯誤訊息列出的字型數上限。
@@ -668,6 +674,8 @@ pub(crate) struct Interpreter<'r, 'pdf> {
     masks: Vec<SoftMask>,
     painting: Painting,
     missing: Vec<String>,
+    drawn: Vec<Annotation>,
+    warnings: Vec<Warning>,
     fonts: HashMap<ObjectRef, Rc<Font>>,
     images: HashMap<crate::image::CacheKey, Rc<crate::image::ImageAsset>>,
     image_pixels: usize,
@@ -717,6 +725,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             masks: Vec::new(),
             painting: Painting::default(),
             missing: Vec::new(),
+            drawn: Vec::new(),
+            warnings: Vec::new(),
             fonts: HashMap::new(),
             images: HashMap::new(),
             image_pixels: 0,
@@ -746,8 +756,10 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         Ok(())
     }
 
+    /// 依序執行頁面內容與 `page` 的註解。
     pub(crate) fn read(
         &mut self,
+        page: ObjectRef,
         data: &[u8],
         spans: &Spans,
         resources: &Dict,
@@ -762,12 +774,15 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             ..Graphics::default()
         };
         self.stream(data, spans, resources, graphics, 0, StreamKind::Content)?;
+        self.annotations(page, resources, geometry)?;
         Ok(Scene {
             geometry,
             events: std::mem::take(&mut self.events),
             clips: std::mem::take(&mut self.clips),
             masks: std::mem::take(&mut self.masks),
             missing: std::mem::take(&mut self.missing),
+            annotations: std::mem::take(&mut self.drawn),
+            warnings: std::mem::take(&mut self.warnings),
         })
     }
 
@@ -1061,7 +1076,17 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         if subtype != b"Form" {
             return Err(self.resolver.unsupported_name("外部物件", &subtype));
         }
-        let mut graphics = graphics.clone();
+        self.form(&object, resources, graphics.clone())
+    }
+
+    /// 套用表單的矩陣與範圍，再執行內容。
+    fn form(
+        &mut self,
+        object: &Object<'pdf>,
+        resources: &Dict,
+        mut graphics: Graphics,
+    ) -> Result<()> {
+        let dict = object.value.dict()?;
         if let Some(value) = field(dict, b"Matrix") {
             let direct = self.resolver.settled(value)?;
             let value = direct.as_deref().unwrap_or(value);
@@ -1082,8 +1107,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         self.path_clip(&mut graphics, &rectangle, FillRule::NonZero)?;
         graphics.base = graphics.transform;
         match dict.get(b"Group".as_slice()) {
-            Some(group) => self.group(group, &object, resources, graphics),
-            None => self.nested_stream(&object, Some(resources), graphics, StreamKind::Content),
+            Some(group) => self.group(group, object, resources, graphics),
+            None => self.nested_stream(object, Some(resources), graphics, StreamKind::Content),
         }
     }
 

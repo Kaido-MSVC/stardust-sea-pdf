@@ -113,11 +113,15 @@ fn main() -> ExitCode {
                 pages::export(&input, folder, stem, style, &cancel, report)
             });
         }
-        let result =
-            stardust_sea_pdf::convert::prepare(&input, &cancel).and_then(|(pages, size)| {
-                stardust_sea_pdf::output::commit_docx(Path::new(&output), &pages, size, &cancel)
-                    .map_err(|error| format!("無法提交 DOCX（{}）", error.kind()))
-            });
+        let result = stardust_sea_pdf::convert::prepare(&input, &cancel).and_then(|document| {
+            let (pages, size) = (&document.pages, document.body_size);
+            stardust_sea_pdf::output::commit_docx(Path::new(&output), pages, size, &cancel)
+                .map_err(|error| format!("無法提交 DOCX（{}）", error.kind()))?;
+            for warning in &document.warnings {
+                println!("{warning}");
+            }
+            Ok(())
+        });
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

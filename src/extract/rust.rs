@@ -1,7 +1,8 @@
 //! 將 Scene 投影為 PDF 原始檢視或相容顯示檢視。
 
 use stardust_sea_pdf_engine::content::{
-    Event, FillRule as SceneFill, Path, PathSegment, Scene, Text,
+    Annotation, AnnotationKind, BlendMode, Event, FillRule as SceneFill, Path, PathSegment, Scene,
+    Text,
 };
 use stardust_sea_pdf_engine::{Error, Geometry, Mapping, Request, Result, Rotation};
 
@@ -45,16 +46,12 @@ impl Projection {
     }
 }
 
-/// 將 Scene 的繪製證據轉為版面輸入。原始檢視保留 PDF 軸向，相容檢視套用頁面旋轉。
-///
-/// # Errors
-///
-/// 缺少字碼對照、度量或有效座標時停止。
+/// 建立頁面座標換算與空白頁。
 #[expect(
     clippy::many_single_char_names,
     reason = "座標依規格以左右上下及 XY 表示"
 )]
-pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
+fn prepare(scene: &Scene, view: Request) -> Result<(Projection, RawPage)> {
     let g = scene.geometry;
     let [l, b, r, t] = g.visible;
     let size = [(r - l) * g.unit, (t - b) * g.unit];
@@ -70,18 +67,34 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
         view,
         height,
     };
-    let mut page = RawPage {
+    let page = RawPage {
         width,
         height,
         glyphs: Vec::new(),
         paths: Vec::new(),
         source_map: Vec::new(),
     };
+    Ok((projection, page))
+}
+
+/// 將頁面內容的繪製證據轉為版面輸入。原始檢視保留 PDF 軸向，相容檢視套用頁面旋轉。
+///
+/// 不含註解與表單欄位，見 [`annotations`]。
+///
+/// # Errors
+///
+/// 缺少字碼對照、度量或有效座標時停止。
+pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
+    let (projection, mut page) = prepare(scene, view)?;
+    let end = scene
+        .annotations
+        .first()
+        .map_or(scene.events.len(), |first| first.events.start);
     let mut previous_text = None;
-    for event in &scene.events {
+    for event in scene.events.get(..end).ok_or(Error::Malformed)? {
         match event {
             Event::Text(text) => {
-                if text.blend_mode != stardust_sea_pdf_engine::content::BlendMode::Normal
+                if text.blend_mode != BlendMode::Normal
                     || text.clip_id.is_some()
                     || !(opaque(text.fill_alpha) && opaque(text.stroke_alpha))
                 {
@@ -103,7 +116,7 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
             | Event::Hidden(_) => return Err(Error::Unsupported),
             Event::Path(path) => {
                 previous_text = None;
-                if path.blend_mode != stardust_sea_pdf_engine::content::BlendMode::Normal
+                if path.blend_mode != BlendMode::Normal
                     || path.clip_id.is_some()
                     || !(opaque(path.fill_alpha) && opaque(path.stroke_alpha))
                 {
@@ -119,6 +132,78 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
         }
     }
     Ok(page)
+}
+
+/// 把註解與表單欄位的文字加入 `page`，回傳有內容沒有納入的類型與數量。
+///
+/// 只納入文字。同時有文字與框線、底色的外觀，視為已納入。
+///
+/// # Errors
+///
+/// 超過資源上限時停止。單一註解無法投影時不影響其他註解。
+pub fn annotations(
+    scene: &Scene,
+    view: Request,
+    page: &mut RawPage,
+) -> Result<Vec<(AnnotationKind, usize)>> {
+    let (projection, _) = prepare(scene, view)?;
+    let mut omitted: Vec<(AnnotationKind, usize)> = Vec::new();
+    for annotation in &scene.annotations {
+        let (glyphs, sources) = (page.glyphs.len(), page.source_map.len());
+        let complete = match annotation_text(&projection, scene, annotation, page) {
+            Err(Error::Unsupported | Error::Malformed | Error::InvalidGeometry) => {
+                page.glyphs.truncate(glyphs);
+                page.source_map.truncate(sources);
+                false
+            }
+            complete => complete?,
+        };
+        if complete {
+            continue;
+        }
+        if let Some((_, count)) = omitted
+            .iter_mut()
+            .find(|(kind, _)| *kind == annotation.kind)
+        {
+            *count += 1;
+        } else {
+            append(&mut omitted, (annotation.kind, 1))?;
+        }
+    }
+    Ok(omitted)
+}
+
+/// 加入單一註解的文字。有內容無法以文字表達時回傳 `false`。
+fn annotation_text(
+    projection: &Projection,
+    scene: &Scene,
+    annotation: &Annotation,
+    page: &mut RawPage,
+) -> Result<bool> {
+    let before = page.glyphs.len();
+    let (mut drawing, mut picture) = (false, false);
+    let mut previous = None;
+    let mut next = annotation.events.start;
+    while next < annotation.events.end {
+        let event = scene.events.get(next).ok_or(Error::Malformed)?;
+        next += 1;
+        match event {
+            Event::Text(text) => {
+                if text.clip_id.is_some() {
+                    return Err(Error::Unsupported);
+                }
+                if !previous.is_some_and(|previous| same_text_paint(previous, text)) {
+                    append_text(projection, text, page)?;
+                }
+                previous = Some(text);
+            }
+            Event::Path(path) => drawing |= !path.glyph_path,
+            Event::Image(_) | Event::Shade(_) | Event::Tile(_) => picture = true,
+            Event::Hidden(end) => next = next.max(*end),
+            _ => {}
+        }
+    }
+    Ok(!picture && (!drawing || page.glyphs.len() > before))
 }
 
 #[expect(clippy::float_cmp, reason = "相容投影只交付完全不透明的事件")]
@@ -384,6 +469,8 @@ mod tests {
             clips: Vec::new(),
             masks: Vec::new(),
             missing: Vec::new(),
+            annotations: Vec::new(),
+            warnings: Vec::new(),
             events: vec![
                 Event::Text(make_text(source)),
                 Event::Text(make_text(Source { op: 8, ..source })),

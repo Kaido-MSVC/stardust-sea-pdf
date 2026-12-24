@@ -70,8 +70,8 @@ use stardust_sea_pdf::{convert, output};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pdf = std::fs::read("input.pdf")?;
     let cancel = AtomicBool::new(false);
-    let (pages, font_size) = convert::prepare(&pdf, &cancel)?;
-    output::commit_docx(Path::new("output.docx"), &pages, font_size, &cancel)?;
+    let document = convert::prepare(&pdf, &cancel)?;
+    output::commit_docx(Path::new("output.docx"), &document.pages, document.body_size, &cancel)?;
     Ok(())
 }
 ```

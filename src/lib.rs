@@ -38,8 +38,8 @@
 //! # std::fs::create_dir_all(&folder)?;
 //! # let target = folder.join("out.docx");
 //! let cancel = AtomicBool::new(false);
-//! let (pages, font_size) = convert::prepare(pdf, &cancel)?;
-//! output::commit_docx(&target, &pages, font_size, &cancel)?;
+//! let document = convert::prepare(pdf, &cancel)?;
+//! output::commit_docx(&target, &document.pages, document.body_size, &cancel)?;
 //! assert!(target.is_file());
 //! # std::fs::remove_dir_all(&folder)?;
 //! # Ok(())
@@ -54,6 +54,8 @@ pub mod model;
 pub mod output;
 pub mod pages;
 mod png;
+#[cfg(test)]
+mod testing;
 mod writer;
 
 /// 編譯 README 的範例。

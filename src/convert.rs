@@ -8,14 +8,25 @@ use stardust_sea_pdf_engine::{Limits, Request};
 use crate::model::PageLayout;
 use crate::{extract, layout};
 
-/// 產生相容頁面版面與文件主要字級。
+/// 一份文件的版面。
+#[derive(Debug)]
+pub struct Prepared {
+    pub pages: Vec<PageLayout>,
+    /// 文件主要字級。
+    pub body_size: f32,
+    /// 沒有納入的註解與表單欄位，附頁碼、類型與數量。
+    pub warnings: Vec<String>,
+}
+
+/// 產生相容頁面版面與文件主要字級。註解與表單欄位只納入文字。
 ///
 /// # Errors
 ///
 /// 視覺內容無法可靠投影、解析失敗、超限或取消。
-pub fn prepare(bytes: &[u8], cancel: &AtomicBool) -> Result<(Vec<PageLayout>, f32), String> {
+pub fn prepare(bytes: &[u8], cancel: &AtomicBool) -> Result<Prepared, String> {
     let mut pdf = PdfDocument::open(bytes, Limits::default(), cancel).map_err(|e| e.to_string())?;
     let mut pages = Vec::new();
+    let mut warnings = Vec::new();
     let mut count = 0_usize;
     pages
         .try_reserve_exact(pdf.pages().len())
@@ -23,7 +34,18 @@ pub fn prepare(bytes: &[u8], cancel: &AtomicBool) -> Result<(Vec<PageLayout>, f3
     for index in 0..pdf.pages().len() {
         let error = |code| format!("第 {} 頁相容投影失敗（{code:?}）", index + 1);
         let scene = pdf.read_scene(index).map_err(|e| e.to_string())?;
-        let raw = extract::rust::project(&scene, Request::Compatibility).map_err(error)?;
+        let mut raw = extract::rust::project(&scene, Request::Compatibility).map_err(error)?;
+        let omitted =
+            extract::rust::annotations(&scene, Request::Compatibility, &mut raw).map_err(error)?;
+        let number = index + 1;
+        for warning in &scene.warnings {
+            warnings.push(format!("第 {number} 頁警告：{warning}"));
+        }
+        for (kind, count) in omitted {
+            warnings.push(format!(
+                "第 {number} 頁警告：{count} 個{kind}的內容無法以文字表達，未納入 DOCX"
+            ));
+        }
         drop(scene);
         let data = extract::compatibility::project(raw).map_err(error)?;
         count = count
@@ -45,13 +67,86 @@ pub fn prepare(bytes: &[u8], cancel: &AtomicBool) -> Result<(Vec<PageLayout>, f3
         result.push(layout::analyze_with(&page, body_size, &running));
     }
     layout::merge_across_pages(&mut result);
-    Ok((result, body_size))
+    Ok(Prepared {
+        pages: result,
+        body_size,
+        warnings,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Block;
+    use crate::testing::{assemble, stream};
     use stardust_sea_pdf_engine::content::Event;
+
+    fn words(pages: &[PageLayout]) -> String {
+        let blocks = pages.iter().flat_map(|page| &page.blocks);
+        let paragraphs = blocks.filter_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
+        });
+        let runs = paragraphs.flat_map(|paragraph| &paragraph.runs);
+        runs.flat_map(|run| run.text.chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect()
+    }
+
+    /// 表單文字納入 DOCX，只有圖形、裁切不明與沒有外觀的註解列為警告。
+    #[test]
+    fn form_text_is_included_and_the_rest_is_reported() {
+        const FONT: &str = "/Resources << /Font << /F 5 0 R >> >>";
+        let form = |content: &str| {
+            let entries = format!("/Subtype /Form /BBox [0 0 100 20] {FONT}");
+            stream(&entries, content.as_bytes())
+        };
+        let text = "BT /F 10 Tf 2 5 Td";
+        let annotation = |entries: &str, y: u16, object: u8| {
+            format!(
+                "<< {entries} /Rect [20 {y} 120 {}] /AP << /N {object} 0 R >> >> ",
+                y + 20
+            )
+        };
+        let annots = [
+            annotation("/Subtype /Widget /FT /Tx /V (Name)", 150, 6),
+            annotation("/Subtype /Highlight", 120, 7),
+            annotation("/Subtype /Stamp", 90, 8),
+            annotation("/Subtype /FreeText", 60, 9),
+            "<< /Subtype /Widget /FT /Tx /V (secret) /Rect [20 30 120 50] >>".to_owned(),
+        ];
+        let page = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R {FONT} \
+             /Annots [{}] >>",
+            annots.concat()
+        );
+        let pdf = assemble(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+            page.into_bytes(),
+            stream("", b"BT /F 10 Tf 20 180 Td (Page) Tj ET"),
+            b"<< /Type /Font /Subtype /TrueType /BaseFont /Synthetic /FirstChar 0 /LastChar 0 \
+              /Widths [0] /Encoding /WinAnsiEncoding /FontDescriptor << /Type /FontDescriptor \
+              /FontName /Synthetic /Flags 32 /Ascent 800 /Descent -200 /MissingWidth 500 >> >>"
+                .to_vec(),
+            form(&format!(
+                "0 0 100 20 re S /Tx BMC q {text} (Name) Tj ET Q EMC"
+            )),
+            form("1 1 0 rg 0 0 100 20 re f"),
+            form(&format!("0 0 m 50 20 l 100 0 l h W n {text} (Clip) Tj ET")),
+            form(&format!("1 0 0 rg {text} (Memo) Tj ET")),
+        ]);
+        let document = prepare(&pdf, &AtomicBool::new(false)).expect("版面");
+        assert_eq!(words(&document.pages), "PageNameMemo");
+        assert_eq!(
+            document.warnings,
+            [
+                "第 1 頁警告：1 個文字欄位有可見內容但檔案沒有提供外觀，未畫出",
+                "第 1 頁警告：1 個螢光筆（Highlight）的內容無法以文字表達，未納入 DOCX",
+                "第 1 頁警告：1 個印章（Stamp）的內容無法以文字表達，未納入 DOCX",
+            ]
+        );
+    }
 
     #[test]
     fn identity_v_survives_scene_projection_layout_and_docx() {
@@ -76,19 +171,11 @@ mod tests {
         assert_eq!(scene.events.len(), 3);
         let raw = extract::rust::project(&scene, Request::Compatibility).expect("相容投影");
         assert_eq!(raw.glyphs.len(), 3);
-        let (pages, size) = prepare(pdf, &cancel).expect("產品相容入口");
-        let chars: String = pages[0]
-            .blocks
-            .iter()
-            .flat_map(|block| match block {
-                crate::model::Block::Paragraph(paragraph) => paragraph.runs.as_slice(),
-                _ => &[],
-            })
-            .flat_map(|run| run.text.chars())
-            .filter(|ch| !ch.is_whitespace())
-            .collect();
-        assert_eq!(chars, "漢漢漢");
-        let docx = crate::writer::write_docx(&pages, size, Vec::new(), &cancel)
+        let Prepared {
+            pages, body_size, ..
+        } = prepare(pdf, &cancel).expect("產品相容入口");
+        assert_eq!(words(&pages), "漢漢漢");
+        let docx = crate::writer::write_docx(&pages, body_size, Vec::new(), &cancel)
             .expect("垂直文字輸出 DOCX");
         assert!(docx.starts_with(b"PK\x03\x04"));
     }

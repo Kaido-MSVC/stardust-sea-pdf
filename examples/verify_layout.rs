@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancel = AtomicBool::new(false);
     for (name, pages, tables) in fixtures {
         let bytes = fs::read(root.join(name))?;
-        let (layout, _) = convert::prepare(&bytes, &cancel)?;
+        let layout = convert::prepare(&bytes, &cancel)?.pages;
         let count = layout
             .iter()
             .flat_map(|page| &page.blocks)

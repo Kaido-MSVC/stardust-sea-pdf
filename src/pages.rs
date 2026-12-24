@@ -135,9 +135,12 @@ fn each(
         let page = Page::read(&mut pdf, index, dpi);
         let parsed = start.elapsed();
         let start = Instant::now();
-        let image = page.and_then(|page| page.render(cancel));
+        let image = page.and_then(|page| {
+            let image = page.render(cancel)?;
+            Ok((image, page.warnings().to_vec()))
+        });
         let rendered = start.elapsed();
-        let image = match image {
+        let (image, warnings) = match image {
             Ok(image) => image,
             Err(error) if error.is_cancelled() => return Err("已取消".into()),
             Err(error) => {
@@ -166,6 +169,9 @@ fn each(
             start.elapsed().as_secs_f64() * 1e3,
         )
         .map_err(write)?;
+        for warning in warnings {
+            writeln!(report, "第 {number} 頁警告：{warning}").map_err(write)?;
+        }
     }
     Ok(outcome)
 }

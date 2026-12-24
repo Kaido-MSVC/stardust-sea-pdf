@@ -5,6 +5,7 @@ use crate::Limits as Parsing;
 use crate::content::BlendMode;
 use crate::document::PdfDocument;
 
+mod annotations;
 mod color;
 mod effects;
 mod images;
@@ -34,6 +35,17 @@ fn document(content: &str, side: f64, objects: &[Vec<u8>]) -> Vec<u8> {
 ///
 /// `extra` 若有 `ExtGState`，其項目併入既有的狀態。
 fn resourced(content: &str, side: f64, extra: &str, objects: &[Vec<u8>]) -> Vec<u8> {
+    page_with(content, side, extra, ["", ""], objects)
+}
+
+/// 與 [`resourced`] 相同，另加 Catalog 與頁面字典的項目。
+fn page_with(
+    content: &str,
+    side: f64,
+    extra: &str,
+    [catalog, page]: [&str; 2],
+    objects: &[Vec<u8>],
+) -> Vec<u8> {
     const STATES: &str = "/ExtGState << /H << /ca .5 /CA .5 >> /M << /BM /Multiply >>";
     let extra = if extra.contains("/ExtGState <<") {
         extra.replacen("/ExtGState <<", STATES, 1)
@@ -46,11 +58,11 @@ fn resourced(content: &str, side: f64, extra: &str, objects: &[Vec<u8>]) -> Vec<
         write!(names, "/X{index} {} 0 R ", index + 8).expect("寫入字串");
     }
     let mut bodies = vec![
-        plain("<< /Type /Catalog /Pages 2 0 R >>"),
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>").into_bytes(),
         plain("<< /Type /Pages /Count 1 /Kids [3 0 R] >>"),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {side} {side}] /Contents 4 0 R \
-             /Resources << {extra} /Font << /F 5 0 R >> /XObject << {names}>> >> >>"
+             {page} /Resources << {extra} /Font << /F 5 0 R >> /XObject << {names}>> >> >>"
         )
         .into_bytes(),
         stream("", content.as_bytes()),

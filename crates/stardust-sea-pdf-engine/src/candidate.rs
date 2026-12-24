@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::BufferPool;
-use crate::content::Scene;
+use crate::content::{Scene, Warning};
 use crate::document::{PdfDocument, ReadError};
 use crate::render::page;
 use crate::{Error, Geometry, Result, Rotation};
@@ -212,6 +212,14 @@ impl Page {
             size: self.size,
             pool: Rc::clone(&self.pool),
         })
+    }
+}
+
+impl Page {
+    /// 沒有如實畫出的註解與表單欄位。
+    #[must_use]
+    pub fn warnings(&self) -> &[Warning] {
+        &self.scene.warnings
     }
 }
 

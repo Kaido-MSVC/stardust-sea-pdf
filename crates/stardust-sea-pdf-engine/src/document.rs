@@ -268,7 +268,7 @@ impl<'a> PdfDocument<'a> {
             interpreter.trace = Trace::new(data.pool(), page.visible);
         }
         let scene = interpreter
-            .read(&data, &spans, resources, page.geometry)
+            .read(page.object, &data, &spans, resources, page.geometry)
             .map_err(|code| {
                 let (object, offset) = interpreter
                     .current
