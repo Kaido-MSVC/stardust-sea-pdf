@@ -6,20 +6,27 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::sync::atomic::Ordering;
 
-use stardust_sea_pdf_engine::candidate::{Area, Failure};
+use stardust_sea_pdf_engine::candidate::{Area, Failure, Image};
 use stardust_sea_pdf_engine::content::{Event, Scene};
 use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::image::Placement;
 use stardust_sea_pdf_engine::{self as engine, Buffer};
 
 use crate::layout::figures::Region;
-use crate::model::{Picture, PictureFormat, Rect};
+use crate::model::{Picture, PictureFormat, Placement as Position, Rect};
 use crate::png::Encoder;
 
 /// 一份文件內所有圖片檔的合計上限。
 const MAX_TOTAL: usize = 96 << 20;
 /// 單一區域輸出的邊長上限，超過時降低解析度。
 const MAX_SIDE: f64 = 4000.;
+
+/// 裁切時四周保留的透明像素，避免縮放時切到邊緣。
+const MARGIN: usize = 3;
+/// 相距超過此距離的內容分開輸出，單位為 pt。
+const GAP: f64 = 18.;
+/// 一個區域最多分成的圖片數。
+const MAX_PARTS: usize = 16;
 
 /// 圖片無法產生的原因。
 #[derive(Debug)]
@@ -92,6 +99,10 @@ struct Edges {
     encoder: Encoder,
     /// 上一列、目前這一列與下一列的原始像素，沒有時為空。
     rows: [Vec<u8>; 3],
+    /// 各列是否有看得見的像素。
+    inked: [bool; 3],
+    /// 三列在同一欄的不透明度聯集。
+    near: Vec<u8>,
     output: Vec<u8>,
 }
 
@@ -100,6 +111,8 @@ impl Edges {
         Ok(Self {
             encoder: Encoder::compact(size)?,
             rows: Default::default(),
+            inked: [false; 3],
+            near: Vec::new(),
             output: Vec::new(),
         })
     }
@@ -107,6 +120,7 @@ impl Edges {
     fn row(&mut self, row: &[u8]) -> std::io::Result<()> {
         self.advance();
         self.rows[2].extend_from_slice(row);
+        self.inked[2] = row.chunks_exact(4).any(|pixel| pixel[3] != 0);
         self.emit()
     }
 
@@ -119,6 +133,8 @@ impl Edges {
     fn advance(&mut self) {
         self.rows.rotate_left(1);
         self.rows[2].clear();
+        self.inked.rotate_left(1);
+        self.inked[2] = false;
     }
 
     fn emit(&mut self) -> std::io::Result<()> {
@@ -126,11 +142,33 @@ impl Edges {
         if current.is_empty() {
             return Ok(());
         }
-        self.output.clone_from(current);
-        for (x, pixel) in self.output.chunks_exact_mut(4).enumerate() {
-            if pixel[3] == 0 {
-                pixel[..3].copy_from_slice(&beside(&self.rows, x));
+        self.output.clear();
+        if self.inked == [false; 3] {
+            // 附近沒有內容，整列都是透明的白色。
+            let pixels = std::iter::repeat_n([255, 255, 255, 0], current.len() / 4);
+            self.output.extend(pixels.flatten());
+            return self.encoder.row(&self.output);
+        }
+        self.output.extend_from_slice(current);
+        self.near.clear();
+        self.near.resize(current.len() / 4, 0);
+        for row in &self.rows {
+            for (near, pixel) in self.near.iter_mut().zip(row.chunks_exact(4)) {
+                *near |= pixel[3];
             }
+        }
+        let mut left = 0;
+        for (x, pixel) in self.output.chunks_exact_mut(4).enumerate() {
+            let right = self.near.get(x + 1).copied().unwrap_or_default();
+            if pixel[3] == 0 {
+                let color = if left | self.near[x] | right == 0 {
+                    [255; 3]
+                } else {
+                    beside(&self.rows, x)
+                };
+                pixel[..3].copy_from_slice(&color);
+            }
+            left = self.near[x];
         }
         self.encoder.row(&self.output)
     }
@@ -166,19 +204,19 @@ pub(crate) struct Source<'a, 'pdf> {
 }
 
 impl Source<'_, '_> {
-    /// 取得區域的圖片與實際範圍。
+    /// 取得區域的圖片與實際範圍。看不見任何內容時為空，相距較遠的內容分成多張。
     ///
-    /// 第三個值表示內容經過重新繪製，不是原本的點陣圖。
+    /// 第二個值表示內容經過重新繪製，不是原本的點陣圖。
     pub(crate) fn region(
         &self,
         region: &Region,
         store: &mut Store,
-    ) -> Outcome<(usize, Rect, bool)> {
+    ) -> Outcome<(Vec<(usize, Rect)>, bool)> {
         if region.bitmap {
             let event = region.events.first().map(|range| range.start);
             if let Some(Event::Image(placement)) = event.and_then(|i| self.scene.events.get(i)) {
-                if let Some((index, bounds)) = self.bitmap(placement, region.bounds, store)? {
-                    return Ok((index, bounds, false));
+                if let Some(picture) = self.bitmap(placement, region.bounds, store)? {
+                    return Ok((vec![picture], false));
                 }
             }
         }
@@ -203,16 +241,44 @@ impl Source<'_, '_> {
                 events.fill(false);
             }
         }
-        let (index, bounds) = self.draw(region.bounds, &skip, store)?;
-        Ok((index, bounds, !region.bitmap))
+        let (image, bounds) = self.draw(region.bounds, &skip)?;
+        let [width, height] = image.size();
+        let whole = [0, 0, width, height];
+        let parts = match region.placement {
+            // 標籤與行內位置以整個範圍為準。
+            _ if !region.labels.is_empty() => vec![whole],
+            Position::Inline => vec![whole],
+            // 文字不繞排的圖片分開後，不影響其他內容。
+            Position::Behind | Position::Front => {
+                split(&Mask::new(&image), GAP / f64::from(bounds.width()))
+            }
+            Position::Flow | Position::Beside => {
+                trim(&Mask::new(&image), whole).into_iter().collect()
+            }
+        };
+        let mut pictures = Vec::with_capacity(parts.len());
+        for part in parts {
+            let part = [
+                part[0].saturating_sub(MARGIN),
+                part[1].saturating_sub(MARGIN),
+                (part[2] + MARGIN).min(width),
+                (part[3] + MARGIN).min(height),
+            ];
+            let index = self.encode(&image, part, store)?;
+            pictures.push((index, inner(bounds, [width, height], part)));
+        }
+        Ok((pictures, !region.bitmap))
     }
 
     /// 將整頁內容畫成一張圖片。
     pub(crate) fn page(&self, bounds: Rect, store: &mut Store) -> Outcome<(usize, Rect)> {
-        self.draw(bounds, &[], store)
+        let (image, bounds) = self.draw(bounds, &[])?;
+        let [width, height] = image.size();
+        let index = self.encode(&image, [0, 0, width, height], store)?;
+        Ok((index, bounds))
     }
 
-    fn draw(&self, bounds: Rect, skip: &[bool], store: &mut Store) -> Outcome<(usize, Rect)> {
+    fn draw(&self, bounds: Rect, skip: &[bool]) -> Outcome<(Image, Rect)> {
         let side = f64::from(bounds.width().max(bounds.height()));
         let area = Area {
             bounds: [bounds.x0, bounds.y0, bounds.x1, bounds.y1].map(f64::from),
@@ -226,16 +292,20 @@ impl Source<'_, '_> {
                     Failure::Render { code, .. } | Failure::Size(code) => Refusal::from(code),
                     _ => Refusal::Unsupported,
                 })?;
-        let mut encoder = Edges::new(image.size())?;
+        Ok((image, rect(bounds)?))
+    }
+
+    fn encode(&self, image: &Image, part: [usize; 4], store: &mut Store) -> Outcome<usize> {
+        let [left, top, right, bottom] = part;
+        let mut encoder = Edges::new([right - left, bottom - top])?;
         image
-            .rows(self.pdf.cancel_flag(), |row| {
+            .part(part, self.pdf.cancel_flag(), |row| {
                 encoder.row(row).map_err(|_| engine::Error::Render)
             })
             .map_err(Refusal::from)?;
         let mut data = self.pdf.buffer();
         encoder.finish(&mut data)?;
-        let index = store.add(PictureFormat::Png, data)?;
-        Ok((index, rect(bounds)?))
+        store.add(PictureFormat::Png, data)
     }
 
     /// 直接取用點陣圖的像素。傾斜放置時為 `None`，改由區域繪製。
@@ -290,6 +360,149 @@ impl Source<'_, '_> {
         let index = store.add(PictureFormat::Png, data)?;
         Ok(Some((index, view.area(crop))))
     }
+}
+
+/// 像素範圍 `part` 在頁面上的位置。
+fn inner(bounds: Rect, [width, height]: [usize; 2], part: [usize; 4]) -> Rect {
+    let x = |index| bounds.x0 + bounds.width() * ratio(index, width);
+    let y = |index| bounds.y0 + bounds.height() * ratio(index, height);
+    Rect {
+        x0: x(part[0]),
+        y0: y(part[1]),
+        // 沒有裁切的一側維持原本的座標。
+        x1: if part[2] == width {
+            bounds.x1
+        } else {
+            x(part[2])
+        },
+        y1: if part[3] == height {
+            bounds.y1
+        } else {
+            y(part[3])
+        },
+    }
+}
+
+/// 每個像素的不透明度，供重複掃描。
+struct Mask {
+    alpha: Vec<u8>,
+    size: [usize; 2],
+}
+
+impl Mask {
+    fn new(image: &Image) -> Self {
+        let size @ [width, height] = image.size();
+        let mut alpha = Vec::with_capacity(width * height);
+        for row in (0..height).filter_map(|y| image.alpha(y)) {
+            alpha.extend(row);
+        }
+        Self { alpha, size }
+    }
+
+    /// 範圍內各列與各欄是否有看得見的像素。
+    fn inked(&self, [left, top, right, bottom]: [usize; 4]) -> [Vec<bool>; 2] {
+        let mut columns = vec![0; right - left];
+        let lines = self.alpha.chunks_exact(self.size[0]);
+        let rows = lines.take(bottom).skip(top).map(|line| {
+            let line = &line[left..right];
+            for (column, alpha) in columns.iter_mut().zip(line) {
+                *column |= alpha;
+            }
+            line.iter().fold(0, |any, alpha| any | alpha) != 0
+        });
+        let rows = rows.collect();
+        [
+            rows,
+            columns.into_iter().map(|column| column != 0).collect(),
+        ]
+    }
+}
+
+/// 縮小到有內容的範圍，沒有內容時為 `None`。
+fn trim(mask: &Mask, area: [usize; 4]) -> Option<[usize; 4]> {
+    let [rows, columns] = mask.inked(area);
+    let ends = |line: &[bool]| {
+        let first = line.iter().position(|&ink| ink)?;
+        Some((first, line.iter().rposition(|&ink| ink)? + 1))
+    };
+    let (top, bottom) = ends(&rows)?;
+    let (left, right) = ends(&columns)?;
+    let [x, y, ..] = area;
+    Some([x + left, y + top, x + right, y + bottom])
+}
+
+/// 依寬度達 `gap` 的空白帶分開，`gap` 是與圖片寬度的比例。面積沒有減少一半以上時不分開。
+fn split(mask: &Mask, gap: f64) -> Vec<[usize; 4]> {
+    let [width, height] = mask.size;
+    let Some(whole) = trim(mask, [0, 0, width, height]) else {
+        return Vec::new();
+    };
+    let area = |[left, top, right, bottom]: [usize; 4]| (right - left) * (bottom - top);
+    let mut gap = pixels(gap, width).max(2 * MARGIN + 1);
+    while gap < width.max(height) {
+        let mut parts = Vec::new();
+        cut(mask, whole, gap, &mut parts);
+        if parts.len() <= MAX_PARTS {
+            let total: usize = parts.iter().copied().map(area).sum();
+            return if 2 * total <= area(whole) {
+                parts
+            } else {
+                vec![whole]
+            };
+        }
+        // 分得太細時只在更寬的空白處分開。
+        gap *= 2;
+    }
+    vec![whole]
+}
+
+/// 先由上往下、再由左往右，在空白帶處遞迴分開。`area` 的四邊都有內容。
+fn cut(mask: &Mask, area: [usize; 4], gap: usize, parts: &mut Vec<[usize; 4]>) {
+    let [left, top, ..] = area;
+    let [rows, columns] = mask.inked(area);
+    for (axis, line, start) in [(1, rows, top), (0, columns, left)] {
+        let pieces = runs(&line, gap);
+        if pieces.len() < 2 {
+            continue;
+        }
+        for (from, to) in pieces {
+            // 已經太多，由呼叫端放寬條件。
+            if parts.len() > MAX_PARTS {
+                return;
+            }
+            let mut piece = area;
+            piece[axis] = start + from;
+            piece[axis + 2] = start + to;
+            if let Some(piece) = trim(mask, piece) {
+                cut(mask, piece, gap, parts);
+            }
+        }
+        return;
+    }
+    parts.push(area);
+}
+
+/// 以連續 `gap` 個以上的空白分開的區段。
+fn runs(line: &[bool], gap: usize) -> Vec<(usize, usize)> {
+    let mut output: Vec<(usize, usize)> = Vec::new();
+    for (index, _) in line.iter().enumerate().filter(|(_, ink)| **ink) {
+        match output.last_mut() {
+            Some((_, end)) if index - *end < gap => *end = index + 1,
+            _ => output.push((index, index + 1)),
+        }
+    }
+    output
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "結果限制於 0 至像素數"
+)]
+fn pixels(part: f64, count: usize) -> usize {
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    (part * f64::from(count)).clamp(0., f64::from(count)) as usize
 }
 
 #[expect(

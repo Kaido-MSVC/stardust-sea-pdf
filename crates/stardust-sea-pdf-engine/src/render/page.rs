@@ -79,17 +79,41 @@ impl Canvas {
         }))
     }
 
+    /// 第 `y` 列各像素的不透明度。
+    pub(crate) fn alpha(&self, y: usize) -> Option<impl DoubleEndedIterator<Item = u8> + '_> {
+        let start = y.checked_mul(self.width)?;
+        let row = self.pixels.get(start..start.checked_add(self.width)?)?;
+        Some(row.iter().map(|pixel| pixel[3]))
+    }
+
     /// 由上而下逐列交付直通 alpha 的 RGBA8。
     pub(crate) fn rows(
         self,
         pool: &Rc<BufferPool>,
         cancel: &AtomicBool,
+        sink: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let height = self.pixels.len() / self.width.max(1);
+        self.part([0, 0, self.width, height], pool, cancel, sink)
+    }
+
+    /// 與 [`Self::rows`] 相同，只交付範圍 `[左, 上, 右, 下]`。
+    pub(crate) fn part(
+        &self,
+        [left, top, right, bottom]: [usize; 4],
+        pool: &Rc<BufferPool>,
+        cancel: &AtomicBool,
         mut sink: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         cancelled(cancel)?;
+        let count = bottom.checked_sub(top).ok_or(Error::InvalidGeometry)?;
+        let width = right.checked_sub(left).ok_or(Error::InvalidGeometry)?;
         let mut row = ManagedVec::new(pool);
-        row.resize(self.width.checked_mul(4).ok_or(Error::Limit)?, 0_u8)?;
-        for source in self.pixels.chunks_exact(self.width) {
+        row.resize(width.checked_mul(4).ok_or(Error::Limit)?, 0_u8)?;
+        let mut lines = self.pixels.chunks_exact(self.width.max(1)).skip(top);
+        for _ in 0..count {
+            let source = lines.next().and_then(|line| line.get(left..right));
+            let source = source.ok_or(Error::InvalidGeometry)?;
             cancelled(cancel)?;
             for (&pixel, output) in source.iter().zip(row.chunks_exact_mut(4)) {
                 output.copy_from_slice(&straight(pixel));

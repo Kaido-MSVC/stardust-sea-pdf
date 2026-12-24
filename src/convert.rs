@@ -10,7 +10,6 @@ use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::{self as engine, InstalledFonts, Limits, Request};
 
 use crate::error::{Error, Progress, Result};
-use crate::layout::figures::Region;
 use crate::model::{Figure, PageData, PageLayout, Picture, Placement, Rect};
 use crate::pictures::{Refusal, Source, Store};
 use crate::raw_page::RawPage;
@@ -221,9 +220,18 @@ fn read_page(
     for region in regions {
         let glyphs = region.glyphs;
         match source.region(&region, store) {
-            Ok((picture, bbox, drawn)) => {
-                redrawn += usize::from(drawn && !glyphs);
-                data.figures.push(figure(region, bbox, Some(picture)));
+            Ok((pictures, drawn)) => {
+                redrawn += usize::from(drawn && !glyphs && !pictures.is_empty());
+                let placement = region.placement;
+                // 有標籤的區域不裁切，一定只有一張圖片。
+                let mut labels = region.labels;
+                let figures = pictures.into_iter().map(|(picture, bbox)| Figure {
+                    bbox,
+                    picture: Some(picture),
+                    labels: std::mem::take(&mut labels),
+                    placement,
+                });
+                data.figures.extend(figures);
             }
             Err(refusal) => {
                 if let Some(error) = refused(&refusal) {
@@ -232,8 +240,12 @@ fn read_page(
                 missing += 1;
                 if !region.labels.is_empty() {
                     // 圖形無法繪製時仍保留其中的文字。
-                    let bounds = region.bounds;
-                    data.figures.push(figure(region, bounds, None));
+                    data.figures.push(Figure {
+                        bbox: region.bounds,
+                        picture: None,
+                        labels: region.labels,
+                        placement: region.placement,
+                    });
                 }
             }
         }
@@ -252,15 +264,6 @@ fn read_page(
         .map(|(_, cause)| cause),
     );
     Ok((data, causes))
-}
-
-fn figure(region: Region, bbox: Rect, picture: Option<usize>) -> Figure {
-    Figure {
-        bbox,
-        picture,
-        labels: region.labels,
-        placement: region.placement,
-    }
 }
 
 /// 可取出的文字不少於無法對照的字形。
@@ -313,6 +316,7 @@ mod tests {
     use crate::model::Block;
     use crate::testing::{assemble, stream};
     use stardust_sea_pdf_engine::content::Event;
+    use std::fmt::Write as _;
 
     fn words(pages: &[PageLayout]) -> String {
         let blocks = pages.iter().flat_map(|page| &page.blocks);
@@ -572,9 +576,146 @@ mod tests {
             };
             let mut store = Store::default();
             assert_eq!(regions.len(), 1);
-            let (part, bounds, _) = source.region(&regions[0], &mut store).expect("區域");
+            let (parts, _) = source.region(&regions[0], &mut store).expect("區域");
+            let [(part, bounds)] = parts[..] else {
+                panic!("{content} {kind}：應為一張圖片");
+            };
             let (page, _) = source.page(bounds, &mut store).expect("頁面");
             assert_eq!(part, page, "{content} {kind}：像素相同時只保留一份");
+        }
+    }
+
+    /// 還原逐列濾鏡後的寬、高與 RGBA8。
+    fn decode(png: &[u8]) -> ([usize; 2], Vec<u8>) {
+        let number = |at: usize| -> usize {
+            let bytes = png[at..at + 4].try_into().expect("邊長");
+            u32::from_be_bytes(bytes).try_into().expect("邊長")
+        };
+        let size = [number(16), number(20)];
+        let start = png
+            .windows(4)
+            .position(|part| part == b"IDAT")
+            .expect("資料")
+            + 4;
+        let mut raw = Vec::new();
+        let mut decoder = flate2::read::ZlibDecoder::new(&png[start..]);
+        std::io::Read::read_to_end(&mut decoder, &mut raw).expect("解壓");
+        let stride = size[0] * 4;
+        let mut pixels: Vec<u8> = Vec::new();
+        for (y, row) in raw.chunks_exact(stride + 1).enumerate() {
+            for (x, value) in row[1..].iter().enumerate() {
+                let at = |dx: usize, dy: usize| match (x.checked_sub(dx), y.checked_sub(dy)) {
+                    (Some(x), Some(y)) => i32::from(pixels[y * stride + x]),
+                    _ => 0,
+                };
+                let (left, up, corner) = (at(4, 0), at(0, 1), at(4, 1));
+                let predicted = match row[0] {
+                    1 => left,
+                    2 => up,
+                    4 => {
+                        let near = |value: i32| (left + up - corner - value).abs();
+                        [left, up, corner]
+                            .into_iter()
+                            .min_by_key(|value| near(*value))
+                            .expect("三個候選")
+                    }
+                    _ => 0,
+                };
+                pixels.push(value.wrapping_add(u8::try_from(predicted).expect("位元組")));
+            }
+        }
+        (size, pixels)
+    }
+
+    /// 分開輸出的圖片合成到白底後，與整張繪製的像素相同，空白處不輸出。
+    #[test]
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "測試座標為小的正數"
+    )]
+    fn distant_shapes_are_split_without_changing_pixels() {
+        let mut content = String::from("BT /F 10 Tf 200 350 Td (Text) Tj ET /G gs\n");
+        for row in 0..65_u32 {
+            for (column, x) in [20_u32, 27, 370, 377].into_iter().enumerate() {
+                let y = 20 + row * 10 + row / 40 * 60;
+                let red = f64::from(row) / 65.;
+                let step = f64::from(u32::try_from(column).expect("欄")) / 4.;
+                writeln!(
+                    content,
+                    "{red:.2} {step} 0.5 rg {x} {y} m {} {y} l {x} {} l f",
+                    x + 3,
+                    y + 3
+                )
+                .expect("字串");
+            }
+        }
+        let pdf = assemble(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 760] /Contents 4 0 R /Resources \
+              << /ExtGState << /G << /ca 0.6 >> >> /Font << /F 5 0 R >> >> >>"
+                .to_vec(),
+            stream("", content.as_bytes()),
+            b"<< /Type /Font /Subtype /TrueType /BaseFont /Synthetic /FirstChar 0 /LastChar 0 \
+              /Widths [0] /Encoding /WinAnsiEncoding /FontDescriptor << /Type /FontDescriptor \
+              /FontName /Synthetic /Flags 32 /Ascent 800 /Descent -200 /MissingWidth 500 >> >>"
+                .to_vec(),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let mut document = PdfDocument::open(&pdf, Limits::default(), &cancel).expect("合成 PDF");
+        let scene = document.read_scene(0).expect("場景");
+        let raw = extract::rust::project(&scene, Request::Compatibility).expect("投影");
+        let (_, regions) = extract::compatibility::project(raw);
+        assert_eq!(regions.len(), 1);
+        let source = Source {
+            pdf: &document,
+            input: &pdf,
+            scene: &scene,
+            dpi: 144.,
+        };
+        let mut store = Store::default();
+        let (parts, _) = source.region(&regions[0], &mut store).expect("區域");
+        assert_eq!(parts.len(), 4, "左右兩欄，各有一段較大的間距");
+
+        let texts: Vec<_> = (scene.events.iter())
+            .map(|event| matches!(event, Event::Text(_)))
+            .collect();
+        let area = engine::candidate::Area {
+            bounds: [0., 0., 400., 760.],
+            dpi: 144.,
+            skip: &texts,
+        };
+        let (whole, _) = document.render_area(&scene, &area).expect("整頁");
+        let [width, height] = whole.size();
+        let mut merged = vec![[255_u8; 3]; width * height];
+        let pictures = store.finish();
+        let mut covered = 0;
+        for (index, bbox) in parts {
+            let ([w, h], pixels) = decode(&pictures[index].data);
+            covered += w * h;
+            let (left, top) = (
+                (bbox.x0 * 2.).round() as usize,
+                (bbox.y0 * 2.).round() as usize,
+            );
+            for (at, pixel) in pixels.chunks_exact(4).enumerate() {
+                let alpha = u32::from(pixel[3]);
+                let target = &mut merged[(top + at / w) * width + left + at % w];
+                for (channel, value) in target.iter_mut().zip(pixel) {
+                    let mixed = (u32::from(*value) * alpha + 255 * (255 - alpha) + 127) / 255;
+                    *channel = u8::try_from(mixed).expect("位元組");
+                }
+            }
+            assert!(h < height);
+        }
+        assert!(covered * 8 < width * height, "{covered}");
+        for (y, row) in merged.chunks_exact(width).enumerate() {
+            for (x, (got, want)) in row.iter().zip(whole.over_white(y).expect("列")).enumerate() {
+                // 直通 alpha 還原時最多差一階。
+                let same = got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1);
+                assert!(same, "{x},{y}：{got:?} {want:?}");
+            }
         }
     }
 

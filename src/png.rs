@@ -14,6 +14,8 @@ pub(crate) struct Encoder {
     data: ZlibEncoder<Vec<u8>>,
     /// 選擇逐列濾鏡時的前一列，`None` 表示一律不使用濾鏡。
     previous: Option<Vec<u8>>,
+    /// 各種濾鏡的結果，逐列重複使用。
+    trials: [Vec<u8>; 3],
 }
 
 impl Encoder {
@@ -46,6 +48,7 @@ impl Encoder {
             rows: 0,
             data: ZlibEncoder::new(Vec::new(), level),
             previous: filtered.then(|| vec![0; stride]),
+            trials: Default::default(),
         })
     }
 
@@ -63,10 +66,16 @@ impl Encoder {
         }
         self.rows += 1;
         if let Some(previous) = &mut self.previous {
-            let (kind, filtered) = best_filter(row, previous);
+            let kind = best_filter(row, previous, &mut self.trials);
             previous.copy_from_slice(row);
+            let filtered = match kind {
+                1 => &self.trials[0],
+                2 => &self.trials[1],
+                4 => &self.trials[2],
+                _ => row,
+            };
             self.data.write_all(&[kind])?;
-            return self.data.write_all(&filtered);
+            return self.data.write_all(filtered);
         }
         // 每列以濾鏡 0 開頭。
         self.data.write_all(&[0])?;
@@ -97,47 +106,47 @@ impl Encoder {
     }
 }
 
-/// 差值絕對值總和最小的濾鏡：無、左、上、Paeth。
-fn best_filter(row: &[u8], previous: &[u8]) -> (u8, Vec<u8>) {
-    let mut best: Option<(u64, u8, Vec<u8>)> = None;
-    for kind in [0, 1, 2, 4] {
-        let filtered: Vec<u8> = row
-            .iter()
-            .enumerate()
-            .map(|(index, &value)| {
-                let left = index.checked_sub(4).map_or(0, |i| row[i]);
-                let up = previous[index];
-                let corner = index.checked_sub(4).map_or(0, |i| previous[i]);
-                value.wrapping_sub(match kind {
-                    1 => left,
-                    2 => up,
-                    4 => paeth(left, up, corner),
-                    _ => 0,
-                })
-            })
-            .collect();
-        let cost = filtered
-            .iter()
-            .map(|&value| u64::from(value.min(value.wrapping_neg())))
-            .sum();
-        if best.as_ref().is_none_or(|(known, ..)| cost < *known) {
-            best = Some((cost, kind, filtered));
-        }
+/// 差值絕對值總和最小的濾鏡：無、左、上、Paeth。後三種的結果寫入 `trials`。
+fn best_filter(row: &[u8], previous: &[u8], trials: &mut [Vec<u8>; 3]) -> u8 {
+    const BLANK: [u8; 4] = [0; 4];
+    let cost = |line: &[u8]| -> u64 {
+        let costs = line.iter().map(|&value| value.min(value.wrapping_neg()));
+        costs.map(u64::from).sum()
+    };
+    for trial in &mut *trials {
+        trial.clear();
     }
-    best.map_or_else(|| (0, row.to_vec()), |(_, kind, filtered)| (kind, filtered))
+    let [sub, up, paeth] = trials;
+    let above = row.iter().zip(previous);
+    up.extend(above.map(|(value, up)| value.wrapping_sub(*up)));
+    // 與上一列相同，常見於整片空白。
+    if up.iter().all(|&value| value == 0) {
+        return 2;
+    }
+    let left = || BLANK.iter().chain(row);
+    sub.extend(row.iter().zip(left()).map(|(a, b)| a.wrapping_sub(*b)));
+    let (head, body) = row.split_at(row.len().min(4));
+    // 第一個像素的左方與左上方視為零，預測值等於上方。
+    paeth.extend(&up[..head.len()]);
+    let around = row.iter().zip(&previous[head.len()..]).zip(previous);
+    let predicted = body.iter().zip(around);
+    paeth.extend(predicted.map(|(value, ((&a, &b), &c))| value.wrapping_sub(predict(a, b, c))));
+    let costs = [
+        (cost(row), 0),
+        (cost(sub), 1),
+        (cost(up), 2),
+        (cost(paeth), 4),
+    ];
+    let best = costs.into_iter().min_by_key(|(cost, _)| *cost);
+    best.map_or(0, |(_, kind)| kind)
 }
 
-fn paeth(left: u8, up: u8, corner: u8) -> u8 {
+/// Paeth 預測值。
+fn predict(left: u8, up: u8, corner: u8) -> u8 {
     let [a, b, c] = [left, up, corner].map(i16::from);
-    let estimate = a + b - c;
-    let distance = [a, b, c].map(|value| (estimate - value).abs());
-    if distance[0] <= distance[1] && distance[0] <= distance[2] {
-        left
-    } else if distance[1] <= distance[2] {
-        up
-    } else {
-        corner
-    }
+    let (pa, pb, pc) = ((b - c).abs(), (a - c).abs(), (a + b - 2 * c).abs());
+    let other = if pb <= pc { up } else { corner };
+    if pa <= pb && pa <= pc { left } else { other }
 }
 
 fn chunk(out: &mut impl Write, kind: [u8; 4], data: &[u8]) -> io::Result<()> {
@@ -217,7 +226,7 @@ mod tests {
                 output[index] = row[index + 1].wrapping_add(match row[0] {
                     1 => left,
                     2 => previous[index],
-                    4 => paeth(left, previous[index], corner),
+                    4 => predict(left, previous[index], corner),
                     _ => 0,
                 });
             }

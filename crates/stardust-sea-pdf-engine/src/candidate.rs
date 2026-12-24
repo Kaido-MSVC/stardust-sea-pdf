@@ -344,6 +344,25 @@ impl Image {
     pub fn rows(self, cancel: &AtomicBool, sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         self.canvas.rows(&self.pool, cancel, sink)
     }
+
+    /// 第 `y` 列各像素的不透明度，由上往下編號。超出範圍時為 `None`。
+    pub fn alpha(&self, y: usize) -> Option<impl DoubleEndedIterator<Item = u8> + '_> {
+        self.canvas.alpha(y)
+    }
+
+    /// 與 [`Self::rows`] 相同，只交付像素範圍 `[左, 上, 右, 下]`。
+    ///
+    /// # Errors
+    ///
+    /// 範圍超出圖片，或與 [`Self::rows`] 相同。
+    pub fn part(
+        &self,
+        bounds: [usize; 4],
+        cancel: &AtomicBool,
+        sink: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.canvas.part(bounds, &self.pool, cancel, sink)
+    }
 }
 
 #[cfg(test)]
