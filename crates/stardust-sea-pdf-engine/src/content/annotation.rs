@@ -214,7 +214,7 @@ enum Look<'pdf> {
 }
 
 /// 解譯註解前的進度，失敗時還原。
-struct Mark {
+pub(super) struct Mark {
     events: usize,
     clips: usize,
     masks: usize,
@@ -319,7 +319,7 @@ impl<'pdf> Interpreter<'_, 'pdf> {
     }
 
     /// 指向不存在的物件，依規格視為 null。
-    fn undefined(&self, value: &Value) -> bool {
+    pub(super) fn undefined(&self, value: &Value) -> bool {
         matches!(value, Value::Ref(id) if self.resolver.offset(*id).is_none())
     }
 
@@ -353,7 +353,7 @@ impl<'pdf> Interpreter<'_, 'pdf> {
         Ok(())
     }
 
-    fn mark(&self) -> Mark {
+    pub(super) fn mark(&self) -> Mark {
         Mark {
             events: self.events.len(),
             clips: self.clips.len(),
@@ -369,11 +369,16 @@ impl<'pdf> Interpreter<'_, 'pdf> {
         self.events.truncate(mark.events);
         self.clips.truncate(mark.clips);
         self.masks.truncate(mark.masks);
+        self.forget_fonts(mark);
+        self.painting.forget(mark.events, mark.clips, mark.masks);
+        self.current = None;
+    }
+
+    /// 移除只用於未顯示內容的字型紀錄。
+    pub(super) fn forget_fonts(&mut self, mark: &Mark) {
         self.missing.truncate(mark.missing);
         self.installable = mark.installable;
         self.substitutions.truncate(mark.substitutions);
-        self.painting.forget(mark.events, mark.clips, mark.masks);
-        self.current = None;
     }
 
     fn acro_form(&mut self) -> Result<AcroForm> {
@@ -419,6 +424,9 @@ impl<'pdf> Interpreter<'_, 'pdf> {
             || flags & (HIDDEN | NO_VIEW) != 0
             || (*kind == AnnotationKind::Other && flags & INVISIBLE != 0)
         {
+            return Ok(None);
+        }
+        if !self.is_shown(dict)? {
             return Ok(None);
         }
         let mut entry = Field::default();

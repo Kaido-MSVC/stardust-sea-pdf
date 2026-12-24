@@ -13,6 +13,7 @@ mod font;
 mod function;
 pub mod image;
 mod jpeg;
+mod lzw;
 mod render;
 pub mod syntax;
 

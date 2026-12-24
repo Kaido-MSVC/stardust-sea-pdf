@@ -9,11 +9,12 @@ use flate2::{Decompress, FlushDecompress, Status};
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::syntax::is_pdf_whitespace;
 use crate::syntax::object::{Dict, Value, cancelled, field, hex, push};
-use crate::{Budget, Error, Result, ccitt};
+use crate::{Budget, Error, Result, ccitt, lzw};
 
 #[derive(Debug)]
 pub(crate) enum Filter {
     Flate(Predictor),
+    Lzw(Predictor, lzw::Growth),
     Hex,
     Ascii85,
     RunLength,
@@ -69,6 +70,18 @@ pub(crate) fn pipeline(
         };
         let filter = match name {
             b"FlateDecode" => Filter::Flate(Predictor::read(dict, &mut resolve)?),
+            b"LZWDecode" => {
+                let growth = match dict.and_then(|dict| field(dict, b"EarlyChange")) {
+                    None => 1,
+                    Some(value) => resolve(value)?.as_deref().unwrap_or(value).unsigned()?,
+                };
+                let growth = match growth {
+                    0 => lzw::Growth::Late,
+                    1 => lzw::Growth::Early,
+                    _ => return Err(Error::Malformed),
+                };
+                Filter::Lzw(Predictor::read(dict, &mut resolve)?, growth)
+            }
             b"ASCIIHexDecode" => Filter::Hex,
             b"ASCII85Decode" => Filter::Ascii85,
             b"RunLengthDecode" => Filter::RunLength,
@@ -181,11 +194,13 @@ pub(crate) fn decode_bounded<'a>(
         };
         match filter {
             Filter::Flate(predictor) => {
-                // `Length` 可能把資料後的換行也算進去。
                 let end = flate_prefix(&bytes, &mut out)?;
-                if !matches!(&bytes[end..], b"" | b"\n" | b"\r" | b"\r\n") {
-                    return Err(Error::Malformed);
-                }
+                only_line_end(&bytes[end..])?;
+                predictor.restore(&mut out.bytes, cancel)?;
+            }
+            Filter::Lzw(predictor, growth) => {
+                let end = lzw::decode(&bytes, *growth, cancel, |block| out.append(block))?;
+                only_line_end(&bytes[end..])?;
                 predictor.restore(&mut out.bytes, cancel)?;
             }
             Filter::Hex => ascii_hex(&bytes, &mut out)?,
@@ -225,7 +240,7 @@ pub(crate) fn decode_inline<'a>(
             budget.charge(&mut 0, expected, cancel)?;
             Ok((Decoded::Borrowed(bytes), expected))
         }
-        [Filter::Flate(predictor)] => {
+        [filter @ (Filter::Flate(predictor) | Filter::Lzw(predictor, _))] => {
             let limit = expected.checked_add(rows).ok_or(Error::Limit)?;
             let input = &input[..input.len().min(budget.limits.stream)];
             let mut out = Output {
@@ -234,7 +249,12 @@ pub(crate) fn decode_inline<'a>(
                 cancel,
                 limit: Some(limit),
             };
-            let consumed = flate_prefix(input, &mut out)?;
+            let consumed = match filter {
+                Filter::Lzw(_, growth) => {
+                    lzw::decode(input, *growth, cancel, |block| out.append(block))?
+                }
+                _ => flate_prefix(input, &mut out)?,
+            };
             out.budget.charge_encoded(consumed, cancel)?;
             predictor.restore(&mut out.bytes, cancel)?;
             Ok((Decoded::Owned(out.bytes), consumed))
@@ -298,6 +318,14 @@ fn flate_prefix(input: &[u8], out: &mut Output<'_>) -> Result<usize> {
             return Err(Error::Malformed);
         }
         offset = next;
+    }
+}
+
+/// `Length` 可能把資料後的換行也算進去。
+fn only_line_end(rest: &[u8]) -> Result<()> {
+    match rest {
+        b"" | b"\n" | b"\r" | b"\r\n" => Ok(()),
+        _ => Err(Error::Malformed),
     }
 }
 
@@ -661,6 +689,43 @@ mod tests {
                 Err(Error::Malformed)
             );
         }
+    }
+
+    /// 內容為 `[0, 10, 1, 5, 2, 1]`，即兩個位元組一列、共三列的 PNG 預測資料。
+    #[test]
+    fn lzw_supports_predictors_and_both_growth_rules() {
+        // 9 位元代碼依序為 256、六個位元組、257。
+        let mut bits = 0_u128;
+        for code in [256_u128, 0, 10, 1, 5, 2, 1, 257] {
+            bits = (bits << 9) | code;
+        }
+        let encoded = &bits.to_be_bytes()[7..];
+        let mut wrapped = encoded.to_vec();
+        wrapped.push(b'\n');
+        for early in ["", "/EarlyChange 0", "/EarlyChange 1"] {
+            let syntax = format!(
+                "<< /Filter /LZWDecode /DecodeParms << /Predictor 12 /Columns 1 {early} >> >>"
+            );
+            for input in [encoded, &wrapped] {
+                let decoded = dict_with(syntax.as_bytes(), input, Limits::default());
+                assert_eq!(decoded, Ok(vec![10, 5, 6]));
+            }
+        }
+        let plain = b"<< /Filter /LZWDecode >>";
+        assert_eq!(
+            dict_with(plain, encoded, Limits::default()),
+            Ok(vec![0, 10, 1, 5, 2, 1])
+        );
+        let invalid = b"<< /Filter /LZWDecode /DecodeParms << /EarlyChange 2 >> >>";
+        assert_eq!(
+            dict_with(invalid, encoded, Limits::default()),
+            Err(Error::Malformed)
+        );
+        let short = Limits {
+            stream: 5,
+            ..Limits::default()
+        };
+        assert_eq!(dict_with(plain, encoded, short), Err(Error::Limit));
     }
 
     #[test]

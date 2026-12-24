@@ -11,6 +11,7 @@ use super::object::{
 };
 use super::xref::{Entry, MAX_ENTRIES, Xref};
 use crate::buffers::{BufferPool, BufferUsage, ManagedVec};
+use crate::content::Layers;
 use crate::filters::Decoded;
 use crate::font::installed::{self, InstalledFonts};
 use crate::{Budget, Error, Limits, Result, filters};
@@ -61,6 +62,8 @@ pub(crate) struct Resolver<'a> {
     /// 未嵌入字型的替代來源。沒有啟用時為 `None`。
     installed: Option<Arc<InstalledFonts>>,
     font_files: installed::Files,
+    /// 首次用到圖層時讀入的預設狀態。
+    pub(crate) layers: Option<Rc<Layers>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -93,6 +96,7 @@ impl<'a> Resolver<'a> {
             feature: RefCell::default(),
             installed: None,
             font_files: HashMap::new(),
+            layers: None,
         })
     }
 

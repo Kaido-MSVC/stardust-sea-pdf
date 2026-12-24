@@ -187,7 +187,6 @@ fn unsupported_spaces_functions_and_filters_are_named() {
         ("/L cs", lab, &[][..], "色彩空間 Lab"),
         ("/S cs", odd, &[], "函式類型 9"),
         ("/X0 Do", "", &[jpx], "串流濾鏡 JPXDecode"),
-        ("/OC /Layer BDC EMC", "", &[], "選用內容圖層"),
     ] {
         let (code, message) = refused(content, extra, objects);
         assert_eq!(code, Error::Unsupported);
@@ -303,4 +302,18 @@ fn free_entries_accept_the_pillow_generation() {
     assert_eq!(open(&swap(b" 65535 f", b" 65536 f")), Ok(()));
     assert_eq!(open(&swap(b" 65535 f", b" 65537 f")), Err(Error::Malformed));
     assert_eq!(open(&swap(b" 00000 n", b" 65536 n")), Err(Error::Malformed));
+}
+
+#[test]
+fn inline_images_accept_lzw() {
+    // 9 位元代碼依序為 256、紅色的三個位元組、257，補零到整數位元組。
+    let codes = [256_u64, 255, 0, 0, 257];
+    let bits = codes.iter().fold(0, |bits, code| (bits << 9) | code) << 3;
+    let mut content = b"16 0 0 16 0 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 /F /LZW ID ".to_vec();
+    content.extend_from_slice(&bits.to_be_bytes()[2..]);
+    content.extend_from_slice(b" EI");
+    let form = stream("/Subtype /Form /BBox [0 0 16 16]", &content);
+    let bytes = document("/X0 Do", 16., &[form]);
+    let page = opened(&bytes, 16, PRODUCT, &AtomicBool::new(false), |_| {});
+    assert_eq!(at(&page, 8, 8), [255, 0, 0, 255]);
 }

@@ -1,6 +1,6 @@
 #![no_main]
 //! 整頁渲染：描邊、虛線、裁切、透明度、圖片取樣、色彩類型、拼接圖片，
-//! 以及漸層、重複圖樣、透明群組、軟遮罩與混合模式。
+//! 漸層、重複圖樣、透明群組、軟遮罩、混合模式與選用內容圖層，以及註解的外觀。
 //!
 //! 位元組逐一解讀成繪圖指令，因此幾乎每個輸入都能走到渲染核心，
 //! 不會大多停在語法錯誤。數值涵蓋零、極小、極大與一般座標。
@@ -20,6 +20,8 @@ struct State {
     /// 有目前點，可以接線段。
     open: bool,
     depth: usize,
+    /// 尚未結束的圖層數。
+    layers: usize,
 }
 
 impl Input<'_> {
@@ -41,6 +43,17 @@ impl Input<'_> {
             236..=243 => value * -1e12,
             _ => -value / 8.,
         })
+    }
+
+    /// 只取六位小數的數值，用於會留在快取的物件。
+    ///
+    /// 位數很多的數值會佔用緩衝區直到文件釋放，結束時就不能檢查是否歸還。
+    fn rounded(&mut self, count: usize) -> Option<String> {
+        let mut out = String::new();
+        for _ in 0..count {
+            write!(out, "{} ", (self.number()? * 1e6).round() / 1e6).ok()?;
+        }
+        Some(out)
     }
 
     fn numbers(&mut self, count: usize, out: &mut String) -> Option<()> {
@@ -102,6 +115,20 @@ impl Input<'_> {
             19 => {
                 state.depth += 1;
                 (0, "q")
+            }
+            20 if kind >= 216 => {
+                if state.layers == 0 {
+                    return Some(());
+                }
+                state.layers -= 1;
+                (0, "EMC")
+            }
+            20 if kind >= 168 => {
+                state.layers += 1;
+                (
+                    0,
+                    ["/OC /On BDC", "/OC /Off BDC"][usize::from(kind / 24) % 2],
+                )
             }
             20 => {
                 let names = [
@@ -270,13 +297,69 @@ fn effects(seed: &[u8]) -> Vec<Vec<u8>> {
     ]
 }
 
-fn document(content: &str, objects: Vec<Vec<u8>>) -> Vec<u8> {
+/// 物件 22 起的外觀與圖層，以及頁面的 `Annots` 與旋轉。
+///
+/// 前兩個位元組決定註解數與旋轉，其餘依序決定各註解。外觀可能引用自己。
+fn annotations(seed: &[u8]) -> (String, Vec<Vec<u8>>) {
+    let mut input = Input(seed);
+    let count = input.byte().unwrap_or(0) % 5;
+    let rotate = u16::from(input.byte().unwrap_or(0) % 4) * 90;
+    let mut page = format!("/Rotate {rotate} /Annots [");
+    for _ in 0..count {
+        let Some(kind) = input.byte() else { break };
+        let kinds = [
+            "/Widget /FT /Tx /V (A)",
+            "/Widget /FT /Btn /AS /On",
+            "/Widget /FT /Btn /V /On",
+            "/Stamp",
+            "/Highlight",
+            "/FreeText /OC 26 0 R",
+            "/Popup",
+            "/Link",
+        ];
+        let subtype = kinds[usize::from(kind) % kinds.len()];
+        let look =
+            ["22 0 R", "23 0 R", "<< /On 22 0 R /Off 24 0 R >>", "null"][usize::from(kind / 8) % 4];
+        let flags = input.byte().unwrap_or(4) & 0x3f;
+        let rect = input.rounded(4).unwrap_or_else(|| "4 4 20 14".to_owned());
+        page += &format!("<< /Subtype {subtype} /F {flags} /Rect [{rect}] /AP << /N {look} >> >> ");
+    }
+    page.push(']');
+    let mut form = |resources: &str, content: &str| {
+        let numbers = input
+            .rounded(10)
+            .unwrap_or_else(|| "0 0 9 6 1 .2 -.2 1 3 0".to_owned());
+        let values: Vec<_> = numbers.split_whitespace().collect();
+        let (bbox, matrix) = values.split_at(4);
+        stream(
+            &format!(
+                "/Subtype /Form /BBox [{}] /Matrix [{}] /Resources << {resources} >>",
+                bbox.join(" "),
+                matrix.join(" ")
+            ),
+            content.as_bytes(),
+        )
+    };
+    let objects = vec![
+        form("", "0 .6 .2 rg 0 0 6 4 re f 1 0 0 RG 1 1 7 4 re S"),
+        form(
+            "/XObject << /G 21 0 R /S 24 0 R >> /Font << /F 5 0 R >>",
+            "/G Do BT /F 8 Tf <0001> Tj ET /S Do",
+        ),
+        form("/XObject << /S 24 0 R >>", "0 0 5 5 re f /S Do"),
+        b"<< /Type /OCG /Name (On) >>".to_vec(),
+        b"<< /Type /OCG /Name (Off) >>".to_vec(),
+    ];
+    (page, objects)
+}
+
+fn document(content: &str, page: &str, objects: Vec<Vec<u8>>) -> Vec<u8> {
     const FONT: &[u8] =
         include_bytes!("../../crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/test.ttf");
     let mut bodies = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /NeedAppearances true >> /OCProperties << /OCGs [25 0 R 26 0 R] /D << /OFF [26 0 R] >> >> >>".to_vec(),
         b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 24 24] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> /XObject << /X0 8 0 R /X1 9 0 R /X2 10 0 R /X3 11 0 R /G0 20 0 R /G1 21 0 R >> /Pattern << /P0 14 0 R /P1 15 0 R /P2 16 0 R /P3 17 0 R >> /Shading << /S0 18 0 R /S1 19 0 R >> /ColorSpace << /C /Pattern /U [/Pattern /DeviceRGB] >> /ExtGState << /H << /ca .5 /CA .5 >> /M << /BM /Multiply >> /D << /BM /ColorDodge >> /U << /BM /Hue >> /N << /SMask /None /BM /Normal /ca 1 /CA 1 >> /L << /SMask << /S /Luminosity /G 21 0 R /BC [.2 .4 .6] >> >> /A << /SMask << /S /Alpha /G 20 0 R >> >> >> >> >>".to_vec(),
+        "<< /Type /Page /Parent 2 0 R PAGE /MediaBox [0 0 24 24] /Contents 4 0 R /Resources << /Properties << /On 25 0 R /Off 26 0 R >> /Font << /F 5 0 R >> /XObject << /X0 8 0 R /X1 9 0 R /X2 10 0 R /X3 11 0 R /G0 20 0 R /G1 21 0 R >> /Pattern << /P0 14 0 R /P1 15 0 R /P2 16 0 R /P3 17 0 R >> /Shading << /S0 18 0 R /S1 19 0 R >> /ColorSpace << /C /Pattern /U [/Pattern /DeviceRGB] >> /ExtGState << /H << /ca .5 /CA .5 >> /M << /BM /Multiply >> /D << /BM /ColorDodge >> /U << /BM /Hue >> /N << /SMask /None /BM /Normal /ca 1 /CA 1 >> /L << /SMask << /S /Luminosity /G 21 0 R /BC [.2 .4 .6] >> >> /A << /SMask << /S /Alpha /G 20 0 R >> >> >> >> >>".replace("PAGE", page).into_bytes(),
         stream("", content.as_bytes()),
         b"<< /Type /Font /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /DescendantFonts [6 0 R] >>".to_vec(),
         b"<< /Subtype /CIDFontType2 /CIDToGIDMap /Identity /FontDescriptor << /FontFile2 7 0 R >> >>".to_vec(),
@@ -325,9 +408,14 @@ fuzz_target!(|data: &[u8]| {
     // 結尾補上一次描邊與兩張圖片，讓短輸入也有輸出。
     content.push_str("S\nq 9 2 -2 9 8 8 cm /X2 Do Q q 5 1 0 7 1 1 cm /X0 Do Q");
     content.push_str(&" Q".repeat(state.depth));
+    content.push_str(&" EMC".repeat(state.layers));
     let mut objects = images(*width, *height, rest);
     objects.extend(effects(rest));
-    let pdf = document(&content, objects);
+    // 由結尾往前讀，與繪圖指令錯開。
+    let reversed: Vec<u8> = rest.iter().rev().copied().collect();
+    let (page, extra) = annotations(&reversed);
+    objects.extend(extra);
+    let pdf = document(&content, &page, objects);
     let cancel = AtomicBool::new(false);
     let mut doc = PdfDocument::open(&pdf, Limits::default(), &cancel).expect("合成文件有效");
     if let Ok(page) = Page::read(&mut doc, 0, Dpi::D144) {

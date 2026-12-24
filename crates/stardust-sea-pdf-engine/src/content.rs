@@ -18,9 +18,11 @@ use crate::syntax::resolver::{Resolver, printable};
 use crate::{Cluster, Error, Geometry, Limits, Mapping, Result, Source};
 
 mod annotation;
+mod layers;
 mod pattern;
 
 pub use annotation::{Annotation, AnnotationKind, Warning, WarningCause};
+pub(crate) use layers::Layers;
 pub use pattern::{Gradient, Group, Outline, Shade, Shading, SoftMask, StrokeClip, Tile};
 use pattern::{MaskRequest, Painting, Pattern};
 
@@ -661,13 +663,29 @@ fn intersect(clip: Option<[f64; 4]>, rect: [f64; 4]) -> [f64; 4] {
     }
 }
 
+/// 尚未結束的標記內容。
+enum Marked {
+    Plain,
+    /// 自此事件起的文字改用 `ActualText`。
+    Text(usize, String),
+    /// 不顯示的圖層。內容仍須解譯，因為座標與裁切會影響後面的內容。
+    Hidden {
+        /// 起點的 [`Event::Hidden`]。
+        index: usize,
+        mark: annotation::Mark,
+        tally: pattern::Tally,
+    },
+}
+
 #[derive(Default)]
 struct Frame {
     graphics: Graphics,
     saved: Vec<Graphics>,
     text: Option<TextObject>,
     path: PathBuilder,
-    marked: Vec<Option<(usize, String)>>,
+    marked: Vec<Marked>,
+    /// 尚未結束的隱藏圖層數。
+    hidden: usize,
     /// 尚未結束的 `BX` 數。其間的未知運算子可略過。
     lenient: usize,
 }
@@ -967,6 +985,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 Ok(())
             }
             b"sh" => self.paint_shading(only(args)?.name()?, resources, &frame.graphics),
+            // 外部物件不改變後續的狀態，隱藏時整個略過。
+            b"Do" if frame.hidden > 0 => only(args)?.name().map(drop),
             b"Do" => self.xobject(resources, only(args)?.name()?, &frame.graphics, source),
             b"gs" => self.ext_state(resources, only(args)?.name()?, &mut frame.graphics),
             b"g" | b"G" | b"rg" | b"RG" | b"k" | b"K" | b"cs" | b"CS" | b"sc" | b"SC" | b"scn"
@@ -1109,6 +1129,9 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         })?;
         let object = self.resolver.dereference(id)?;
         let dict = object.value.dict()?;
+        if !self.is_shown(dict)? {
+            return Ok(());
+        }
         let subtype = name_field(self.resolver, dict, b"Subtype")?.ok_or(Error::Malformed)?;
         if subtype == b"Image" {
             return self.place_image(resources, &object, graphics, source);
@@ -1495,6 +1518,7 @@ fn expand_inline_filter(value: &mut Value) -> Result<()> {
     if let Value::Name(name) = value {
         if let Some(full) = match name.as_slice() {
             b"Fl" => Some(b"FlateDecode".as_slice()),
+            b"LZW" => Some(b"LZWDecode".as_slice()),
             b"DCT" => Some(b"DCTDecode".as_slice()),
             _ => None,
         } {
@@ -1818,10 +1842,26 @@ impl Interpreter<'_, '_> {
         resources: &Dict,
         frame: &mut Frame,
     ) -> Result<()> {
+        if matches!(op, b"BMC" | b"BDC") && frame.marked.len() >= 256 {
+            return Err(Error::Limit);
+        }
+        if let (b"BDC", [Value::Name(tag), layer]) = (op, args) {
+            if tag == b"OC" {
+                let marked = self.layer(layer, resources, frame)?;
+                return push(&mut frame.marked, marked);
+            }
+        }
         let replacement = match (op, args) {
             (b"EMC", []) => {
-                if let Some((first, replacement)) = frame.marked.pop().ok_or(Error::Malformed)? {
-                    self.replace_text(first, replacement)?;
+                match frame.marked.pop().ok_or(Error::Malformed)? {
+                    Marked::Plain => {}
+                    Marked::Text(first, replacement) => self.replace_text(first, replacement)?,
+                    Marked::Hidden { index, mark, tally } => {
+                        frame.hidden -= 1;
+                        self.events[index] = Event::Hidden(self.events.len());
+                        self.painting.tally = tally;
+                        self.forget_fonts(&mark);
+                    }
                 }
                 return Ok(());
             }
@@ -1830,10 +1870,6 @@ impl Interpreter<'_, '_> {
                 .get(b"ActualText".as_slice())
                 .map(|value| Ok((self.events.len(), actual_text(value.bytes()?)?)))
                 .transpose()?,
-            // 圖層可能預設隱藏，不能直接當作可見內容。
-            (b"BDC", [Value::Name(tag), Value::Name(_)]) if tag == b"OC" => {
-                return Err(self.resolver.unsupported("選用內容圖層"));
-            }
             (b"BDC" | b"DP", [Value::Name(_), Value::Name(name)]) => {
                 let at = self.events.len();
                 resource(
@@ -1853,12 +1889,37 @@ impl Interpreter<'_, '_> {
             _ => return Err(Error::Malformed),
         };
         if matches!(op, b"BMC" | b"BDC") {
-            if frame.marked.len() >= 256 {
-                return Err(Error::Limit);
-            }
-            push(&mut frame.marked, replacement)?;
+            let marked =
+                replacement.map_or(Marked::Plain, |(first, text)| Marked::Text(first, text));
+            push(&mut frame.marked, marked)?;
         }
         Ok(())
+    }
+
+    /// 開始一段圖層內容。`layer` 是資源名稱，或直接寫出的字典。
+    fn layer(&mut self, layer: &Value, resources: &Dict, frame: &mut Frame) -> Result<Marked> {
+        let shown = if let Value::Name(name) = layer {
+            let value = resource(self.resolver, resources, b"Properties", name, |_, value| {
+                Ok(match value {
+                    Value::Ref(_) => value.clone(),
+                    _ => Value::Null,
+                })
+            })?;
+            self.is_layer_shown(&value)?
+        } else {
+            self.is_layer_shown(layer)?
+        };
+        if shown {
+            return Ok(Marked::Plain);
+        }
+        let marked = Marked::Hidden {
+            index: self.events.len(),
+            mark: self.mark(),
+            tally: self.painting.tally,
+        };
+        self.event(Event::Hidden(0), frame.graphics.exact, &[])?;
+        frame.hidden += 1;
+        Ok(marked)
     }
 
     fn replace_text(&mut self, first: usize, replacement: String) -> Result<()> {
@@ -1868,9 +1929,19 @@ impl Interpreter<'_, '_> {
             .filter(|&count| count <= 1_000_000)
             .ok_or(Error::Limit)?;
         let after = self.events.get_mut(first..).ok_or(Error::Malformed)?;
-        let mut text = after.iter_mut().filter_map(|event| match event {
-            Event::Text(text) => Some(text),
-            _ => None,
+        let mut visible = first;
+        let mut text = (first..).zip(after).filter_map(|(index, event)| {
+            if index < visible {
+                return None;
+            }
+            match event {
+                Event::Text(text) => Some(text),
+                Event::Hidden(end) => {
+                    visible = *end;
+                    None
+                }
+                _ => None,
+            }
         });
         let Some(original) = text.next() else {
             return if replacement.is_empty() {

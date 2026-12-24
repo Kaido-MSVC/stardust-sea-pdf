@@ -10,6 +10,7 @@ mod color;
 mod effects;
 mod images;
 mod installed;
+mod layers;
 mod lines;
 mod producers;
 

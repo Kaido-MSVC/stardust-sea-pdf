@@ -168,7 +168,7 @@ pub(super) struct Painting {
     masks: std::collections::HashMap<(ObjectRef, [u64; 6], bool), usize>,
     /// 由裁切與遮罩得到的裁切節點。
     masked: std::collections::HashMap<(Option<usize>, usize), usize>,
-    tally: Tally,
+    pub(super) tally: Tally,
 }
 
 impl Painting {
@@ -183,7 +183,7 @@ impl Painting {
 
 /// 判斷群組能否直接繪製所需的事件統計。
 #[derive(Default, Clone, Copy)]
-struct Tally {
+pub(super) struct Tally {
     /// 有墨色的事件。
     painted: usize,
     /// 混合模式不是 `Normal` 的事件。

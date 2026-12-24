@@ -91,8 +91,15 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
         .first()
         .map_or(scene.events.len(), |first| first.events.start);
     let mut previous_text = None;
-    for event in scene.events.get(..end).ok_or(Error::Malformed)? {
+    let mut visible = 0;
+    let events = scene.events.get(..end).ok_or(Error::Malformed)?;
+    for (index, event) in events.iter().enumerate() {
+        if index < visible {
+            continue;
+        }
         match event {
+            // 不顯示的圖層，或只供圖樣與遮罩引用的內容。引用者本身另行檢查。
+            Event::Hidden(end) => visible = *end,
             Event::Text(text) => {
                 if text.blend_mode != BlendMode::Normal
                     || text.clip_id.is_some()
@@ -112,8 +119,7 @@ pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
             | Event::Image(_)
             | Event::Shade(_)
             | Event::Tile(_)
-            | Event::Group(_)
-            | Event::Hidden(_) => return Err(Error::Unsupported),
+            | Event::Group(_) => return Err(Error::Unsupported),
             Event::Path(path) => {
                 previous_text = None;
                 if path.blend_mode != BlendMode::Normal
