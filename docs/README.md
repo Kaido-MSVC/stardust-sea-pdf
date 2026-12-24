@@ -2,6 +2,7 @@
 
 專案原名 pdfword，2026-12-24 改名為 Stardust Sea PDF（套件 `stardust-sea-pdf`，引擎 `stardust-sea-pdf-engine`）。改名前的文件保留舊名與當時的指令、路徑，不回頭改寫。
 
+- [HANDOFF.md](../HANDOFF.md)：目前狀態、驗證方式與後續順序。
 - [pdfword-Rust-Spec.md](pdfword-Rust-Spec.md)：引擎架構與開發規格。
 - [encryption-assessment.md](encryption-assessment.md)：不需密碼即可開啟的加密 PDF 評估，等待決定。
 
@@ -36,7 +37,7 @@
 各階段的進度、驗收與評估紀錄，內容反映當時的狀態。
 
 - [BASELINE.md](history/BASELINE.md)：pdfword 自研引擎開發基準
-- [HANDOFF.md](history/HANDOFF.md)：Stardust Sea PDF 交接紀錄
+- [HANDOFF.md](history/HANDOFF.md)：Stardust Sea PDF 交接紀錄（P3 階段，非目前狀態）
 - [P2-ACCEPTANCE.md](history/P2-ACCEPTANCE.md)：Stardust Sea PDF P2 架構分析與驗收紀錄
 - [P2-ARCHITECTURE.md](history/P2-ARCHITECTURE.md)：P2 架構複審報告
 - [P2-BUILD-MATRIX.md](history/P2-BUILD-MATRIX.md)：P2 候選建置明細
