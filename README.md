@@ -7,9 +7,10 @@ This is an early version for personal use: APIs may change, and unsupported feat
 ## 現況
 
 - 用途：供其他 Rust 專案引用的函式庫，另附命令列程式。
-- 早期版本（0.1.0），介面仍可能變動。沒有發佈到 crates.io。
+- 早期版本（0.2.0），介面仍可能變動。沒有發佈到 crates.io。
 - JPG：可處理多數含文字、向量圖與圖片的 PDF，未支援的項目見下方清單。
-- DOCX：適合以文字、線條與表格為主的 PDF。**含圖片的 PDF 目前無法轉換**，漸層、圖樣與需要離屏合成的透明群組也不行。
+- 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。沒有外觀而畫不出來的欄位會列為警告。
+- DOCX：適合以文字、線條與表格為主的 PDF，也納入表單與註解的文字。**含圖片的 PDF 目前無法轉換**，漸層、圖樣與需要離屏合成的透明群組也不行。
 - ODT 尚未完成。
 - 只在 Windows 11 x64（MSVC）建置與測試過。
 
@@ -21,7 +22,7 @@ This is an early version for personal use: APIs may change, and unsupported feat
 
 ```toml
 [dependencies]
-stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.1.0" }
+stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.2.0" }
 ```
 
 倉庫為私人時，本機的 Git 必須已能存取它。若 Cargo 內建的 Git 無法使用你的登入資訊，在專案的 `.cargo/config.toml` 加上：
@@ -72,6 +73,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 單頁失敗不會使函式回傳錯誤，請檢查每頁的 `result` 與 `warnings`。每處理完一頁會呼叫一次最後的參數，可用於更新進度。
 
+### 未嵌入的字型
+
+PDF 沒有內嵌字型時，預設回報錯誤並指出字型名稱。若要改用電腦上已安裝的字型：
+
+```rust
+use std::sync::Arc;
+use stardust_sea_pdf::engine::InstalledFonts;
+use stardust_sea_pdf::pages::Options;
+
+let options = Options {
+    installed_fonts: Some(Arc::new(InstalledFonts::system())),
+    ..Options::default()
+};
+```
+
+- 只使用名稱相同的字型，另外接受標準 14 字型與常用中文字型的固定對照。不會挑選相近的字型。
+- 每頁的 `substitutions` 列出替代了哪些字型。
+- 同一個 `InstalledFonts` 可以給多份文件共用，只掃描一次。
+- 結果會隨電腦上的字型而異。只在 Windows 有預設的字型資料夾，其他系統請用 `InstalledFonts::from_folders`。
+
 ### 轉成 DOCX
 
 ```rust,no_run
@@ -119,13 +140,15 @@ fn explain(error: &Error) -> String {
 ```text
 stardust-sea-pdf --inspect <PDF 路徑>
 stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑>
-stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100]
-stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300]
+stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts]
+stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts]
 ```
 
 - `--inspect` 檢查結構與內容串流，列出版本與頁數。
 - `--jpg` 預設 144 DPI、品質 90。
 - `--render-candidate` 輸出 PNG，供驗收比對。
+- `--system-fonts` 以已安裝的同名字型繪製未嵌入的字型，並列出替代的字型。預設關閉。
+- 每頁的警告會列在結果中，例如沒有畫出的表單欄位。警告不影響結束代碼。
 - 任何一頁未能輸出時，結束代碼不是 0。
 
 ## 支援範圍
@@ -133,20 +156,23 @@ stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|20
 | 項目 | 支援 | 未支援 |
 |---|---|---|
 | 檔案結構 | 傳統與串流 xref、物件串流、混合與增量更新 | 加密的 PDF、修復損壞的檔案 |
-| 字型 | 內嵌的 TrueType、CFF、OpenType、Type 1、Type 3，以及 Identity-H 與 Identity-V | 未嵌入的字型（輸出圖片時）、其他預先定義的 CMap |
+| 字型 | 內嵌的 TrueType、CFF、OpenType、Type 1、Type 3，以及 Identity-H 與 Identity-V。未嵌入的字型可選用已安裝的字型 | 只有 CID 而沒有 Unicode 對照的未嵌入字型、合成粗體與斜體、其他預先定義的 CMap |
 | 色彩空間 | Device 系列、ICCBased（只依通道數）、CalGray、CalRGB、Indexed、Separation、DeviceN | Lab |
-| 圖片壓縮 | Flate、JPEG、CCITT G3 與 G4、RunLength、ASCII85、ASCIIHex | LZW、JPEG 2000、JBIG2 |
+| 圖片壓縮 | Flate、LZW、JPEG、CCITT G3 與 G4、RunLength、ASCII85、ASCIIHex | JPEG 2000、JBIG2 |
 | 圖樣 | 線性與放射漸層、重複圖樣 | 其他類型的漸層 |
 | 透明度 | 透明群組、軟遮罩、規格的 16 種混合模式 | 含半透明重疊的 knockout 群組 |
-| 其他 | | 選用內容圖層 |
+| 表單與註解 | 檔案內現有的外觀，含核取方塊與單選鈕的狀態、印章、螢光筆、手繪與文字框 | 產生缺少的外觀（列為警告） |
+| 圖層 | 依文件預設設定顯示，含基本的圖層組合 | `VE` 運算式、依列印或螢幕自動切換 |
 
 已知限制：
 
 - CMYK 以簡單公式換算，沒有色彩管理，也不模擬疊印。
-- 不繪製註解與表單欄位的外觀。
+- 沒有外觀的表單欄位不會畫出，只列為警告。
+- DOCX 只納入表單與註解的文字，不含框線、底色與圖形。
+- 有加密的 PDF 一律無法開啟，即使不需要密碼。評估見 [encryption-assessment.md](docs/encryption-assessment.md)。
 - 很多層整頁半透明群組重疊時會很慢。
 
-完整說明見 [ADR-021](docs/adr/ADR-021.md)。
+完整說明見 [ADR-021](docs/adr/ADR-021.md) 與 [ADR-022](docs/adr/ADR-022.md)。
 
 ## 資源上限
 
@@ -163,6 +189,7 @@ stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|20
 | 單張圖片 | 3,600 萬像素 |
 | 每頁圖片合計 | 2,400 萬像素（縮減後） |
 | 單頁 JPG | 64 MiB |
+| 單一已安裝的字型檔 | 48 MiB |
 
 大尺寸頁面用 300 DPI 可能超過長邊上限，請改用較低的 DPI。
 

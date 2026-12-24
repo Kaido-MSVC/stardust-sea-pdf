@@ -3,6 +3,7 @@
 專案原名 pdfword，2026-12-24 改名為 Stardust Sea PDF（套件 `stardust-sea-pdf`，引擎 `stardust-sea-pdf-engine`）。改名前的文件保留舊名與當時的指令、路徑，不回頭改寫。
 
 - [pdfword-Rust-Spec.md](pdfword-Rust-Spec.md)：引擎架構與開發規格。
+- [encryption-assessment.md](encryption-assessment.md)：不需密碼即可開啟的加密 PDF 評估，等待決定。
 
 ## 架構決策
 
@@ -27,6 +28,7 @@
 - [ADR-019](adr/ADR-019.md)：候選渲染改用 f64 核心
 - [ADR-020](adr/ADR-020.md)：JPG 輸出
 - [ADR-021](adr/ADR-021.md)：真實 PDF 相容性
+- [ADR-022](adr/ADR-022.md)：註解、已安裝字型、錯誤型別與圖層
 
 ## 歷史報告
 

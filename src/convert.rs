@@ -196,6 +196,33 @@ mod tests {
         );
     }
 
+    /// 預設隱藏的圖層不進入 DOCX，其餘照常納入。
+    #[test]
+    fn hidden_layers_are_left_out() {
+        let content = b"BT /F 10 Tf 20 180 Td (Page) Tj ET \
+            /OC /Off BDC 0 0 9 9 re f BT /F 10 Tf 20 150 Td (Draft) Tj ET EMC \
+            /OC /On BDC BT /F 10 Tf 20 120 Td (Shown) Tj ET EMC";
+        let pdf = assemble(&[
+            b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R 7 0 R] \
+              /D << /OFF [7 0 R] >> >> >>"
+                .to_vec(),
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << \
+              /Font << /F 5 0 R >> /Properties << /On 6 0 R /Off 7 0 R >> >> >>"
+                .to_vec(),
+            stream("", content),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            b"<< /Type /OCG /Name (On) >>".to_vec(),
+            b"<< /Type /OCG /Name (Off) >>".to_vec(),
+        ]);
+        let mut seen = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let document = prepare(&pdf, &cancel, |progress| seen.push(progress)).expect("版面");
+        assert_eq!(words(&document.pages), "PageShown");
+        assert_eq!(document.warnings, []);
+        assert_eq!(seen, [Progress::new(1, 1)]);
+    }
+
     #[test]
     fn identity_v_survives_scene_projection_layout_and_docx() {
         let pdf =
