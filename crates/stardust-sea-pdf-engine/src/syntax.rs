@@ -7,12 +7,13 @@ use crate::{Limits, MAX_INPUT_BYTES};
 
 pub(crate) mod number;
 pub(crate) mod object;
+mod rebuild;
 pub(crate) mod resolver;
 pub(crate) mod xref;
 
 pub use object::ObjectRef;
 
-/// 標頭版本與最後一筆 `startxref` 宣告的位移。
+/// 標頭版本與最後一筆 `startxref` 宣告的位移。結尾損壞而由物件重建時，位移為 0。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStructure {
     pub version: [u8; 2],
@@ -87,6 +88,27 @@ pub fn inspect(
         return Err(StructureError::Header);
     }
 
+    let version = [major - b'0', minor - b'0'];
+    let startxref = start(input)?;
+    Ok(FileStructure { version, startxref })
+}
+
+/// 由 [`StructureError`] 判斷能否略過檔案結尾，改由物件標頭重建。
+pub(crate) fn rebuildable(input: &[u8], error: StructureError) -> Option<FileStructure> {
+    let damaged = matches!(
+        error,
+        StructureError::EndMarker | StructureError::StartXref | StructureError::XrefOffset
+    );
+    // 標頭已先檢查過，版本是一位數字。
+    let version = [*input.get(5)?, *input.get(7)?].map(|digit| digit.wrapping_sub(b'0'));
+    damaged.then_some(FileStructure {
+        version,
+        startxref: 0,
+    })
+}
+
+/// 最後一筆 `startxref` 宣告的位移。
+fn start(input: &[u8]) -> Result<usize, StructureError> {
     let (before_eof, eof) = last_line(input).ok_or(StructureError::EndMarker)?;
     if eof != b"%%EOF" {
         return Err(StructureError::EndMarker);
@@ -102,13 +124,9 @@ pub fn inspect(
             .checked_mul(10)?
             .checked_add(usize::from(digit - b'0'))
     });
-    let startxref = startxref
+    startxref
         .filter(|value| (9..before_keyword.len()).contains(value))
-        .ok_or(StructureError::XrefOffset)?;
-    Ok(FileStructure {
-        version: [major - b'0', minor - b'0'],
-        startxref,
-    })
+        .ok_or(StructureError::XrefOffset)
 }
 
 fn last_line(input: &[u8]) -> Option<(&[u8], &[u8])> {

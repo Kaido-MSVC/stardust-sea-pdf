@@ -165,6 +165,72 @@ pub(crate) fn decode<'a>(
     decode_bounded(bytes, pipeline, budget, pool, cancel, None)
 }
 
+/// 尋找應補回 CR 的位置。以文字模式複製檔案會把資料中的 CR LF 改成 LF。
+///
+/// 只有補回後整段可以解壓縮，且檢查碼相符時才回傳。`work` 是剩餘的工作量。
+pub(crate) fn lost_return(
+    input: &[u8],
+    pipeline: &[Filter],
+    work: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<Option<usize>> {
+    /// 解壓縮失敗的位置之前，最多嘗試的換行數。
+    const TRIES: usize = 64;
+    /// 解碼器回報失敗時可能已多讀的位元組數。
+    const AHEAD: usize = 16;
+    if !matches!(pipeline.first(), Some(Filter::Flate(_))) {
+        return Ok(None);
+    }
+    let Err(failed) = inflate([input, b"", b""], work, cancel)? else {
+        return Ok(None);
+    };
+    let before = &input[..input.len().min(failed.saturating_add(AHEAD))];
+    let ends = before.iter().enumerate().rev();
+    for (at, _) in ends.filter(|(_, byte)| **byte == b'\n').take(TRIES) {
+        let (head, tail) = input.split_at(at);
+        if *work == 0 {
+            break;
+        }
+        if let Ok(end) = inflate([head, b"\r", tail], work, cancel)? {
+            // `end` 含補回的一個位元組，因此不小於一。
+            if only_line_end(input.get(end - 1..).unwrap_or(b"?")).is_ok() {
+                return Ok(Some(at));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// 試解壓縮並捨棄輸出。成功時為 `Ok(讀取量)`，資料無效或超過工作量時為 `Err(讀取量)`。
+fn inflate(
+    parts: [&[u8]; 3],
+    work: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<std::result::Result<usize, usize>> {
+    let mut decoder = Decompress::new(true);
+    let mut block = [0; 8192];
+    let mut total = 0;
+    for mut part in parts {
+        while !part.is_empty() {
+            cancelled(cancel)?;
+            let chunk = &part[..part.len().min(block.len())];
+            let (read, written) = (decoder.total_in(), decoder.total_out());
+            let status = decoder.decompress(chunk, &mut block, FlushDecompress::None);
+            let read = usize::try_from(decoder.total_in() - read).map_err(|_| Error::Limit)?;
+            let written =
+                usize::try_from(decoder.total_out() - written).map_err(|_| Error::Limit)?;
+            total += read;
+            *work = work.saturating_sub(read + written);
+            match status {
+                Ok(Status::StreamEnd) => return Ok(Ok(total)),
+                Ok(_) if *work > 0 && read + written > 0 => part = &part[read..],
+                _ => return Ok(Err(total)),
+            }
+        }
+    }
+    Ok(Err(total))
+}
+
 pub(crate) fn decode_bounded<'a>(
     bytes: &'a [u8],
     pipeline: &[Filter],

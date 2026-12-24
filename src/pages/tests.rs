@@ -41,6 +41,37 @@ fn pages_are_written_once_and_never_overwritten() {
     assert_eq!(fs::read_dir(&folder.0).expect("資料夾").count(), 1);
 }
 
+/// 位移全部偏移的檔案重建後，輸出與完好的檔案相同，並在文件層級警告。
+#[test]
+fn rebuilt_files_match_the_original_and_carry_one_warning() {
+    let end = TEXT.iter().position(|byte| *byte == b'\n').expect("標頭") + 1;
+    let damaged = [&TEXT[..end], b"\n", &TEXT[end..]].concat();
+    let cancel = AtomicBool::new(false);
+    let write = |name, pdf: &[u8]| {
+        let folder = Folder::new(name);
+        let reports = render(pdf, &folder.0, &Options::default(), &cancel, |_, _| {});
+        let warnings = reports.expect("文件").swap_remove(0).warnings;
+        let image = fs::read(folder.0.join("page-0001.png")).expect("PNG");
+        (image, warnings)
+    };
+    let (whole, none) = write("whole", TEXT);
+    let (image, warnings) = write("damaged", &damaged);
+    assert_eq!(none, []);
+    assert!(image == whole);
+    let texts: Vec<_> = warnings.iter().map(ToString::to_string).collect();
+    assert_eq!(texts, ["檔案結構損壞，已重建，請核對內容"]);
+
+    let options = crate::convert::Options::default();
+    let document = crate::convert::prepare(&damaged, &options, &cancel, |_| {}).expect("版面");
+    let first = &document.warnings[0];
+    assert_eq!((first.page, first.to_string()), (0, texts[0].clone()));
+    assert!(
+        document.warnings[1..]
+            .iter()
+            .all(|warning| warning.page > 0)
+    );
+}
+
 #[test]
 fn cancellation_and_missing_folders_write_nothing() {
     let folder = Folder::new("cancelled");

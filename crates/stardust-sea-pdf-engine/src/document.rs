@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, ManagedVec};
-use crate::content::{Interpreter, Scene};
+use crate::content::{Interpreter, Scene, Warning};
 use crate::filters::Decoded;
 use crate::font::installed::InstalledFonts;
 use crate::font::name;
@@ -128,10 +128,13 @@ pub struct PdfDocument<'a> {
     structure: FileStructure,
     resolver: Resolver<'a>,
     pages: Vec<PageSpec>,
-    shared_contents: HashMap<ObjectRef, SharedContent<'a>>,
+    shared_contents: SharedContents<'a>,
     cached_content_bytes: usize,
     limits: Limits,
+    warnings: Vec<Warning>,
 }
+
+type SharedContents<'a> = HashMap<ObjectRef, SharedContent<'a>>;
 
 #[derive(Debug, Default)]
 struct SharedContent<'a> {
@@ -142,6 +145,8 @@ struct SharedContent<'a> {
 impl<'a> PdfDocument<'a> {
     /// 讀取有效的物件索引與頁樹，保留頁面順序、繼承資料及內容串流參照。
     ///
+    /// 交叉引用損壞時，由檔案內的物件重建一次，並列於 [`Self::warnings`]。
+    ///
     /// # Errors
     ///
     /// 格式無效、加密、超限、已取消或遇到必要且未支援的格式。
@@ -150,7 +155,7 @@ impl<'a> PdfDocument<'a> {
         limits: Limits,
         cancel: &'a AtomicBool,
     ) -> std::result::Result<Self, ReadError> {
-        let structure = syntax::inspect(input, limits, cancel).map_err(|header| ReadError {
+        let header = |header| ReadError {
             stage: Stage::Header,
             code: match header {
                 StructureError::Cancelled => Error::Cancelled,
@@ -162,19 +167,54 @@ impl<'a> PdfDocument<'a> {
             offset: None,
             feature: None,
             header: Some(header),
-        })?;
-        let resolver =
-            Resolver::new(input, structure.startxref, limits, cancel).map_err(|code| {
-                ReadError {
-                    stage: Stage::Xref,
-                    code,
-                    page_index: None,
-                    object: None,
-                    offset: Some(structure.startxref),
-                    feature: None,
-                    header: None,
+        };
+        let xref = |code, offset| ReadError {
+            stage: Stage::Xref,
+            code,
+            page_index: None,
+            object: None,
+            offset: Some(offset),
+            feature: None,
+            header: None,
+        };
+        let (structure, failure) = match syntax::inspect(input, limits, cancel) {
+            Ok(structure) => {
+                let start = structure.startxref;
+                let opened = match Resolver::new(input, start, limits, cancel) {
+                    Ok(resolver) => Self::index(structure, resolver, limits),
+                    Err(code) => Err((Box::new(xref(code, start)), code == Error::Malformed)),
+                };
+                match opened {
+                    Ok(document) => return Ok(document),
+                    Err((failure, false)) => return Err(*failure),
+                    Err((failure, true)) => (structure, *failure),
                 }
-            })?;
+            }
+            Err(error) => {
+                let Some(structure) = syntax::rebuildable(input, error) else {
+                    return Err(header(error));
+                };
+                (structure, header(error))
+            }
+        };
+        let rebuilt = Resolver::rebuild(input, limits, cancel)
+            .map_err(|code| xref(code, structure.startxref))
+            .and_then(|resolver| {
+                Self::index(structure, resolver, limits).map_err(|(failure, _)| *failure)
+            });
+        // 重建後仍無效時，回報原本的錯誤。
+        rebuilt.map_err(|error| match error.code {
+            Error::Malformed => failure,
+            _ => error,
+        })
+    }
+
+    /// 走訪頁樹。失敗時另外回報是否因索引的位移錯誤。
+    fn index(
+        structure: FileStructure,
+        resolver: Resolver<'a>,
+        limits: Limits,
+    ) -> std::result::Result<Self, (Box<ReadError>, bool)> {
         let mut tree = PageTree {
             resolver,
             pages: Vec::new(),
@@ -182,20 +222,11 @@ impl<'a> PdfDocument<'a> {
             visited: HashSet::new(),
             limits,
         };
-        let root = tree.resolver.root();
-        let pages = tree.catalog(root).map_err(|code| tree.error(root, code))?;
-        tree.walk(pages, None, &Inherited::default(), 0)?;
-        if tree.pages.is_empty() {
-            return Err(tree.error(pages, Error::Malformed));
-        }
-        let mut shared_contents = HashMap::<_, SharedContent<'a>>::new();
-        for &id in tree.pages.iter().flat_map(|page| &page.contents) {
-            shared_contents
-                .try_reserve(1)
-                .map_err(|_| tree.error(id, Error::Limit))?;
-            shared_contents.entry(id).or_default().remaining += 1;
-        }
-        shared_contents.retain(|_, stream| stream.remaining > 1);
+        let shared_contents = tree.read().map_err(|error| {
+            let misplaced = error.code == Error::Malformed && tree.resolver.is_misplaced();
+            (Box::new(error), misplaced)
+        })?;
+        let rebuilt = tree.resolver.is_rebuilt();
         Ok(Self {
             structure,
             resolver: tree.resolver,
@@ -203,7 +234,13 @@ impl<'a> PdfDocument<'a> {
             shared_contents,
             cached_content_bytes: 0,
             limits,
+            warnings: rebuilt.then(Warning::rebuilt).into_iter().collect(),
         })
+    }
+
+    /// 與特定頁面無關的警告。
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
     }
 
     /// 檔案版本與 `startxref` 位移。
@@ -440,7 +477,26 @@ struct PageTree<'a> {
     limits: Limits,
 }
 
-impl PageTree<'_> {
+impl<'a> PageTree<'a> {
+    /// 列出所有頁面，並找出多頁共用的內容串流。
+    fn read(&mut self) -> std::result::Result<SharedContents<'a>, ReadError> {
+        let root = self.resolver.root();
+        let pages = self.catalog(root).map_err(|code| self.error(root, code))?;
+        self.walk(pages, None, &Inherited::default(), 0)?;
+        if self.pages.is_empty() {
+            return Err(self.error(pages, Error::Malformed));
+        }
+        let mut shared = SharedContents::new();
+        for &id in self.pages.iter().flat_map(|page| &page.contents) {
+            shared
+                .try_reserve(1)
+                .map_err(|_| self.error(id, Error::Limit))?;
+            shared.entry(id).or_default().remaining += 1;
+        }
+        shared.retain(|_, stream| stream.remaining > 1);
+        Ok(shared)
+    }
+
     fn error(&self, id: ObjectRef, code: Error) -> ReadError {
         ReadError {
             stage: Stage::PageTree,

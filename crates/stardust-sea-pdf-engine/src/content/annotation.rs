@@ -145,9 +145,11 @@ pub enum WarningCause {
     StaleAppearance,
     /// 外觀損壞、循環引用或使用未支援的功能，整個註解沒有畫出。
     BrokenAppearance,
+    /// 檔案的交叉引用損壞，索引由物件重建。屬於整份文件，與註解無關。
+    Rebuilt,
 }
 
-/// 同一頁內原因、類型與功能名稱都相同的註解彙總。不含欄位值。
+/// 同一頁內原因、類型與功能名稱都相同的註解彙總，或整份文件的問題。不含欄位值。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Warning {
@@ -158,13 +160,29 @@ pub struct Warning {
     pub count: usize,
 }
 
+impl Warning {
+    pub(crate) fn rebuilt() -> Self {
+        Self {
+            cause: WarningCause::Rebuilt,
+            kind: AnnotationKind::Other,
+            feature: None,
+            count: 1,
+        }
+    }
+}
+
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const REBUILT: &str = "檔案結構損壞，已重建，請核對內容";
+        if self.cause == WarningCause::Rebuilt {
+            return f.write_str(REBUILT);
+        }
         write!(f, "{} 個{}", self.count, self.kind)?;
         f.write_str(match self.cause {
             WarningCause::MissingAppearance => "有可見內容但檔案沒有提供外觀，未畫出",
             WarningCause::StaleAppearance => "的現有外觀與欄位值不同，畫出的是現有外觀",
             WarningCause::BrokenAppearance => "的外觀無法解譯，未畫出",
+            WarningCause::Rebuilt => REBUILT,
         })?;
         if let Some(feature) = &self.feature {
             write!(f, "：{feature}")?;

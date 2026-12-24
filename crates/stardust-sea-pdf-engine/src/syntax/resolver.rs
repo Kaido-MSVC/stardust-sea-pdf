@@ -6,9 +6,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use super::is_pdf_whitespace;
 use super::object::{
-    Dict, Meter, ObjectRef, Parser, Value, cancelled, field, push, required, stream_bytes,
+    Dict, Meter, ObjectRef, Parser, Value, cancelled, digits, field, push, required, stream_bytes,
 };
+use super::rebuild::{self, Found};
 use super::xref::{Entry, MAX_ENTRIES, Xref};
 use crate::buffers::{BufferPool, BufferUsage, ManagedVec};
 use crate::content::Layers;
@@ -19,6 +21,8 @@ use crate::{Budget, Error, Limits, Result, filters};
 const MAX_CACHED_STREAM_BYTES: usize = 64 << 20;
 /// 解開一個陣列內的間接元素時，最多複製的項目與字串位元組數。
 const MAX_SETTLED: usize = 1 << 20;
+/// 一份文件復原串流時，試解壓縮的輸入與輸出合計上限。
+const MAX_REPAIR: usize = 256 << 20;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Object<'a> {
@@ -64,14 +68,95 @@ pub(crate) struct Resolver<'a> {
     font_files: installed::Files,
     /// 首次用到圖層時讀入的預設狀態。
     pub(crate) layers: Option<Rc<Layers>>,
+    /// 由物件標頭重建索引時的串流終點。正常開啟的文件為 `None`。
+    rebuilt: Option<Rebuilt>,
+    /// 索引指向的位置不是該物件。
+    misplaced: bool,
+}
+
+/// 重建索引的文件才需要的資料。
+#[derive(Debug)]
+struct Rebuilt {
+    /// 物件標頭位移與 `endstream` 的位置。
+    ends: HashMap<usize, usize>,
+    /// 還能用於復原串流的工作量，單位為位元組。
+    work: usize,
 }
 
 impl<'a> Resolver<'a> {
     pub(crate) fn new(
         input: &'a [u8],
         start: usize,
+        limits: Limits,
+        cancel: &'a AtomicBool,
+    ) -> Result<Self> {
+        Self::with(input, limits, cancel, |meter, budget, pool| {
+            Xref::read(input, start, meter, budget, pool)
+        })
+    }
+
+    /// 不使用交叉引用，由檔案內的物件標頭建立索引。
+    pub(crate) fn rebuild(input: &'a [u8], limits: Limits, cancel: &'a AtomicBool) -> Result<Self> {
+        let mut found = Found::default();
+        let mut resolver = Self::with(input, limits, cancel, |meter, _, _| {
+            found = rebuild::scan(input, meter)?;
+            Ok(Xref {
+                entries: std::mem::take(&mut found.entries),
+                root: *found.roots.last().ok_or(Error::Malformed)?,
+            })
+        })?;
+        resolver.rebuilt = Some(Rebuilt {
+            ends: found.ends,
+            work: MAX_REPAIR,
+        });
+        for (offset, number) in found.containers {
+            resolver.adopt(offset, number)?;
+        }
+        let known = |id: &&ObjectRef| resolver.xref.entries.contains_key(&id.number);
+        resolver.xref.root = *found.roots.iter().rfind(known).ok_or(Error::Malformed)?;
+        Ok(resolver)
+    }
+
+    /// 登錄物件串流內的物件。位於 `offset` 之後的同編號物件較新，不取代。
+    fn adopt(&mut self, offset: usize, number: u32) -> Result<()> {
+        let at = |entry: Option<&Entry>| match entry {
+            Some(Entry::Direct { offset, .. }) => Some(*offset),
+            _ => None,
+        };
+        // 已被同編號的物件取代。
+        if at(self.xref.entries.get(&number)) != Some(offset) {
+            return Ok(());
+        }
+        if !self.streams.contains_key(&number) {
+            match self.load_stream(number) {
+                Err(code @ (Error::Cancelled | Error::Limit)) => return Err(code),
+                // 無法讀取的物件串流不提供物件，用到時會回報缺少物件。
+                Err(_) => return Ok(()),
+                Ok(()) => {}
+            }
+        }
+        let Some(container) = self.streams.get(&number) else {
+            return Ok(());
+        };
+        for (index, &(inner, _)) in container.slots.iter().enumerate() {
+            if inner == number || at(self.xref.entries.get(&inner)) > Some(offset) {
+                continue;
+            }
+            self.xref.entries.try_reserve(1).map_err(|_| Error::Limit)?;
+            let entry = Entry::Compressed {
+                stream: number,
+                index,
+            };
+            self.xref.entries.insert(inner, entry);
+        }
+        Ok(())
+    }
+
+    fn with(
+        input: &'a [u8],
         mut limits: Limits,
         cancel: &'a AtomicBool,
+        read: impl FnOnce(&mut Meter<'_>, &mut Budget, &Rc<BufferPool>) -> Result<Xref>,
     ) -> Result<Self> {
         let depth = limits.ref_depth.min(64);
         limits.stream = limits.stream.min(64 << 20);
@@ -79,7 +164,7 @@ impl<'a> Resolver<'a> {
         let mut meter = Meter::new(cancel, depth);
         let mut budget = Budget::new(limits);
         let pool = BufferPool::new(limits.buffers);
-        let xref = Xref::read(input, start, &mut meter, &mut budget, &pool)?;
+        let xref = read(&mut meter, &mut budget, &pool)?;
         Ok(Self {
             input,
             xref,
@@ -97,7 +182,19 @@ impl<'a> Resolver<'a> {
             installed: None,
             font_files: HashMap::new(),
             layers: None,
+            rebuilt: None,
+            misplaced: false,
         })
+    }
+
+    /// 索引由物件標頭重建。
+    pub(crate) fn is_rebuilt(&self) -> bool {
+        self.rebuilt.is_some()
+    }
+
+    /// 曾依索引讀取物件，但該位置不是那個物件。
+    pub(crate) fn is_misplaced(&self) -> bool {
+        self.misplaced
     }
 
     pub(crate) fn use_installed_fonts(&mut self, fonts: Arc<InstalledFonts>) {
@@ -174,16 +271,22 @@ impl<'a> Resolver<'a> {
     }
 
     fn direct(&mut self, id: ObjectRef, offset: usize) -> Result<Object<'a>> {
-        let (actual, value, start) = Parser::new(self.input, offset, &mut self.meter).indirect()?;
+        let mut parser = Parser::new(self.input, offset, &mut self.meter);
+        let (actual, value, start) = match parser.indirect() {
+            Ok(object) => object,
+            Err(code) => {
+                self.misplaced |= code == Error::Malformed && !heads(self.input, offset, id);
+                return Err(code);
+            }
+        };
         if id != actual {
+            self.misplaced = true;
             return Err(Error::Malformed);
         }
         let raw = start
-            .map(|start| {
-                let length = required(value.dict()?, b"Length")?;
-                let resolved = self.direct_value(length)?;
-                let length = resolved.as_deref().unwrap_or(length).unsigned()?;
-                stream_bytes(self.input, start, length, &mut self.meter)
+            .map(|start| match self.sized(value.dict()?, start) {
+                Err(Error::Malformed) => self.delimited(offset, start),
+                bytes => bytes,
             })
             .transpose()?;
         Ok(Object {
@@ -191,6 +294,27 @@ impl<'a> Resolver<'a> {
             value: Rc::new(value),
             raw,
         })
+    }
+
+    /// 依 `Length` 取出串流資料。
+    fn sized(&mut self, dict: &Dict, start: usize) -> Result<&'a [u8]> {
+        let length = required(dict, b"Length")?;
+        let resolved = self.direct_value(length)?;
+        let length = resolved.as_deref().unwrap_or(length).unsigned()?;
+        stream_bytes(self.input, start, length, &mut self.meter)
+    }
+
+    /// 重建索引的文件以 `endstream` 決定串流的終點。
+    fn delimited(&self, offset: usize, start: usize) -> Result<&'a [u8]> {
+        let ends = self.rebuilt.as_ref().map(|rebuilt| &rebuilt.ends);
+        let end = *ends
+            .and_then(|ends| ends.get(&offset))
+            .ok_or(Error::Malformed)?;
+        let bytes = self.input.get(start..end).ok_or(Error::Malformed)?;
+        let line = [b"\r\n".as_slice(), b"\n", b"\r"]
+            .into_iter()
+            .find_map(|end| bytes.strip_suffix(end));
+        Ok(line.unwrap_or(bytes))
     }
 
     fn compressed(&mut self, number: u32, stream: u32, index: usize) -> Result<Object<'a>> {
@@ -368,15 +492,48 @@ impl<'a> Resolver<'a> {
     }
 
     pub(crate) fn decode(&mut self, object: &Object<'a>) -> Result<Decoded<'a>> {
+        self.decoded(object, None)
+    }
+
+    fn decoded(
+        &mut self,
+        object: &Object<'a>,
+        expected: Option<(usize, usize)>,
+    ) -> Result<Decoded<'a>> {
         let raw = object.raw.ok_or(Error::Malformed)?;
         let pipeline = self.pipeline(object.value.dict()?)?;
-        filters::decode(
+        let cancel = self.meter.cancel;
+        let decoded = filters::decode_bounded(
             raw,
             &pipeline,
             &mut self.budget,
             &self.pool,
-            self.meter.cancel,
-        )
+            cancel,
+            expected,
+        );
+        let (Err(Error::Malformed), Some(rebuilt)) = (&decoded, &mut self.rebuilt) else {
+            return decoded;
+        };
+        let Some(at) = filters::lost_return(raw, &pipeline, &mut rebuilt.work, cancel)? else {
+            return decoded;
+        };
+        let mut whole = ManagedVec::new(&self.pool);
+        whole.reserve_total(raw.len() + 1)?;
+        whole.extend_from_slice(&raw[..at])?;
+        whole.push(b'\r')?;
+        whole.extend_from_slice(&raw[at..])?;
+        let decoded = filters::decode_bounded(
+            &whole,
+            &pipeline,
+            &mut self.budget,
+            &self.pool,
+            cancel,
+            expected,
+        )?;
+        match decoded {
+            Decoded::Owned(bytes) => Ok(Decoded::Owned(bytes)),
+            Decoded::Borrowed(_) => Err(Error::Malformed),
+        }
     }
 
     pub(crate) fn decode_samples(
@@ -385,16 +542,7 @@ impl<'a> Resolver<'a> {
         expected: usize,
         rows: usize,
     ) -> Result<Decoded<'a>> {
-        let raw = object.raw.ok_or(Error::Malformed)?;
-        let pipeline = self.pipeline(object.value.dict()?)?;
-        filters::decode_bounded(
-            raw,
-            &pipeline,
-            &mut self.budget,
-            &self.pool,
-            self.meter.cancel,
-            Some((expected, rows)),
-        )
+        self.decoded(object, Some((expected, rows)))
     }
 
     pub(crate) fn decode_inline_image<'s>(
@@ -484,6 +632,19 @@ pub(crate) fn printable(name: &[u8]) -> String {
         .take(64)
         .map(|ch| if ch.is_control() { '?' } else { ch })
         .collect()
+}
+
+/// `offset` 是物件 `id` 的標頭。
+fn heads(data: &[u8], offset: usize, id: ObjectRef) -> bool {
+    let mut words = data
+        .get(offset..)
+        .unwrap_or_default()
+        .split(|&byte| is_pdf_whitespace(byte))
+        .filter(|word| !word.is_empty());
+    let mut number = || words.next().and_then(|word| digits(word).ok());
+    number().and_then(|value| u32::try_from(value).ok()) == Some(id.number)
+        && number().and_then(|value| u16::try_from(value).ok()) == Some(id.generation)
+        && words.next().is_some_and(|word| word.starts_with(b"obj"))
 }
 
 fn object_slots(

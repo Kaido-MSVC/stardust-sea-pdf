@@ -26,6 +26,10 @@ pub struct PageReport {
     /// 寫出的圖片，或沒有寫出的原因。
     pub result: Result<Written>,
     /// 沒有畫出或可能與預期不同的註解與表單欄位。頁面無法解析時為空。
+    ///
+    /// 整份文件的警告（[`WarningCause::Rebuilt`]）列在第一頁。
+    ///
+    /// [`WarningCause::Rebuilt`]: stardust_sea_pdf_engine::content::WarningCause::Rebuilt
     pub warnings: Vec<Warning>,
     /// 以已安裝字型替代的未嵌入字型。
     pub substitutions: Vec<FontSubstitution>,
@@ -165,6 +169,7 @@ fn each(
         pdf.use_installed_fonts(Arc::clone(fonts));
     }
     let total = pdf.pages().len();
+    let mut document = pdf.warnings().to_vec();
     let mut reports = Vec::new();
     reports
         .try_reserve_exact(total)
@@ -173,10 +178,12 @@ fn each(
         let start = Instant::now();
         let page = Page::read(&mut pdf, number - 1, options.dpi);
         let parse_time = start.elapsed();
-        let (warnings, substitutions) = page.as_ref().map_or_else(
+        let mut warnings = std::mem::take(&mut document);
+        let (drawn, substitutions) = page.as_ref().map_or_else(
             |_| (Vec::new(), Vec::new()),
             |page| (page.warnings().to_vec(), page.font_substitutions().to_vec()),
         );
+        warnings.extend(drawn);
         let start = Instant::now();
         let image = page.and_then(|page| page.render(cancel));
         let render_time = start.elapsed();

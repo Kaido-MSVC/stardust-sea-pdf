@@ -99,7 +99,7 @@ fn rows(lines: &[Line], around: &[Line]) -> Option<Vec<Line>> {
     let mut stacked = false;
     for (index, label) in labels.iter().enumerate() {
         // 以與相鄰項目的中線分列。
-        let middle = |other: usize| (labels[other].baseline + label.baseline) / 2.;
+        let middle = |other: usize| f32::midpoint(labels[other].baseline, label.baseline);
         let top = index.checked_sub(1).map_or(f32::NEG_INFINITY, middle);
         let bottom = labels
             .get(index + 1)

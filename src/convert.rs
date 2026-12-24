@@ -60,11 +60,11 @@ impl Prepared {
     }
 }
 
-/// 一頁內沒有以可編輯內容表達的部分。
+/// 沒有以可編輯內容表達的部分，或整份文件的問題。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Warning {
-    /// 由 1 起算的頁碼。
+    /// 由 1 起算的頁碼。整份文件的警告為 0，並排在最前面。
     pub page: usize,
     pub cause: WarningCause,
 }
@@ -73,6 +73,8 @@ pub struct Warning {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WarningCause {
+    /// 檔案的交叉引用損壞，索引由物件重建。屬於整份文件，內容可能有缺漏。
+    Rebuilt(content::Warning),
     /// 註解或表單欄位的外觀缺少、過時或無法解譯。
     Appearance(content::Warning),
     /// 圖形已轉成圖片，放在原本的位置。獨立的點陣圖不計入。
@@ -92,7 +94,7 @@ pub enum WarningCause {
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.cause {
-            WarningCause::Appearance(warning) => warning.fmt(f),
+            WarningCause::Rebuilt(warning) | WarningCause::Appearance(warning) => warning.fmt(f),
             WarningCause::Redrawn { count } => write!(f, "{count} 處圖形以圖片表達"),
             WarningCause::GlyphsAsPicture { count } => {
                 write!(f, "{count} 個字形沒有對應的文字，以圖片表達")
@@ -127,7 +129,13 @@ pub fn prepare(
         pdf.use_installed_fonts(Arc::clone(fonts));
     }
     let mut pages = Vec::new();
-    let mut warnings = Vec::new();
+    let document = pdf.warnings().iter().cloned();
+    let mut warnings: Vec<_> = document
+        .map(|warning| Warning {
+            page: 0,
+            cause: WarningCause::Rebuilt(warning),
+        })
+        .collect();
     let mut store = Store::default();
     let mut count = 0_usize;
     let total = pdf.pages().len();

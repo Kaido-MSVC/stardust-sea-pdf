@@ -48,7 +48,10 @@
 //! let cancel = AtomicBool::new(false);
 //! let document = convert::prepare(pdf, &convert::Options::default(), &cancel, |_| {})?;
 //! for warning in &document.warnings {
-//!     eprintln!("第 {} 頁：{warning}", warning.page);
+//!     match warning.page {
+//!         0 => eprintln!("整份文件：{warning}"),
+//!         page => eprintln!("第 {page} 頁：{warning}"),
+//!     }
 //! }
 //! output::commit_docx(&target, &document, &cancel)?;
 //! output::commit_odt(&target.with_extension("odt"), &document, &cancel)?;

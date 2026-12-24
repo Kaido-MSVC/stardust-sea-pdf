@@ -15,6 +15,7 @@ use stardust_sea_pdf::jpg::Quality;
 use stardust_sea_pdf::pages::{self, PageReport};
 use stardust_sea_pdf::{Result, convert, output};
 use stardust_sea_pdf_engine::candidate::Dpi;
+use stardust_sea_pdf_engine::content::WarningCause;
 use stardust_sea_pdf_engine::document::{PdfDocument, ReadError};
 use stardust_sea_pdf_engine::{InstalledFonts, Limits, MAX_INPUT_BYTES};
 
@@ -90,7 +91,11 @@ fn print_page(mut out: impl Write, page: &PageReport) -> io::Result<()> {
         writeln!(out, "第 {number} 頁替代字型：{requested} → {installed}")?;
     }
     for warning in &page.warnings {
-        writeln!(out, "第 {number} 頁警告：{warning}")?;
+        if warning.cause == WarningCause::Rebuilt {
+            writeln!(out, "警告：{warning}")?;
+        } else {
+            writeln!(out, "第 {number} 頁警告：{warning}")?;
+        }
     }
     Ok(())
 }
@@ -132,7 +137,10 @@ fn convert(
         Format::Odt => output::commit_odt(target, &document, cancel)?,
     }
     for warning in &document.warnings {
-        println!("第 {} 頁警告：{warning}", warning.page);
+        match warning.page {
+            0 => println!("警告：{warning}"),
+            page => println!("第 {page} 頁警告：{warning}"),
+        }
     }
     Ok(())
 }
@@ -151,6 +159,9 @@ fn inspect(input: &[u8], cancel: &AtomicBool) -> std::result::Result<(), ReadErr
         structure.startxref
     );
     println!("頁數 {count}");
+    for warning in document.warnings() {
+        println!("警告：{warning}");
+    }
     Ok(())
 }
 

@@ -296,12 +296,13 @@ fn free_entries_accept_the_pillow_generation() {
     let cancel = AtomicBool::new(false);
     let open = |bytes: &[u8]| {
         PdfDocument::open(bytes, Parsing::default(), &cancel)
-            .and_then(|mut doc| doc.read_scene(0).map(drop))
+            .and_then(|mut doc| doc.read_scene(0).map(|_| !doc.warnings().is_empty()))
             .map_err(|error| error.code)
     };
-    assert_eq!(open(&swap(b" 65535 f", b" 65536 f")), Ok(()));
-    assert_eq!(open(&swap(b" 65535 f", b" 65537 f")), Err(Error::Malformed));
-    assert_eq!(open(&swap(b" 00000 n", b" 65536 n")), Err(Error::Malformed));
+    // 無效的項目不採用，改由物件重建並警告。
+    assert_eq!(open(&swap(b" 65535 f", b" 65536 f")), Ok(false));
+    assert_eq!(open(&swap(b" 65535 f", b" 65537 f")), Ok(true));
+    assert_eq!(open(&swap(b" 00000 n", b" 65536 n")), Ok(true));
 }
 
 #[test]

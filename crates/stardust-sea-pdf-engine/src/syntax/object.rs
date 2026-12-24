@@ -642,7 +642,7 @@ fn reference(number: usize, generation: usize) -> Result<ObjectRef> {
     })
 }
 
-fn boundary(byte: u8) -> bool {
+pub(super) fn boundary(byte: u8) -> bool {
     is_pdf_whitespace(byte) || b"()<>[]{}/%".contains(&byte)
 }
 

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
+use stardust_sea_pdf_engine::content::WarningCause;
 use stardust_sea_pdf_engine::document::{PdfDocument, Stage};
 use stardust_sea_pdf_engine::{Error, Limits, Rotation};
 
@@ -494,13 +495,12 @@ fn leading_line_end_and_empty_hybrid_table_keep_object_identity_checks() {
     let doc =
         PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("應合併空主表及補充串流");
     assert_eq!(doc.pages().len(), 1);
+    assert_eq!(doc.warnings(), []);
     pdf.table(&[(1, page, 0, 'n')], &format!("/Size 5 /Prev {prev}"));
-    let error =
-        PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("位移指向其他物件");
-    assert_eq!(
-        (error.stage, error.code),
-        (Stage::PageTree, Error::Malformed)
-    );
+    let rebuilt =
+        PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("位移指向其他物件時應重建");
+    assert_eq!(rebuilt.pages().len(), 1);
+    assert_eq!(rebuilt.warnings()[0].cause, WarningCause::Rebuilt);
 }
 
 #[test]
