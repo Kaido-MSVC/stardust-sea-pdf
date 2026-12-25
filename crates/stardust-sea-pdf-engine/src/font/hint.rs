@@ -119,7 +119,11 @@ impl Survey {
     ) -> Result<()> {
         cancelled(cancel)?;
         self.parts += 1;
-        if self.parts > MAX_PARTS || depth > MAX_DEPTH {
+        // 巢狀過深的組合字形是循環參照。
+        if depth > MAX_DEPTH {
+            return Err(Error::Malformed);
+        }
+        if self.parts > MAX_PARTS {
             return Err(Error::Limit);
         }
         let Some(glyph) = loca.get_glyf(gid, glyf).map_err(|_| Error::Malformed)? else {

@@ -164,7 +164,7 @@ impl Function {
     ) -> Result<Self> {
         // 循環參照必定超過深度。
         if depth >= MAX_DEPTH {
-            return Err(Error::Limit);
+            return Err(Error::Malformed);
         }
         *parts = parts.checked_sub(1).ok_or(Error::Limit)?;
         let object = match value {

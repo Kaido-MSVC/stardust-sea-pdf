@@ -682,8 +682,11 @@ impl Predictor {
         {
             return Err(Error::Malformed);
         }
-        let samples = colors.checked_mul(columns).ok_or(Error::Limit)?;
-        let row = samples.checked_mul(bits).ok_or(Error::Limit)?.div_ceil(8);
+        let samples = colors.checked_mul(columns).ok_or(Error::Malformed)?;
+        let row = samples
+            .checked_mul(bits)
+            .ok_or(Error::Malformed)?
+            .div_ceil(8);
         Ok(Self {
             mode,
             colors,
@@ -1017,7 +1020,7 @@ mod tests {
         let big_row = b"<< /Filter /FlateDecode /DecodeParms << /Predictor 2 /Colors 65536 /Columns 9223372036854775807 >> >>";
         assert_eq!(
             dict_with(big_row, &deflate(&[]), Limits::default()),
-            Err(Error::Limit)
+            Err(Error::Malformed)
         );
     }
 

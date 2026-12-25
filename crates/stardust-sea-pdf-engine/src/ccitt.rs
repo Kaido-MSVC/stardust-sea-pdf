@@ -233,7 +233,10 @@ pub(crate) fn decode(
     buffers: [ManagedVec<usize>; 2],
     mut emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    if !(1..=MAX_COLUMNS).contains(&params.columns) {
+    if params.columns == 0 {
+        return Err(Error::Malformed);
+    }
+    if params.columns > MAX_COLUMNS {
         return Err(Error::Limit);
     }
     let [mut reference, mut line] = buffers;

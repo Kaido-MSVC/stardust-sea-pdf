@@ -200,10 +200,10 @@ fn recursive_and_oversized_color_definitions_are_refused() {
     for name in ["A", "F", "W"] {
         let bytes = resourced(&format!("/{name} cs"), 16., spaces, &objects);
         let mut doc = PdfDocument::open(&bytes, Parsing::default(), &cancel).expect("PDF");
-        // 超過上限時仍須停止，不可當成瑕疵略過。
+        // 循環參照是瑕疵。超過上限時仍須停止，不可略過。
         match doc.read_scene(0) {
-            Ok(scene) => assert!(name == "F" && !scene.warnings.is_empty(), "{name}"),
-            Err(error) => assert_eq!(error.code, Error::Limit, "{name}"),
+            Ok(scene) => assert!(name != "W" && !scene.warnings.is_empty(), "{name}"),
+            Err(error) => assert_eq!((name, error.code), ("W", Error::Limit)),
         }
     }
 }

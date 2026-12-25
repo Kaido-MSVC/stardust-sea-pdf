@@ -194,7 +194,7 @@ impl Type1 {
                         .and_then(|index| usize::try_from(index).ok())
                         .ok_or(Error::Malformed)?;
                     if index >= MAX_ENTRIES {
-                        return Err(Error::Limit);
+                        return Err(Error::Malformed);
                     }
                     let code = self.append_code(lexer.binary(length)?, skip)?;
                     if index >= self.subrs.len() {

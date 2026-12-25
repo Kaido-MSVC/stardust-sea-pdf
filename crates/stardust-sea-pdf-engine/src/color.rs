@@ -168,8 +168,9 @@ impl ColorSpace {
         resources: Option<&Dict>,
         depth: usize,
     ) -> Result<Self> {
+        // 有效的色彩空間至多三、四層，更深的是循環參照。
         if depth >= MAX_DEPTH {
-            return Err(Error::Limit);
+            return Err(Error::Malformed);
         }
         with_value(resolver, value, |resolver, value| {
             let Value::Name(name) = value else {
