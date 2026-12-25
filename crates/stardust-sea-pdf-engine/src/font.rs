@@ -1,5 +1,6 @@
 //! 字碼、度量與 `ToUnicode` 對照。
 
+mod cmap;
 mod embedded;
 mod hint;
 pub(crate) mod installed;
@@ -15,7 +16,7 @@ use std::sync::atomic::AtomicBool;
 use crate::buffers::{BufferPool, Lease};
 use crate::content::{BlankEncoding, FontStyle, GlyphOutline, Matrix, SyntheticBlankGlyph};
 use crate::syntax::number::{Decimal, Number};
-use crate::syntax::object::{Dict, Meter, ObjectRef, Parser, Value, field, push, required};
+use crate::syntax::object::{Dict, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
 use crate::{Error, Mapping, Result};
 
@@ -28,7 +29,7 @@ const SPACE: u32 = 0x20;
 pub(crate) struct Font {
     pub(crate) name: Vec<u8>,
     composite: bool,
-    unicode: Cmap,
+    unicode: cmap::Cmap,
     base: Option<names::Base>,
     differences: HashMap<u32, Vec<u8>>,
     widths: Vec<Width>,
@@ -116,13 +117,6 @@ fn lookup_width<T: Copy>(widths: &[Width<T>], code: u32) -> Option<T> {
 struct VerticalMetrics {
     widths: Vec<Width<[Number; 3]>>,
     default: [Number; 2],
-}
-
-#[derive(Debug, Default)]
-struct Cmap {
-    spaces: Vec<(usize, u32, u32)>,
-    assignments: usize,
-    values: HashMap<(usize, u32), String>,
 }
 
 pub(crate) fn with_value<'a, T>(
@@ -293,10 +287,11 @@ impl Font {
             (None, _) => b"Unnamed".to_vec(),
         };
         let unicode = match field(dict, b"ToUnicode") {
-            Some(Value::Ref(id)) => {
-                salvaged(load_cmap(resolver, *id, &mut Vec::new()), Cmap::default)?
-            }
-            _ => Cmap::default(),
+            Some(Value::Ref(id)) => salvaged(
+                cmap::load(resolver, *id, &mut Vec::new()),
+                cmap::Cmap::default,
+            )?,
+            _ => cmap::Cmap::default(),
         };
         let vertical = composite && is_vertical(resolver, dict)?;
         let (base, differences) = if composite {
@@ -592,7 +587,7 @@ fn blank_glyph(
 }
 
 /// 字碼 0x20 沒有 `ToUnicode` 對照，或對照仍是空白。
-fn blank_mapping(unicode: &Cmap) -> bool {
+fn blank_mapping(unicode: &cmap::Cmap) -> bool {
     unicode
         .values
         .iter()
@@ -787,7 +782,7 @@ fn cid_widths<T, const N: usize>(
             (
                 first
                     .checked_add(count.checked_sub(1).ok_or(Error::Malformed)?)
-                    .ok_or(Error::Limit)?,
+                    .ok_or(Error::Malformed)?,
                 Width::Run(first, metrics),
             )
         } else {
@@ -844,10 +839,10 @@ fn encoding(
                     let at = code.filter(|&n| n <= 255).ok_or(Error::Malformed)?;
                     differences.try_reserve(1).map_err(|_| Error::Limit)?;
                     let name = value.name()?;
-                    if name.len() > 127 {
-                        return Err(Error::Limit);
+                    // 規格限制名稱為 127 個位元組，更長的不是字形名稱。
+                    if name.len() <= 127 {
+                        differences.insert(at, name.to_vec());
                     }
-                    differences.insert(at, name.to_vec());
                     code = Some(at + 1);
                 }
             }
@@ -909,164 +904,6 @@ fn win_ansi(code: u32) -> Option<char> {
     }
 }
 
-fn load_cmap(
-    resolver: &mut Resolver<'_>,
-    id: ObjectRef,
-    active: &mut Vec<ObjectRef>,
-) -> Result<Cmap> {
-    if active.len() >= 16 {
-        return Err(Error::Limit);
-    }
-    let object = resolver.dereference(id)?;
-    if active.contains(&object.id) {
-        return Err(Error::Malformed);
-    }
-    push(active, object.id)?;
-    let mut result = match field(object.value.dict()?, b"UseCMap") {
-        Some(Value::Ref(parent)) => load_cmap(resolver, *parent, active)?,
-        Some(_) => return Err(resolver.unsupported("以名稱引用的 CMap")),
-        None => Cmap::default(),
-    };
-    active.pop();
-    parse_cmap(
-        &resolver.decode(&object)?,
-        resolver.cancel_flag(),
-        &mut result,
-    )
-    .map_err(|error| match error {
-        Error::Unsupported => resolver.unsupported("CMap 的 usecmap 運算子"),
-        error => error,
-    })
-    // 損壞處之前的對照仍可使用。
-    .or_else(|error| salvaged(Err(error), || ()))?;
-    Ok(result)
-}
-
-fn parse_cmap(data: &[u8], cancel: &AtomicBool, map: &mut Cmap) -> Result<()> {
-    let mut meter = Meter::new(cancel, 64);
-    let mut parser = Parser::new(data, 0, &mut meter).without_references();
-    let mut count = None;
-    loop {
-        parser.skip()?;
-        let Some(byte) = parser.peek() else {
-            return Ok(());
-        };
-        if matches!(byte, b'/' | b'[' | b'(' | b'<') {
-            parser.value()?;
-            count = None;
-            continue;
-        }
-        let op = parser.word()?;
-        match op {
-            b"begincodespacerange" | b"beginbfchar" | b"beginbfrange" => {
-                let entries = count
-                    .take()
-                    .filter(|count| *count <= 65_536)
-                    .ok_or(Error::Limit)?;
-                for _ in 0..entries {
-                    cmap_entry(&mut parser, map, op)?;
-                }
-                parser.expect(match op {
-                    b"begincodespacerange" => b"endcodespacerange",
-                    b"beginbfchar" => b"endbfchar",
-                    _ => b"endbfrange",
-                })?;
-            }
-            b"usecmap" => return Err(Error::Unsupported),
-            _ => {
-                count = std::str::from_utf8(op)
-                    .ok()
-                    .and_then(|n| n.parse::<usize>().ok());
-            }
-        }
-    }
-}
-
 fn code(bytes: &[u8]) -> Result<u32> {
-    if !(1..=4).contains(&bytes.len()) {
-        return Err(Error::Malformed);
-    }
-    Ok(bytes
-        .iter()
-        .fold(0, |code, &byte| (code << 8) | u32::from(byte)))
-}
-
-fn cmap_entry(parser: &mut Parser<'_, '_, '_>, map: &mut Cmap, op: &[u8]) -> Result<()> {
-    let first = parser.value()?;
-    let first = first.bytes()?;
-    let start = code(first)?;
-    let length = first.len();
-    let next = parser.value()?;
-    if op == b"beginbfchar" {
-        return put_mapping(map, length, start, next.bytes()?);
-    }
-    let last = next.bytes()?;
-    if last.len() != length {
-        return Err(Error::Malformed);
-    }
-    let end = code(last)?;
-    if end < start {
-        return Err(Error::Malformed);
-    }
-    if op == b"begincodespacerange" {
-        return push(&mut map.spaces, (length, start, end));
-    }
-    let count = usize::try_from(u64::from(end) - u64::from(start) + 1).map_err(|_| Error::Limit)?;
-    if count > 65_536 {
-        return Err(Error::Limit);
-    }
-    match parser.value()? {
-        Value::Array(values) if values.len() == count => {
-            for (key, value) in (start..=end).zip(values) {
-                put_mapping(map, length, key, value.bytes()?)?;
-            }
-        }
-        Value::Bytes(mut value) => {
-            for key in start..=end {
-                put_mapping(map, length, key, &value)?;
-                if key != end {
-                    increment(&mut value)?;
-                }
-            }
-        }
-        _ => return Err(Error::Malformed),
-    }
-    Ok(())
-}
-
-fn increment(bytes: &mut [u8]) -> Result<()> {
-    for byte in bytes.iter_mut().rev() {
-        let (next, carry) = byte.overflowing_add(1);
-        *byte = next;
-        if !carry {
-            return Ok(());
-        }
-    }
-    Err(Error::Malformed)
-}
-
-fn put_mapping(map: &mut Cmap, length: usize, raw: u32, data: &[u8]) -> Result<()> {
-    if data.is_empty() || data.len() % 2 != 0 || data.len() > 256 {
-        return Err(Error::Malformed);
-    }
-    if map.assignments >= 65_536 {
-        return Err(Error::Limit);
-    }
-    map.assignments += 1;
-    let mut text = String::new();
-    text.try_reserve(data.len() * 2).map_err(|_| Error::Limit)?;
-    for code in char::decode_utf16(
-        data.chunks_exact(2)
-            .map(|p| u16::from_be_bytes([p[0], p[1]])),
-    ) {
-        let Ok(code) = code else {
-            // 不成對的代理碼不是文字，視同沒有這一項對照，不影響其他字碼。
-            map.values.remove(&(length, raw));
-            return Ok(());
-        };
-        text.push(code);
-    }
-    map.values.try_reserve(1).map_err(|_| Error::Limit)?;
-    map.values.insert((length, raw), text);
-    Ok(())
+    cmap::number(bytes).ok_or(Error::Malformed)
 }

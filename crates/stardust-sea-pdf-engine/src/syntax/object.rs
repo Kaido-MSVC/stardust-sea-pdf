@@ -256,11 +256,6 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
         }
     }
 
-    pub(crate) fn without_references(mut self) -> Self {
-        self.references = false;
-        self
-    }
-
     /// 用於內容串流：沒有間接參照，且盡量還原無效的運算元。
     pub(crate) fn lenient(mut self) -> Self {
         self.references = false;
@@ -270,6 +265,11 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
 
     pub(crate) fn peek(&self) -> Option<u8> {
         self.data.get(self.pos).copied()
+    }
+
+    /// 尚未讀取的內容。
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        self.data.get(self.pos..).unwrap_or_default()
     }
 
     fn take(&mut self) -> Result<u8> {
@@ -376,11 +376,11 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
         let value = self.value()?;
         if self.keyword(b"stream")? {
             value.dict()?;
-            // stream 後必須為 LF 或 CRLF。
-            if self.take()? == b'\r' && self.peek() == Some(b'\n') {
-                self.take()?;
-            } else if self.data.get(self.pos - 1) != Some(&b'\n') {
-                return Err(Error::Malformed);
+            // stream 後應為 LF 或 CRLF。只有 CR 時也視為換行。
+            match self.take()? {
+                b'\n' => {}
+                b'\r' => self.optional_lf()?,
+                _ => return Err(Error::Malformed),
             }
             Ok((id, value, Some(self.pos)))
         } else {
@@ -505,6 +505,8 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
         self.take()?;
         let mut out = Vec::new();
         let mut depth = 1_usize;
+        // 找不到結尾的字串是格式錯誤，因此讀到結尾才判斷是否過長。
+        let mut is_long = false;
         loop {
             let byte = match self.take()? {
                 b'\\' => match self.escaped()? {
@@ -518,7 +520,7 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
                 b')' => {
                     depth -= 1;
                     if depth == 0 {
-                        return Ok(out);
+                        return if is_long { Err(Error::Limit) } else { Ok(out) };
                     }
                     b')'
                 }
@@ -528,7 +530,10 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
                 }
                 byte => byte,
             };
-            string_byte(&mut out, byte)?;
+            is_long |= out.len() >= MAX_STRING_BYTES;
+            if !is_long {
+                push(&mut out, byte)?;
+            }
         }
     }
 
@@ -682,7 +687,7 @@ fn reference(number: usize, generation: usize) -> Result<ObjectRef> {
     })
 }
 
-pub(super) fn boundary(byte: u8) -> bool {
+pub(crate) fn boundary(byte: u8) -> bool {
     is_pdf_whitespace(byte) || b"()<>[]{}/%".contains(&byte)
 }
 
@@ -776,6 +781,19 @@ mod tests {
             Parser::new(b"[[[0]]]", 0, &mut meter).value(),
             Err(Error::Limit)
         ));
+    }
+
+    #[test]
+    fn only_complete_strings_can_be_too_long() {
+        let cancel = AtomicBool::new(false);
+        let mut text = vec![b'x'; MAX_STRING_BYTES + 2];
+        text[0] = b'(';
+        for (last, expected) in [(b'x', Error::Malformed), (b')', Error::Limit)] {
+            text.push(last);
+            let mut meter = Meter::new(&cancel, 1);
+            let value = Parser::new(&text, 0, &mut meter).value();
+            assert_eq!(value.err(), Some(expected));
+        }
     }
 
     #[test]
