@@ -1,12 +1,42 @@
 # 交接紀錄
 
-2026-12-25，版本 0.5.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-25，版本 0.6.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
-- PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md)，支援範圍見 [README](README.md)。
+- PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.1.0 至 v0.5.0 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.1.0 至 v0.6.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.6.0 的變更
+
+| 項目 | 0.5.0 | 0.6.0 |
+|---|---|---|
+| 內容、資源、圖片、字型或結構的小瑕疵 | 整份或整頁失敗 | 只影響該處，有遺漏時警告 |
+| 無法讀取的頁面 | 整份 DOCX 與 ODT 不輸出 | 以空白頁保留位置並警告 |
+| Lab | 報錯 | 支援 |
+| JPEG 2000、JBIG2 | 報錯 | 以空白框保留位置並警告 |
+| 200 DPI 彩色掃描檔 | 第 47 頁超過累計上限 | 300 頁、247 MiB 可轉換，峰值約 540 MiB |
+| 超過上限的訊息 | 只說超過 | 指出項目與頁碼 |
+
+### 公開介面的變化
+
+主套件 `stardust-sea-pdf`：
+
+- `convert::WarningCause` 新增 `Content(content::Warning)`，表示檔案的瑕疵影響了該頁。這個列舉是 `non_exhaustive`。
+- `convert::prepare` 與 `pages::export` 遇到瑕疵時由回傳錯誤改為成功。呼叫端必須顯示警告，否則使用者不會知道有遺漏。
+- `Prepared::pages` 可能含有空白頁。`PageReport::warnings` 可能含有 `content::WarningCause` 的新項目。
+- `Error::LimitExceeded` 的 `Problem::feature` 是超過的項目，訊息也改寫。以訊息文字判斷的程式要調整。
+
+引擎 `stardust-sea-pdf-engine`：
+
+- `MAX_INPUT_BYTES` 由 128 MiB 改為 512 MiB。
+- `Limits::expanded` 由整份文件改為每頁的解碼上限。
+- 新增 `Error::is_recoverable`、`PdfDocument::blank_scene`、`Page::blank`、`Image::skipped` 與 `Image::warnings`。
+- `content::WarningCause` 新增 `SkippedContent`、`ApproximatedContent`、`MissingResource`、`BlankImage`、`PartialImage`、`PartialContent`、`PartialPage`、`DefaultPageSize`、`IgnoredRotation` 與 `MissingGlyphs`（`non_exhaustive`），並新增 `is_annotation`。
+- `PdfDocument::read_scene` 只在整頁無法讀取、超過上限或取消時回傳錯誤，其餘瑕疵列於 `Scene::warnings`。
+- `Page::render` 略過無法繪製的內容，請檢查 `Image::warnings`。啟用已安裝字型就可能補上字形時，仍回傳錯誤。
+- 頁面數以實際走訪的頁面為準，不再要求與 `Count` 相同。
 
 ## 0.5.0 的變更
 
@@ -92,6 +122,9 @@ pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
 ## 已知限制
 
 - 重建的檔案可能缺內容。
+- JPEG 2000 與 JBIG2 只保留空白的位置。工作量評估見 ADR-025。
+- 單一圖片解壓縮後超過 64 MiB 時整份失敗，例如 600 DPI 的 A4 彩色 Flate 掃描。
+- 掃描檔上看不見的辨識文字不納入 DOCX 與 ODT。
 - 不能輸入密碼。
 - 齊右的窄欄字距拉得很開時，該行可能被當成以定位點分開的欄位，段落因此切開。
 - 段落之間沒有間距與縮排，而且上一段的末行接近寫滿時，可能與下一段合併。

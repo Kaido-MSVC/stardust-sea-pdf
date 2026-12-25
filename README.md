@@ -2,18 +2,18 @@
 
 Stardust Sea PDF is a pure-Rust library and command-line tool that renders PDF pages to JPG and converts PDFs to editable DOCX and ODT files.
 It has its own parser and renderer, uses no native PDF library, and forbids `unsafe` code in its own crates.
-This is an early version for personal use: APIs may change, and unsupported features are reported as errors instead of being guessed.
+This is an early version for personal use: APIs may change, and content that cannot be read is skipped with a warning instead of being guessed.
 
 ## 現況
 
 - 用途：供其他 Rust 專案引用的函式庫，另附命令列程式。
-- 早期版本（0.5.0），介面仍可能變動。沒有發佈到 crates.io。
+- 早期版本（0.6.0），介面仍可能變動。沒有發佈到 crates.io。
 - JPG：可處理多數含文字、向量圖與圖片的 PDF，未支援的項目見下方清單。
 - 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。沒有外觀而畫不出來的欄位會列為警告。
 - DOCX 與 ODT：文字與表格保留為可編輯內容，圖形、漸層與圖表轉成圖片並列為警告。版面只求接近原稿，不保證相同。
 - 只在 Windows 11 x64（MSVC）建置與測試過。
 
-遇到無法正確處理的內容時會報錯：JPG 略過該頁。DOCX 與 ODT 會把無法表達的內容改為圖片並警告，頁面本身無法讀取時整份不輸出。錯誤訊息會盡可能指出功能名稱，例如「未嵌入的字型 標楷體」。
+檔案的小瑕疵只影響該處，其餘內容照常輸出，有遺漏時會警告。無法讀取的頁面以空白頁保留位置，所有頁面都無法讀取時才報錯。需要密碼、禁止複製（DOCX 與 ODT）與超過資源上限的檔案仍會報錯。
 
 ## 整合到 Rust 專案
 
@@ -21,7 +21,7 @@ This is an early version for personal use: APIs may change, and unsupported feat
 
 ```toml
 [dependencies]
-stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.5.0" }
+stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.6.0" }
 ```
 
 倉庫為私人時，本機的 Git 必須已能存取它。若 Cargo 內建的 Git 無法使用你的登入資訊，在專案的 `.cargo/config.toml` 加上：
@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 未嵌入的字型
 
-PDF 沒有內嵌字型時，預設回報錯誤並指出字型名稱。若要改用電腦上已安裝的字型：
+PDF 沒有內嵌字型時，JPG 預設回報錯誤並指出字型名稱。若要改用電腦上已安裝的字型（找不到相符的字型時，略過這些字並警告）：
 
 ```rust
 use std::sync::Arc;
@@ -117,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- 目標檔案已存在時報錯，不覆寫。任何一頁無法讀取時，整份都不輸出。
+- 目標檔案已存在時報錯，不覆寫。無法讀取的頁面以空白頁保留位置並警告，所有頁面都無法讀取或超過資源上限時才不輸出。
 - 警告的 `page` 為 0 時屬於整份文件，例如檔案結構損壞而重建。
 - `document.picture_pages()` 列出整頁改為圖片的頁碼。
 - `convert::Options` 可設定圖形轉成圖片的解析度（預設 200 DPI），以及是否使用已安裝的字型。
@@ -182,15 +182,15 @@ stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|20
 
 | 項目 | 支援 | 未支援 |
 |---|---|---|
-| 檔案結構 | 傳統與串流 xref、物件串流、混合與增量更新。交叉引用損壞時由物件重建一次並警告 | 物件或頁面內容本身損壞的檔案 |
+| 檔案結構 | 傳統與串流 xref、物件串流、混合與增量更新。交叉引用損壞時由物件重建一次並警告。常見的瑕疵只略過該處 | 所有頁面都損壞的檔案 |
 | 加密 | 不需密碼的 RC4（40 至 128 位元）與 AES-128 | 需要密碼的檔案、AES-256、公開金鑰加密 |
 | 字型 | 內嵌的 TrueType、CFF、OpenType、Type 1、Type 3，以及 Identity-H 與 Identity-V。未嵌入的字型可選用已安裝的字型 | 只有 CID 而沒有 Unicode 對照的未嵌入字型、合成粗體與斜體、其他預先定義的 CMap |
-| 色彩空間 | Device 系列、ICCBased（只依通道數）、CalGray、CalRGB、Indexed、Separation、DeviceN | Lab |
-| 圖片壓縮 | Flate、LZW、JPEG、CCITT G3 與 G4、RunLength、ASCII85、ASCIIHex | JPEG 2000、JBIG2 |
-| 圖樣 | 線性與放射漸層、重複圖樣 | 其他類型的漸層 |
-| 透明度 | 透明群組、軟遮罩、規格的 16 種混合模式 | 含半透明重疊的 knockout 群組 |
+| 色彩空間 | Device 系列、ICCBased（只依通道數）、CalGray、CalRGB、Indexed、Separation、DeviceN、Lab | |
+| 圖片壓縮 | Flate、LZW、JPEG、CCITT G3 與 G4、RunLength、ASCII85、ASCIIHex | JPEG 2000、JBIG2（保留空白的位置並警告） |
+| 圖樣 | 線性與放射漸層、重複圖樣 | 其他類型的漸層（略過並警告） |
+| 透明度 | 透明群組、軟遮罩、規格的 16 種混合模式 | 含半透明重疊的 knockout 群組（以一般疊加表示並警告） |
 | 表單與註解 | 檔案內現有的外觀，含核取方塊與單選鈕的狀態、印章、螢光筆、手繪與文字框 | 產生缺少的外觀（列為警告） |
-| 圖層 | 依文件預設設定顯示，含基本的圖層組合 | `VE` 運算式、依列印或螢幕自動切換 |
+| 圖層 | 依文件預設設定顯示，含基本的圖層組合 | `VE` 運算式（一律顯示並警告）、依列印或螢幕自動切換 |
 
 DOCX 與 ODT 的內容：
 
@@ -208,32 +208,34 @@ DOCX 與 ODT 的內容：
 - 沒有外觀的表單欄位不會畫出，只列為警告。
 - DOCX 與 ODT 記錄原本的字型名稱，不內嵌字型。電腦上沒有該字型時，換行與頁數可能改變。
 - 表單中上下並排的選項會接成一行，內容與順序不變，位置會不同。
-- 重建的檔案可能缺少內容，請與原稿核對。只有字型或圖片的位移錯誤、頁面結構仍可讀取時不會重建，該頁會報錯。
+- 重建的檔案可能缺少內容，請與原稿核對。只有字型或圖片的位移錯誤、頁面結構仍可讀取時不會重建，這些字型或圖片會略過並警告。
 - 頁面長邊超過 2,048 pt 時，JPG 低於 144 DPI。`--render-candidate` 的 PNG 不降低解析度，仍會報錯。
 - 齊右的窄欄字距拉得很開時，該行可能被當成以定位點分開的欄位，段落因此切開。
 - 段落之間沒有間距與縮排，而且上一段的末行接近寫滿時，可能與下一段合併。
 - 掃描的 PDF 只會得到圖片，沒有文字辨識。
 - 很多層整頁半透明群組重疊時會很慢。
 
-完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md) 與 [ADR-024](docs/adr/ADR-024.md)。
+完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md) 與 [ADR-025](docs/adr/ADR-025.md)。
 
 ## 資源上限
 
-超過時報錯，不會無限制使用記憶體或時間。
+超過時報錯並指出項目，不會無限制使用記憶體或時間。300 頁、約 250 MB 的彩色掃描檔轉成 DOCX 時，峰值記憶體約 540 MiB。
 
 | 項目 | 上限 |
 |---|---:|
-| 輸入檔案 | 128 MiB |
+| 輸入檔案 | 512 MiB |
 | 頁數 | 4,096 |
-| 單一串流／整份文件解碼後 | 64 MiB／512 MiB |
+| 單一串流／一頁解碼後 | 64 MiB／512 MiB |
+| 整份文件解碼後的總量 | 4 GiB 加檔案大小的 1,024 倍，最多 128 GiB |
 | 同時存活的受管緩衝區 | 256 MiB |
 | 每頁內容運算子 | 2,000,000 |
 | 輸出圖片長邊 | 4,096 像素 |
 | 單張圖片 | 3,600 萬像素 |
 | 每頁圖片合計 | 2,400 萬像素（縮減後） |
 | 單頁 JPG | 64 MiB |
-| DOCX 或 ODT 的圖片合計 | 96 MiB |
-| DOCX 或 ODT 檔案，以及其中的 XML 原文 | 各 128 MiB |
+| DOCX 或 ODT 的圖片合計 | 512 MiB |
+| DOCX 或 ODT 的文字 | 300 萬字 |
+| DOCX 或 ODT 檔案，以及其中的 XML 原文 | 各 512 MiB |
 | 單一已安裝的字型檔 | 48 MiB |
 
 大尺寸頁面用 300 DPI 可能超過長邊上限，JPG 會自動降低該頁的 DPI 並警告。
