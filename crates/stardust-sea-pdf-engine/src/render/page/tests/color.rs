@@ -15,13 +15,9 @@ fn show(content: &str, spaces: &str, objects: &[Vec<u8>]) -> Output {
     opened(&bytes, 16, PRODUCT, &AtomicBool::new(false), |_| {})
 }
 
-/// 讀取失敗的代碼與完整訊息。
-fn refused(content: &str, extra: &str, objects: &[Vec<u8>]) -> (Error, String) {
-    let bytes = resourced(content, 16., extra, objects);
-    let cancel = AtomicBool::new(false);
-    let mut doc = PdfDocument::open(&bytes, Parsing::default(), &cancel).expect("PDF");
-    let error = doc.read_scene(0).expect_err("應拒絕");
-    (error.code, error.to_string())
+/// 照常輸出時附上的警告。
+fn damaged(content: &str, extra: &str, objects: &[Vec<u8>]) -> String {
+    warned(&resourced(content, 16., extra, objects))
 }
 
 #[test]
@@ -76,11 +72,7 @@ fn every_space_converts_and_resets_to_its_initial_color() {
         "/S cs /P scn",
     ] {
         let extra = format!("/ColorSpace << {spaces} >>");
-        assert_eq!(
-            refused(operators, &extra, &objects).0,
-            Error::Malformed,
-            "{operators}"
-        );
+        assert_ne!(damaged(operators, &extra, &objects), "", "{operators}");
     }
 }
 
@@ -158,24 +150,18 @@ fn harmless_operators_and_state_entries_are_skipped() {
         match name {
             None => assert_eq!(at(&show("/X0 Do", "", &objects), 8, 8)[3], 255),
             Some(name) => {
-                let (code, message) = refused("/X0 Do", "", &objects);
-                assert_eq!(code, Error::Unsupported);
+                let message = damaged("/X0 Do", "", &objects);
                 assert!(message.contains(name), "{message}");
             }
         }
     }
-    // EX 之後的未知運算子仍然拒絕，並指出名稱。
-    let (code, message) = refused("BX a EX launch", "", &[]);
-    assert!(
-        code == Error::Unsupported && message.contains("運算子 launch"),
-        "{message}"
-    );
-    assert_eq!(refused("EX", "", &[]).0, Error::Malformed);
+    // EX 之後的未知運算子才需要警告，多餘的 EX 不影響結果。
+    assert!(damaged("BX a EX launch", "", &[]).starts_with("1 處"));
+    assert_eq!(damaged("EX", "", &[]), "");
 }
 
 #[test]
 fn unsupported_spaces_functions_and_filters_are_named() {
-    let lab = "/ColorSpace << /L [/Lab << /WhitePoint [1 1 1] >>] >>";
     let odd = "/ColorSpace << /S [/Separation /A /DeviceGray << /FunctionType 9 /Domain [0 1] \
                >>] >>";
     let jpx = stream(
@@ -184,12 +170,10 @@ fn unsupported_spaces_functions_and_filters_are_named() {
         &[0; 4],
     );
     for (content, extra, objects, name) in [
-        ("/L cs", lab, &[][..], "色彩空間 Lab"),
-        ("/S cs", odd, &[], "函式類型 9"),
+        ("/S cs", odd, &[][..], "函式類型 9"),
         ("/X0 Do", "", &[jpx], "串流濾鏡 JPXDecode"),
     ] {
-        let (code, message) = refused(content, extra, objects);
-        assert_eq!(code, Error::Unsupported);
+        let message = damaged(content, extra, objects);
         assert!(message.contains(name), "{message}");
     }
 }
@@ -212,13 +196,43 @@ fn recursive_and_oversized_color_definitions_are_refused() {
         wide.into_bytes(),
         b"<< /FunctionType 2 /Domain [0 1] /N 1 >>".to_vec(),
     ];
+    let cancel = AtomicBool::new(false);
     for name in ["A", "F", "W"] {
-        let (code, _) = refused(&format!("/{name} cs"), spaces, &objects);
-        assert!(
-            matches!(code, Error::Limit | Error::Malformed),
-            "{name}: {code:?}"
-        );
+        let bytes = resourced(&format!("/{name} cs"), 16., spaces, &objects);
+        let mut doc = PdfDocument::open(&bytes, Parsing::default(), &cancel).expect("PDF");
+        // 超過上限時仍須停止，不可當成瑕疵略過。
+        match doc.read_scene(0) {
+            Ok(scene) => assert!(name == "F" && !scene.warnings.is_empty(), "{name}"),
+            Err(error) => assert_eq!(error.code, Error::Limit, "{name}"),
+        }
     }
+}
+
+/// 期望值由 CIE L*a*b*（白點同檔案）換算到 sRGB 的公式另行計算。
+#[test]
+fn lab_colors_are_converted_from_their_white_point() {
+    let lab = "/L [/Lab << /WhitePoint [.9642 1 .8249] /Range [-128 127 -128 127] >>]";
+    for (color, expected) in [
+        ("100 0 0", [255, 255, 255]),
+        ("0 0 0", [0, 0, 0]),
+        ("53.585 0 0", [128, 128, 128]),
+        ("53.24 80.09 67.2", [255, 0, 0]),
+        ("87.73 -86.18 83.18", [0, 255, 0]),
+        ("32.3 79.19 -107.86", [0, 0, 255]),
+    ] {
+        let page = show(&format!("/L cs {color} sc 0 0 16 16 re f"), lab, &[]);
+        let actual = at(&page, 8, 8);
+        let close = actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1);
+        assert!(close, "{color}：{actual:?}");
+    }
+    // 圖片樣本依 Range 展開：L 為 100、a 與 b 接近 0 時是白色。
+    let image = stream(
+        "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace \
+         [/Lab << /WhitePoint [.9642 1 .8249] /Range [-100 100 -100 100] >>]",
+        &[255, 128, 128],
+    );
+    let page = show("16 0 0 16 0 0 cm /X0 Do", "", &[image]);
+    assert!(at(&page, 8, 8).iter().all(|&level| level >= 253));
 }
 
 /// `d1` 字形的顏色由外部決定，`d0` 字形自行決定。

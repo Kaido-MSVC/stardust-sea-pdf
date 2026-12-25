@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use crate::buffers::ManagedVec;
-use crate::font::with_value;
+use crate::font::{lookup, with_value};
 use crate::function::{Function, MAX_COMPONENTS};
 use crate::syntax::object::{Dict, Value, field, required};
 use crate::syntax::resolver::Resolver;
@@ -67,8 +67,85 @@ pub(crate) enum ColorSpace {
         transform: Function,
         alternate: Box<ColorSpace>,
     },
+    /// CIE 1976 L*a*b*。
+    Lab(Lab),
     /// 無色圖樣另有底層色彩空間。
     Pattern(Option<Rc<ColorSpace>>),
+}
+
+/// `Lab` 色彩空間的參數。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Lab {
+    white: [f64; 3],
+    /// a* 與 b* 的範圍。
+    range: [[f64; 2]; 2],
+}
+
+impl Lab {
+    const LIGHTNESS: [f64; 2] = [0., 100.];
+
+    fn read(resolver: &mut Resolver<'_>, value: &Value) -> Result<Self> {
+        with_value(resolver, value, |resolver, value| {
+            let dict = value.dict()?;
+            let mut numbers = |key: &[u8]| {
+                lookup(resolver, dict, key, |value| {
+                    value
+                        .array()?
+                        .iter()
+                        .map(Value::number)
+                        .collect::<Result<Vec<_>>>()
+                })
+            };
+            let white = match numbers(b"WhitePoint")?.as_deref() {
+                Some(&[x, y, z]) if x > 0. && y > 0. && z > 0. => [x, y, z],
+                _ => return Err(Error::Malformed),
+            };
+            let range = match numbers(b"Range")?.as_deref() {
+                None => [[-100., 100.]; 2],
+                Some(&[a, b, c, d]) if a <= b && c <= d => [[a, b], [c, d]],
+                Some(_) => return Err(Error::Malformed),
+            };
+            Ok(Self { white, range })
+        })
+    }
+
+    /// 三個分量的範圍。
+    fn ranges(&self) -> [[f64; 2]; 3] {
+        [Self::LIGHTNESS, self.range[0], self.range[1]]
+    }
+
+    /// 換算為 sRGB。白點對應到 sRGB 的白色，因此白紙仍是白色。
+    fn rgb(&self, components: [f64; 3]) -> [f64; 3] {
+        /// D65 白點下 XYZ 到線性 sRGB 的矩陣。
+        const MATRIX: [[f64; 3]; 3] = [
+            [3.240_454_2, -1.537_138_5, -0.498_531_4],
+            [-0.969_266, 1.876_010_8, 0.041_556],
+            [0.055_643_4, -0.204_025_9, 1.057_225_2],
+        ];
+        const D65: [f64; 3] = [0.950_47, 1., 1.088_83];
+        let ranges = self.ranges();
+        let [lightness, a, b] =
+            std::array::from_fn(|i| components[i].clamp(ranges[i][0], ranges[i][1]));
+        let middle = (lightness + 16.) / 116.;
+        let decode = |value: f64| {
+            if value >= 6. / 29. {
+                value.powi(3)
+            } else {
+                108. / 841. * (value - 4. / 29.)
+            }
+        };
+        // 相對於白點的比例，乘上 D65 即為換算後的 XYZ，因此不需要原白點的絕對值。
+        let relative = [middle + a / 500., middle, middle - b / 200.].map(decode);
+        MATRIX.map(|row| {
+            let linear: f64 = (0..3).map(|i| row[i] * D65[i] * relative[i]).sum();
+            let level = if linear <= 0.003_130_8 {
+                12.92 * linear
+            } else {
+                1.055 * linear.powf(1. / 2.4) - 0.055
+            };
+            level.clamp(0., 1.)
+        })
+    }
 }
 
 /// 名稱是否為不需資源字典的裝置色彩。
@@ -149,7 +226,7 @@ impl ColorSpace {
                 })?;
                 let alternate = Self::nested(resolver, alternate, resources, depth + 1)?;
                 let transform = Function::parse(resolver, transform)?;
-                if !matches!(alternate, Self::Device(_) | Self::Profile(_))
+                if !matches!(alternate, Self::Device(_) | Self::Profile(_) | Self::Lab(_))
                     || !(1..=MAX_COMPONENTS).contains(&count)
                     || transform.inputs() != count
                     || transform.outputs() != alternate.count()
@@ -161,6 +238,7 @@ impl ColorSpace {
                     alternate: Box::new(alternate),
                 })
             }
+            (b"Lab", [params]) => Lab::read(resolver, params).map(Self::Lab),
             (name, []) | (name @ (b"CalGray" | b"CalRGB"), [_]) => Space::from_name(name)
                 .map(Self::Device)
                 .ok_or(Error::Malformed),
@@ -173,6 +251,7 @@ impl ColorSpace {
         match self {
             Self::Device(space) | Self::Profile(space) => space.count(),
             Self::Indexed { .. } => 1,
+            Self::Lab(_) => 3,
             Self::Tint { transform, .. } => transform.inputs(),
             Self::Pattern(base) => base.as_ref().map_or(0, |base| base.count()),
         }
@@ -188,10 +267,19 @@ impl ColorSpace {
         }
     }
 
+    /// 未指定 `Decode` 時，圖片樣本最小與最大值對應的分量。索引色另依位元數決定。
+    pub(crate) fn sample_range(&self, component: usize) -> [f64; 2] {
+        match self {
+            Self::Lab(lab) => lab.ranges().get(component).copied().unwrap_or([0., 1.]),
+            _ => [0., 1.],
+        }
+    }
+
     /// 一次換算的大略步數。
     pub(crate) fn cost(&self) -> usize {
         match self {
             Self::Tint { transform, .. } => transform.cost() + 4,
+            Self::Lab(_) => 8,
             _ => 1,
         }
     }
@@ -212,8 +300,10 @@ impl ColorSpace {
                 let start = usize::from(quantize(components[0], *high)) * count;
                 let entry = values.get(start..start + count).ok_or(Error::Malformed)?;
                 let mut levels = [0.; MAX_COMPONENTS];
-                for (level, &value) in levels.iter_mut().zip(entry) {
-                    *level = f64::from(value) / 255.;
+                for (index, (level, &value)) in levels.iter_mut().zip(entry).enumerate() {
+                    let ratio = f64::from(value) / 255.;
+                    let [low, high] = base.sample_range(index);
+                    *level = low * (1. - ratio) + high * ratio;
                 }
                 base.rgb(&levels[..count])
             }
@@ -225,6 +315,7 @@ impl ColorSpace {
                 transform.eval(components, &mut levels)?;
                 alternate.rgb(&levels[..transform.outputs()])
             }
+            Self::Lab(lab) => Ok(lab.rgb([components[0], components[1], components[2]])),
             Self::Pattern(_) => Err(Error::Malformed),
         }
     }
