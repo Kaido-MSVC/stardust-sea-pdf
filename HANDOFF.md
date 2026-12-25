@@ -1,12 +1,34 @@
 # 交接紀錄
 
-2026-12-25，版本 0.6.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-25，版本 0.6.1。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
 - PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.1.0 至 v0.6.0 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.1.0 至 v0.6.1 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.6.1 的變更
+
+補齊 0.6.0 的容錯，規則見 ADR-025。標準檔案的輸出不變。
+
+| 項目 | 0.6.0 | 0.6.1 |
+|---|---|---|
+| `ToUnicode` 內容損壞 | 回報超過上限，整份失敗 | 略過無效的項目，其餘由編碼推得文字 |
+| `stream` 後只有 CR | 該物件無法讀取 | 視為換行 |
+| 標頭版本號無效 | 整份失敗 | 忽略版本號 |
+| JPEG 尺寸與字典不符 | 空白框，或回報超過上限 | 以 JPEG 的尺寸解碼並鋪滿指定範圍 |
+| 圖片的遮罩不存在或損壞 | 空白框 | 圖片照常繪製並警告 |
+| `Kids` 內有 null 或不存在的物件 | 產生空白頁 | 略過 |
+| 循環參照與不合理的宣告數量 | 部分回報超過上限 | 視為格式錯誤，只影響該處 |
+
+公開介面沒有增減，行為有以下變化：
+
+- `FileStructure::version` 在標頭版本號無效時為 `[0, 0]`。
+- `PdfDocument::pages` 不含 `Kids` 內的 null 與不存在的物件，頁數可能比 0.6.0 少。
+- `ImageAsset` 的尺寸以 JPEG 本身為準，可能與字典的 `Width` 與 `Height` 不同。
+- 遮罩沒有套用時的警告是 `ApproximatedContent`，`feature` 為「無法解讀的圖片遮罩」。
+- 索引漏列頁面物件的檔案會嘗試重建，成功取回頁面時有 `Rebuilt` 警告。
 
 ## 0.6.0 的變更
 
@@ -122,6 +144,7 @@ pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
 ## 已知限制
 
 - 重建的檔案可能缺內容。
+- 圖形狀態或標記的巢狀超過 256 層、JPEG 的附加資料超過 1 MiB 時，仍屬超過上限而失敗。
 - JPEG 2000 與 JBIG2 只保留空白的位置。工作量評估見 ADR-025。
 - 單一圖片解壓縮後超過 64 MiB 時整份失敗，例如 600 DPI 的 A4 彩色 Flate 掃描。
 - 掃描檔上看不見的辨識文字不納入 DOCX 與 ODT。
