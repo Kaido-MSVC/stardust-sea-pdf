@@ -31,8 +31,15 @@ Push-Location $root
 try {
     $corpus = Join-Path 'fuzz/corpus' $Target
     New-Item -ItemType Directory -Force $corpus | Out-Null
-    & cargo +nightly fuzz run --target-dir target/fuzz $Target $corpus (Join-Path 'fuzz/seeds' $Target) -- `
-        '-dict=fuzz/pdf.dict' "-max_total_time=$Seconds" -rss_limit_mb=2048 -timeout=10 -print_final_stats=1
+    $seeds = @(Join-Path 'fuzz/seeds' $Target)
+    # 這兩個目標直接讀取 PDF，瑕疵檔也是種子。
+    if ($Target -in 'open_document', 'convert') {
+        $seeds += 'tests/fixtures/damaged'
+    }
+    # 接近工作量上限的頁面在發布版約需數百毫秒，加上 AddressSanitizer 會慢數十倍。
+    $timeout = if ($Target -eq 'render_page') { 60 } else { 10 }
+    & cargo +nightly fuzz run --target-dir target/fuzz $Target $corpus @seeds -- `
+        '-dict=fuzz/pdf.dict' "-max_total_time=$Seconds" -rss_limit_mb=2048 "-timeout=$timeout" -print_final_stats=1
     if ($LASTEXITCODE -ne 0) {
         throw "模糊測試回報問題，離開碼 $LASTEXITCODE；重現檔在 fuzz/artifacts/$Target"
     }
