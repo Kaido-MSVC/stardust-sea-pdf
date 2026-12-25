@@ -1,12 +1,34 @@
 # 交接紀錄
 
-2026-12-25，版本 0.6.1。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-25，版本 0.7.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
-- PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，支援範圍見 [README](README.md)。
+- PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.1.0 至 v0.6.1 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.1.0 至 v0.7.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.7.0 的變更
+
+支援 JBIG2，並放寬幾項上限，範圍見 ADR-026。原本可以轉換的檔案輸出不變，只有非 JPEG 的長圖例外（原本失敗）。
+
+| 項目 | 0.6.1 | 0.7.0 |
+|---|---|---|
+| JBIG2 | 空白框 | 支援一般、文字、精修與半色調區域，算術、霍夫曼與 MMR 編碼，以及共用區段 |
+| 圖形狀態與標記內容的巢狀 | 256 層，超過時整份失敗 | 65,536 層 |
+| 反覆套用相同的非矩形裁切 | 超過 16 層時失敗 | 與最近 16 層之一相同時不再累積 |
+| JPEG 附加資料 | 超過 1 MiB 時失敗 | 解碼時略過，沒有總量限制 |
+| 單一串流或圖片解壓縮後 | 64 MiB | 128 MiB |
+| 非 JPEG 圖片長邊超過 4,096 像素 | 失敗 | 縮小為 1/2、1/4 或 1/8 |
+
+公開介面沒有增減函式，引擎有以下變化：
+
+- `Limits::default().stream` 由 64 MiB 改為 128 MiB，這也是可設定的最大值。
+- `ImageAsset` 的 `width` 與 `height` 在長邊超過 4,096 時小於字典的尺寸，不再只限 JPEG。
+- `content::ClipPath` 實作 `PartialEq`。
+- 超過單一串流上限的訊息改為「單一圖片或串流解壓縮後超過 128 MiB」。
+
+JBIG2 的測試樣本與編碼器在 `crates/stardust-sea-pdf-engine/tests/fixtures/jbig2`，內容全部合成。T.88 附錄 H 的測試資料禁止轉載，不在倉庫內。要重跑這兩項測試時，自行由規格抄出 `h1.jb2`、`h2.bin` 與 `h5.txt`，以環境變數 `STARDUST_T88_ANNEX_H` 指定資料夾，再加上 `--ignored`。
 
 ## 0.6.1 的變更
 
@@ -134,6 +156,7 @@ cargo +1.85.0 test --workspace --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo fmt --all --check
 pwsh -File scripts/fuzz.ps1 -Target convert -Seconds 60
+pwsh -File scripts/fuzz.ps1 -Target jbig2 -Seconds 180
 pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
 ```
 
@@ -144,9 +167,10 @@ pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
 ## 已知限制
 
 - 重建的檔案可能缺內容。
-- 圖形狀態或標記的巢狀超過 256 層、JPEG 的附加資料超過 1 MiB 時，仍屬超過上限而失敗。
-- JPEG 2000 與 JBIG2 只保留空白的位置。工作量評估見 ADR-025。
-- 單一圖片解壓縮後超過 64 MiB 時整份失敗，例如 600 DPI 的 A4 彩色 Flate 掃描。
+- JPEG 2000 只保留空白的位置。工作量評估見 ADR-025。
+- 600 DPI 的 A4 漸進式 JPEG 沒有色度縮減（4:4:4）時，需要的記憶體超過 256 MiB，整份失敗。基線式與 4:2:0 可以轉換。
+- 單張圖片超過 3,600 萬像素時整份失敗，例如 600 DPI 的 A3 掃描。
+- 疊加超過 16 種不同的非矩形裁切時失敗。
 - 掃描檔上看不見的辨識文字不納入 DOCX 與 ODT。
 - 不能輸入密碼。
 - 齊右的窄欄字距拉得很開時，該行可能被當成以定位點分開的欄位，段落因此切開。

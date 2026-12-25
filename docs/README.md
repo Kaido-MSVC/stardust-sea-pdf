@@ -33,6 +33,7 @@
 - [ADR-023](adr/ADR-023.md)：結構 DOCX 與 ODT、降級規則與上限
 - [ADR-024](adr/ADR-024.md)：加密 PDF 的範圍、權限與檢查
 - [ADR-025](adr/ADR-025.md)：不標準 PDF 的容錯、警告與長文件的上限
+- [ADR-026](adr/ADR-026.md)：JBIG2 解碼的範圍、損壞處理與圖片上限
 
 ## 歷史報告
 

@@ -7,7 +7,7 @@ This is an early version for personal use: APIs may change, and content that can
 ## 現況
 
 - 用途：供其他 Rust 專案引用的函式庫，另附命令列程式。
-- 早期版本（0.6.1），介面仍可能變動。沒有發佈到 crates.io。
+- 早期版本（0.7.0），介面仍可能變動。沒有發佈到 crates.io。
 - JPG：可處理多數含文字、向量圖與圖片的 PDF，未支援的項目見下方清單。
 - 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。沒有外觀而畫不出來的欄位會列為警告。
 - DOCX 與 ODT：文字與表格保留為可編輯內容，圖形、漸層與圖表轉成圖片並列為警告。版面只求接近原稿，不保證相同。
@@ -21,7 +21,7 @@ This is an early version for personal use: APIs may change, and content that can
 
 ```toml
 [dependencies]
-stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.6.1" }
+stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.7.0" }
 ```
 
 倉庫為私人時，本機的 Git 必須已能存取它。若 Cargo 內建的 Git 無法使用你的登入資訊，在專案的 `.cargo/config.toml` 加上：
@@ -186,7 +186,7 @@ stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|20
 | 加密 | 不需密碼的 RC4（40 至 128 位元）與 AES-128 | 需要密碼的檔案、AES-256、公開金鑰加密 |
 | 字型 | 內嵌的 TrueType、CFF、OpenType、Type 1、Type 3，以及 Identity-H 與 Identity-V。未嵌入的字型可選用已安裝的字型 | 只有 CID 而沒有 Unicode 對照的未嵌入字型、合成粗體與斜體、其他預先定義的 CMap |
 | 色彩空間 | Device 系列、ICCBased（只依通道數）、CalGray、CalRGB、Indexed、Separation、DeviceN、Lab | |
-| 圖片壓縮 | Flate、LZW、JPEG、CCITT G3 與 G4、RunLength、ASCII85、ASCIIHex | JPEG 2000、JBIG2（保留空白的位置並警告） |
+| 圖片壓縮 | Flate、LZW、JPEG、CCITT G3 與 G4、JBIG2、RunLength、ASCII85、ASCIIHex | JPEG 2000、JBIG2 的 12 個 AT 像素範本與色彩延伸（保留空白的位置並警告） |
 | 圖樣 | 線性與放射漸層、重複圖樣 | 其他類型的漸層（略過並警告） |
 | 透明度 | 透明群組、軟遮罩、規格的 16 種混合模式 | 含半透明重疊的 knockout 群組（以一般疊加表示並警告） |
 | 表單與註解 | 檔案內現有的外觀，含核取方塊與單選鈕的狀態、印章、螢光筆、手繪與文字框 | 產生缺少的外觀（列為警告） |
@@ -215,7 +215,7 @@ DOCX 與 ODT 的內容：
 - 掃描的 PDF 只會得到圖片，沒有文字辨識。
 - 很多層整頁半透明群組重疊時會很慢。
 
-完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md) 與 [ADR-025](docs/adr/ADR-025.md)。
+完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md) 與 [ADR-026](docs/adr/ADR-026.md)。
 
 ## 資源上限
 
@@ -225,12 +225,14 @@ DOCX 與 ODT 的內容：
 |---|---:|
 | 輸入檔案 | 512 MiB |
 | 頁數 | 4,096 |
-| 單一串流／一頁解碼後 | 64 MiB／512 MiB |
+| 單一串流／一頁解碼後 | 128 MiB／512 MiB |
 | 整份文件解碼後的總量 | 4 GiB 加檔案大小的 1,024 倍，最多 128 GiB |
 | 同時存活的受管緩衝區 | 256 MiB |
 | 每頁內容運算子 | 2,000,000 |
 | 輸出圖片長邊 | 4,096 像素 |
-| 單張圖片 | 3,600 萬像素 |
+| 單張圖片 | 3,600 萬像素，長邊超過 4,096 時縮小解碼 |
+| 一頁的 JBIG2 工作量 | 約 5.3 億像素 |
+| 圖形狀態與標記內容的巢狀 | 各 65,536 層 |
 | 每頁圖片合計 | 2,400 萬像素（縮減後） |
 | 單頁 JPG | 64 MiB |
 | DOCX 或 ODT 的圖片合計 | 512 MiB |
