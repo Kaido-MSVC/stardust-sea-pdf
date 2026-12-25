@@ -2,7 +2,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use crate::buffers::ManagedVec;
+use crate::buffers::{BufferPool, ManagedVec};
 use crate::color::{ColorSpace, Space, is_device, quantize};
 use crate::content::{BlendMode, Matrix};
 use crate::filters::Decoded;
@@ -48,6 +48,23 @@ pub(crate) struct ExternalMask {
 }
 
 impl ImageAsset {
+    /// 代表無法解碼的圖片：一格完全透明的像素。
+    pub(crate) fn blank(pool: &Rc<BufferPool>) -> Result<Self> {
+        let mut rgba = ManagedVec::new(pool);
+        rgba.resize(4, 0)?;
+        Ok(Self {
+            width: 1,
+            height: 1,
+            mask_pixels: 0,
+            opaque: false,
+            stencil: false,
+            encoded: None,
+            decrypted: None,
+            rgba,
+            external: None,
+        })
+    }
+
     /// 逐列緊密排列的直通 RGBA8。
     pub fn rgba(&self) -> &[u8] {
         &self.rgba
@@ -239,7 +256,7 @@ impl ImageSpec {
             return Err(resolver.unsupported("非灰階的圖片軟遮罩"));
         }
         let max = u16::MAX >> (16 - bpc);
-        let mut decode = [[0., 1.]; 4];
+        let mut decode = std::array::from_fn(|index| color.sample_range(index));
         if matches!(&color, ColorSpace::Indexed { .. }) {
             decode[0][1] = f64::from(max);
         }
@@ -314,8 +331,8 @@ impl ImageSpec {
         bytes: &[u8],
         boundary: crate::jpeg::Boundary,
         available: usize,
-    ) -> Result<(ImageAsset, usize)> {
-        let pixels = crate::jpeg::decode(
+    ) -> Result<(ImageAsset, crate::jpeg::Pixels)> {
+        let mut pixels = crate::jpeg::decode(
             bytes,
             [self.width, self.height],
             self.color.count(),
@@ -331,8 +348,9 @@ impl ImageSpec {
             return Err(Error::Malformed);
         }
         [self.width, self.height] = pixels.shape;
-        let asset = self.unpack(&pixels.data, resolver, Kind::Color, [0.; 3])?;
-        Ok((asset, pixels.consumed))
+        let data = std::mem::replace(&mut pixels.data, ManagedVec::new(&resolver.pool()));
+        let asset = self.unpack(&data, resolver, Kind::Color, [0.; 3])?;
+        Ok((asset, pixels))
     }
 
     fn decode_object<'a>(
@@ -354,12 +372,21 @@ impl ImageSpec {
             ) && self.unit_decode
                 && self.mask_key.is_none();
             let data = resolver.data(object)?;
-            let (mut asset, _) =
+            let (mut asset, pixels) =
                 self.unpack_jpeg(resolver, &data, crate::jpeg::Boundary::Exact, available)?;
+            if pixels.is_partial {
+                resolver.note_partial();
+                return Ok(asset);
+            }
             match data {
                 _ if !direct => {}
-                Decoded::Borrowed(bytes) => asset.encoded = resolver.position(bytes),
-                Decoded::Owned(bytes) => asset.decrypted = Some(bytes),
+                Decoded::Borrowed(bytes) => {
+                    asset.encoded = resolver.position(&bytes[..pixels.consumed]);
+                }
+                Decoded::Owned(mut bytes) => {
+                    bytes.truncate(pixels.consumed);
+                    asset.decrypted = Some(bytes);
+                }
             }
             return Ok(asset);
         }
@@ -380,12 +407,19 @@ impl ImageSpec {
     ) -> Result<ImageAsset> {
         let channels = self.color.count();
         let stride = self.stride();
-        if raw.len() != stride.checked_mul(self.height).ok_or(Error::Limit)? {
+        let whole = stride.checked_mul(self.height).ok_or(Error::Limit)?;
+        // 資料較短的圖片只有前面幾列。
+        if raw.len() > whole || (raw.len() < stride && raw.len() < whole) {
             return Err(Error::Malformed);
         }
         let count = self.width * self.height * 4;
         let mut rgba = ManagedVec::new(&resolver.pool());
         rgba.resize(count, 0)?;
+        // 缺少的列留白：模板不上色，圖片為白色，軟遮罩為不透明。
+        if !matches!(kind, Kind::Stencil) {
+            let known = raw.len() / stride * self.width * 4;
+            rgba[known..].fill(255);
+        }
         let plain = match &self.color {
             ColorSpace::Device(space) | ColorSpace::Profile(space)
                 if self.bpc == 8
@@ -532,12 +566,9 @@ pub(crate) fn load_inline(
         return Err(Error::Limit);
     }
     if spec.encoding == Encoding::Jpeg {
-        return spec.unpack_jpeg(
-            resolver,
-            bytes,
-            crate::jpeg::Boundary::Inline,
-            remaining_pixels,
-        );
+        let boundary = crate::jpeg::Boundary::Inline;
+        let (asset, pixels) = spec.unpack_jpeg(resolver, bytes, boundary, remaining_pixels)?;
+        return Ok((asset, pixels.consumed));
     }
     let expected = spec.stride().checked_mul(spec.height).ok_or(Error::Limit)?;
     let (raw, consumed) = resolver.decode_inline_image(dict, bytes, expected, spec.height)?;

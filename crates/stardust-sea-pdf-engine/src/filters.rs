@@ -306,6 +306,7 @@ pub(crate) fn decode_bounded<'a>(
             budget,
             cancel,
             limit,
+            is_full: false,
         };
         match filter {
             Filter::Flate(predictor) => {
@@ -363,6 +364,7 @@ pub(crate) fn decode_inline<'a>(
                 budget,
                 cancel,
                 limit: Some(limit),
+                is_full: false,
             };
             let consumed = match filter {
                 Filter::Lzw(_, growth) => {
@@ -383,21 +385,24 @@ struct Output<'a> {
     budget: &'a mut Budget,
     cancel: &'a AtomicBool,
     limit: Option<usize>,
+    /// 內容比需要的多，已保留到 `limit` 為止。
+    is_full: bool,
 }
 
 impl Output<'_> {
     fn append(&mut self, bytes: &[u8]) -> Result<()> {
         if let Some(limit) = self.limit {
-            if self
-                .bytes
-                .len()
-                .checked_add(bytes.len())
-                .ok_or(Error::Limit)?
-                > limit
-            {
+            let left = limit.saturating_sub(self.bytes.len());
+            if bytes.len() > left {
+                self.is_full = true;
+                self.write(&bytes[..left])?;
                 return Err(Error::Malformed);
             }
         }
+        self.write(bytes)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
         let mut used = self.bytes.len();
         self.budget.charge(&mut used, bytes.len(), self.cancel)?;
         // 依實際產出倍增，不超過單串流上限；受管預算不足時改用剛好的容量。
@@ -409,6 +414,112 @@ impl Output<'_> {
             .min(self.budget.limits.stream);
         self.bytes.grow_to(used, preferred)?;
         self.bytes.extend_from_slice(bytes)
+    }
+}
+
+/// 嚴格解碼失敗後，盡量取出能解讀的內容。
+///
+/// 第二項表示有資料遺漏。只缺檢查碼、結束標記，或結尾有多餘資料時內容仍完整。
+/// 上限與嚴格解碼相同，重新解碼的用量另外計入。
+pub(crate) fn salvage<'a>(
+    bytes: &'a [u8],
+    pipeline: &[Filter],
+    budget: &mut Budget,
+    pool: &Rc<BufferPool>,
+    cancel: &AtomicBool,
+    expected: Option<(usize, usize)>,
+) -> Result<(Decoded<'a>, bool)> {
+    let mut partial = false;
+    let mut bytes = Decoded::Borrowed(bytes);
+    for (index, filter) in pipeline.iter().enumerate() {
+        budget.charge_encoded(bytes.len(), cancel)?;
+        let expected = expected.filter(|_| index + 1 == pipeline.len());
+        let limit = expected
+            .map(|(bytes, rows)| bytes.checked_add(rows).ok_or(Error::Limit))
+            .transpose()?;
+        let mut out = Output {
+            bytes: ManagedVec::new(pool),
+            budget,
+            cancel,
+            limit,
+            is_full: false,
+        };
+        let done = match filter {
+            Filter::Flate(_) => raw_flate(&bytes, &mut out),
+            Filter::Lzw(_, growth) => {
+                lzw::decode(&bytes, *growth, cancel, |block| out.append(block)).map(drop)
+            }
+            Filter::Hex => {
+                terminated(&bytes, b">", pool).and_then(|bytes| ascii_hex(&bytes, &mut out))
+            }
+            Filter::Ascii85 => {
+                terminated(&bytes, b"~>", pool).and_then(|bytes| ascii85(&bytes, &mut out))
+            }
+            Filter::RunLength => {
+                terminated(&bytes, &[128], pool).and_then(|bytes| run_length(&bytes, &mut out))
+            }
+            Filter::Fax(params) => {
+                let stride = params.columns.div_ceil(8);
+                let rows = expected.map(|(bytes, _)| bytes / stride.max(1));
+                let buffers = [ManagedVec::new(pool), ManagedVec::new(pool)];
+                ccitt::decode(&bytes, *params, rows, buffers, |row| out.append(row))
+            }
+        };
+        match done {
+            Err(Error::Malformed) => partial |= !out.is_full,
+            done => done?,
+        }
+        if let Filter::Flate(predictor) | Filter::Lzw(predictor, _) = filter {
+            partial |= predictor.trim(&mut out.bytes);
+            predictor.restore(&mut out.bytes, cancel)?;
+        }
+        bytes = Decoded::Owned(out.bytes);
+    }
+    if let Some((len, _)) = expected {
+        partial |= bytes.len() < len;
+        match &mut bytes {
+            Decoded::Borrowed(bytes) => *bytes = &bytes[..bytes.len().min(len)],
+            Decoded::Owned(bytes) => bytes.truncate(len),
+        }
+    }
+    Ok((bytes, partial))
+}
+
+/// 補上缺少的結束標記。
+fn terminated<'a>(bytes: &'a [u8], end: &[u8], pool: &Rc<BufferPool>) -> Result<Decoded<'a>> {
+    if end != [128] && bytes.windows(end.len()).any(|found| found == end) {
+        return Ok(Decoded::Borrowed(bytes));
+    }
+    let mut copy = ManagedVec::new(pool);
+    copy.reserve_total(bytes.len().checked_add(end.len()).ok_or(Error::Limit)?)?;
+    copy.extend_from_slice(bytes)?;
+    copy.extend_from_slice(end)?;
+    Ok(Decoded::Owned(copy))
+}
+
+/// 解壓縮到最後一個區塊為止，不核對檢查碼。
+fn raw_flate(input: &[u8], out: &mut Output<'_>) -> Result<()> {
+    // 解碼器一次最多產出整個視窗。緩衝區較小時，資料無效前的內容會留在解碼器內。
+    const WINDOW: usize = 1 << 15;
+    let has_header = input.first().is_some_and(|byte| byte & 15 == 8);
+    let input = &input[if has_header { input.len().min(2) } else { 0 }..];
+    let mut decoder = Decompress::new(false);
+    let mut block = ManagedVec::new(out.bytes.pool());
+    block.resize(WINDOW, 0_u8)?;
+    let mut offset = 0_usize;
+    loop {
+        cancelled(out.cancel)?;
+        let end = offset.saturating_add(WINDOW).min(input.len());
+        let before = decoder.total_out();
+        let status = decoder.decompress(&input[offset..end], &mut block, FlushDecompress::None);
+        let next = usize::try_from(decoder.total_in()).map_err(|_| Error::Limit)?;
+        let written = usize::try_from(decoder.total_out() - before).map_err(|_| Error::Limit)?;
+        out.append(block.get(..written).ok_or(Error::Malformed)?)?;
+        match status {
+            Ok(Status::StreamEnd) => return Ok(()),
+            Ok(_) if next > offset || written > 0 => offset = next,
+            _ => return Err(Error::Malformed),
+        }
     }
 }
 
@@ -580,6 +691,24 @@ impl Predictor {
             samples,
             row,
         })
+    }
+
+    /// 去除不完整的最後一列，並將無效的列型視為沒有預測。有無效的列型時回傳 `true`。
+    fn trim(&self, bytes: &mut ManagedVec<u8>) -> bool {
+        let stride = match self.mode {
+            1 => return false,
+            2 => self.row,
+            _ => self.row.saturating_add(1),
+        };
+        bytes.truncate(bytes.len() / stride * stride);
+        let mut damaged = false;
+        if self.mode >= 10 {
+            for kind in bytes.iter_mut().step_by(stride).filter(|kind| **kind > 4) {
+                *kind = 0;
+                damaged = true;
+            }
+        }
+        damaged
     }
 
     fn restore(&self, bytes: &mut ManagedVec<u8>, cancel: &AtomicBool) -> Result<()> {

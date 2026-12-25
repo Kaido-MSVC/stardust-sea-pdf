@@ -17,11 +17,18 @@ pub(crate) enum Boundary {
 pub(crate) struct Pixels {
     pub(crate) shape: [usize; 2],
     pub(crate) consumed: usize,
+    /// 資料在影像中途結束，缺少的部分由解碼器填補。
+    pub(crate) is_partial: bool,
     pub(crate) data: ManagedVec<u8>,
 }
 
+/// 補在中斷的影像資料之後。解碼器在標記之後的取樣視為零。
+const END: &[u8] = &[0xff, 0xd9];
+
 struct CheckedReader<'a> {
     remaining: &'a [u8],
+    /// `remaining` 讀完後接著提供的內容。
+    after: &'static [u8],
     cancel: &'a AtomicBool,
 }
 
@@ -29,6 +36,9 @@ impl Read for CheckedReader<'_> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::TimedOut.into());
+        }
+        if self.remaining.is_empty() {
+            return self.after.read(output);
         }
         let chunk = output.len().min(4096);
         self.remaining.read(&mut output[..chunk])
@@ -100,6 +110,7 @@ pub(crate) fn decode(
         check_cancel(cancel)?;
         let mut decoder = jpeg_decoder::Decoder::new(CheckedReader {
             remaining: encoded,
+            after: if plan.is_open { END } else { &[] },
             cancel,
         });
         decoder.read_info().map_err(|e| classify(e, cancel))?;
@@ -146,6 +157,7 @@ pub(crate) fn decode(
     Ok(Pixels {
         shape: plan.output,
         consumed: plan.consumed,
+        is_partial: plan.is_open,
         data,
     })
 }

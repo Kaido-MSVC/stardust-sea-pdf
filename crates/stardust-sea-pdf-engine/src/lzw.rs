@@ -67,20 +67,35 @@ impl Table {
     }
 }
 
-/// 解碼到結束代碼，回傳讀取的位元組數。沒有結束代碼視為損壞。
+/// 解碼到結束代碼，回傳讀取的位元組數。沒有結束代碼視為損壞，之前的內容仍會寫出。
 pub(crate) fn decode(
     input: &[u8],
     growth: Growth,
     cancel: &AtomicBool,
     mut write: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<usize> {
+    let mut block = [0; BLOCK];
+    let mut used = 0;
+    let result = expand_all(input, growth, cancel, &mut write, (&mut block, &mut used));
+    if result == Err(Error::Malformed) {
+        write(&block[..used])?;
+    }
+    result
+}
+
+/// `block` 的前 `used` 個位元組是尚未寫出的內容。
+fn expand_all(
+    input: &[u8],
+    growth: Growth,
+    cancel: &AtomicBool,
+    write: &mut impl FnMut(&[u8]) -> Result<()>,
+    (block, used): (&mut [u8; BLOCK], &mut usize),
+) -> Result<usize> {
     let early = match growth {
         Growth::Early => 1,
         Growth::Late => 0,
     };
     let mut table = Table::new();
-    let mut block = [0; BLOCK];
-    let mut used = 0;
     let mut previous = None;
     let (mut width, mut bits, mut held) = (9, 0_u32, 0_u32);
     let mut position = 0;
@@ -106,7 +121,7 @@ pub(crate) fn decode(
             continue;
         }
         if code == END {
-            write(&block[..used])?;
+            write(&block[..*used])?;
             return Ok(position);
         }
         if let Some(previous) = previous {
@@ -122,12 +137,12 @@ pub(crate) fn decode(
             return Err(Error::Malformed);
         }
         let length = usize::from(table.length[code]);
-        if used + length > BLOCK {
-            write(&block[..used])?;
-            used = 0;
+        if *used + length > BLOCK {
+            write(&block[..*used])?;
+            *used = 0;
         }
-        table.expand(code, &mut block[used..used + length]);
-        used += length;
+        table.expand(code, &mut block[*used..*used + length]);
+        *used += length;
         previous = Some(code);
         if width < 12 && table.next + early >= 1 << width {
             width += 1;

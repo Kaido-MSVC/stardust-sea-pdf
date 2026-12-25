@@ -18,6 +18,8 @@ pub(super) struct Plan {
     pub reserve: usize,
     pub output_capacity: usize,
     pub consumed: usize,
+    /// 沒有結束標記，解碼前須補上。
+    pub is_open: bool,
 }
 
 fn mul(a: usize, b: usize) -> Result<usize, Error> {
@@ -134,6 +136,7 @@ impl Frame {
             channels,
             reserve,
             consumed: 0,
+            is_open: false,
             output_capacity: if channels == 1 {
                 plane_capacity
             } else {
@@ -253,19 +256,26 @@ pub(super) fn inspect(
     let mut context = MarkerContext::Headers;
     loop {
         cancel_check(cancel)?;
-        let marker = input.marker(context)?;
+        let ended = input.marker(context);
+        let scanned = context == MarkerContext::Entropy;
         context = MarkerContext::Headers;
-        if marker == 0xd9 {
+        // 影像資料已開始而檔案在此結束時，保留能解出的部分。
+        let is_open = boundary == Boundary::Exact
+            && ended == Err(Error::Malformed)
+            && scanned
+            && input.offset == bytes.len();
+        if is_open || ended == Ok(0xd9) {
             let frame = frame.ok_or(Error::Malformed)?;
-            if bits[..frame.channels].iter().any(|b| b[0] == u8::MAX)
-                || (boundary == Boundary::Exact && input.offset != bytes.len())
-            {
+            if bits[..frame.channels].iter().any(|b| b[0] == u8::MAX) {
                 return Err(Error::Malformed);
             }
             let mut plan = frame.plan(metadata)?;
+            // 結束標記之後的多餘位元組不影響圖片。
             plan.consumed = input.offset;
+            plan.is_open = is_open;
             return Ok(plan);
         }
+        let marker = ended?;
         if !matches!(marker, 0xc0..=0xc2 | 0xc4 | 0xda | 0xdb | 0xdd | 0xe0..=0xef | 0xfe) {
             return Err(Error::Unsupported);
         }

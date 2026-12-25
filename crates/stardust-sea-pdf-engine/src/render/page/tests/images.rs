@@ -289,7 +289,7 @@ fn repeated_placements_share_pixels() {
 }
 
 #[test]
-fn image_failures_discard_the_page() {
+fn undrawable_images_are_skipped() {
     let bytes = document("0 0 4 4 re f 16 0 0 16 0 0 cm /X0 Do", 16., &[quarters()]);
     let run = |limits, stop, edit: &dyn Fn(&mut Matrix)| {
         opened(&bytes, 16, limits, &AtomicBool::new(stop), |scene| {
@@ -306,7 +306,7 @@ fn image_failures_discard_the_page() {
         ..PRODUCT
     };
     assert_eq!(run(paint, false, &|_| {}), Err((Error::Limit, Some(1))));
-    let refused = Err((Error::InvalidGeometry, Some(1)));
+    let refused = draw("0 0 4 4 re f");
     for bad in [f64::NAN, f64::INFINITY, 1e300] {
         for index in 0..6 {
             assert_eq!(
@@ -468,56 +468,31 @@ fn unrelated_neighbours_keep_their_edges() {
     assert!(seam(&joined, &masked).abs_diff(191) <= 1);
 }
 
-/// 解析端尚未支援的類型在讀取頁面時就拒絕，不會畫成空白。
+/// 無法解碼的圖片以透明的空白保留位置，並附上警告。
 #[test]
-fn unsupported_kinds_are_refused() {
+fn unsupported_kinds_keep_a_blank_place() {
     let icc = "[/ICCBased 9 0 R]";
     let plain = "/N 3";
-    let lab = "/N 3 /Alternate [/Lab << /WhitePoint [1 1 1] >>]";
+    let range = "/N 3 /Range [0 100 -128 127 -128 127]";
     for (space, extra, profile, expected) in [
         // 分色的換算函式缺少定義域。
-        (
-            "[/Separation /Spot /DeviceGray 9 0 R]",
-            "",
-            plain,
-            Error::Malformed,
-        ),
-        (
-            "[/Lab << /WhitePoint [1 1 1] >>]",
-            "",
-            plain,
-            Error::Unsupported,
-        ),
-        (
-            "/DeviceGray",
-            "/Filter /JPXDecode",
-            plain,
-            Error::Unsupported,
-        ),
-        (
-            "/DeviceGray",
-            "/Filter /JBIG2Decode",
-            plain,
-            Error::Unsupported,
-        ),
-        (icc, "", "/N 2", Error::Unsupported),
-        (icc, "", "", Error::Malformed),
-        (icc, "", lab, Error::Unsupported),
-        (icc, "", "/N 3 /Alternate /DeviceCMYK", Error::Malformed),
-        (icc, "", "/N 4 /Alternate /DeviceRGB", Error::Malformed),
-        (
-            icc,
-            "",
-            "/N 3 /Range [0 100 -128 127 -128 127]",
-            Error::Unsupported,
-        ),
+        ("[/Separation /Spot /DeviceGray 9 0 R]", "", plain, ""),
+        ("/DeviceGray", "/Filter /JPXDecode", plain, "JPXDecode"),
+        ("/DeviceGray", "/Filter /JBIG2Decode", plain, "JBIG2Decode"),
+        (icc, "", "/N 2", "："),
+        (icc, "", "", ""),
+        (icc, "", "/N 3 /Alternate /DeviceCMYK", ""),
+        (icc, "", "/N 4 /Alternate /DeviceRGB", ""),
+        (icc, "", range, "："),
     ] {
         let image = picture(1, 1, &format!("/ColorSpace {space} {extra}"), &[0; 4]);
         let objects = [image, stream(profile, &[0; 16])];
-        let bytes = document("16 0 0 16 0 0 cm /X0 Do", 16., &objects);
-        let cancel = AtomicBool::new(false);
-        let mut doc = PdfDocument::open(&bytes, Parsing::default(), &cancel).expect("PDF");
-        let error = doc.read_scene(0).expect_err("應拒絕");
-        assert_eq!(error.code, expected, "{space} {extra} {profile}");
+        let content = "16 0 0 16 0 0 cm /X0 Do";
+        let warning = warned(&document(content, 16., &objects));
+        assert!(
+            warning.starts_with("1 張圖片無法解碼") && warning.contains(expected),
+            "{space} {extra} {profile}：{warning}"
+        );
+        assert_eq!(at(&show(content, &objects), 8, 8), [0; 4]);
     }
 }
