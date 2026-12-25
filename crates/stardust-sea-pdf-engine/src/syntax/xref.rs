@@ -131,6 +131,10 @@ fn classic(parser: &mut Parser<'_, '_, '_>, end: usize, remaining: &mut usize) -
             parser.expect(b"trailer")?;
             break;
         }
+        // 每一項至少 18 個位元組，放不下的數量是錯誤的宣告。
+        if count > end.saturating_sub(parser.pos) / 18 {
+            return Err(Error::Malformed);
+        }
         let stop = range_end(start, count, remaining)?;
         for number in start..stop {
             let offset = parser.word()?;
@@ -186,7 +190,8 @@ fn stream(
     let row = widths
         .into_iter()
         .try_fold(0_usize, usize::checked_add)
-        .ok_or(Error::Limit)?;
+        .filter(|&row| row > 0)
+        .ok_or(Error::Malformed)?;
     let default_index = [
         Value::Int(0),
         Value::Int(i64::try_from(size).map_err(|_| Error::Limit)?),
@@ -195,7 +200,7 @@ fn stream(
         .map(Value::array)
         .transpose()?
         .unwrap_or(&default_index);
-    let count = index_rows(index, size, remaining)?;
+    let count = index_rows(index, size)?;
     let length = required(dict, b"Length")?.unsigned()?;
     let raw = stream_bytes(data, start.ok_or(Error::Malformed)?, length, meter)?;
     let pipeline = filters::pipeline(dict, filters::Crypt::Identity, |value| {
@@ -206,9 +211,10 @@ fn stream(
         }
     })?;
     let bytes = filters::decode(raw, &pipeline, budget, pool, meter.cancel)?;
-    if bytes.len() != count.checked_mul(row).ok_or(Error::Limit)? {
+    if count.checked_mul(row) != Some(bytes.len()) {
         return Err(Error::Malformed);
     }
+    *remaining = remaining.checked_sub(count).ok_or(Error::Limit)?;
     let mut entries = HashMap::new();
     let mut cursor: &[u8] = &bytes;
     let mut processed = 0_usize;
@@ -232,23 +238,28 @@ fn stream(
     Ok(Section { entries, trailer })
 }
 
-fn index_rows(index: &[Value], size: u64, remaining: &mut usize) -> Result<usize> {
+fn index_rows(index: &[Value], size: u64) -> Result<usize> {
     if index.is_empty() || index.len() % 2 != 0 {
         return Err(Error::Malformed);
     }
-    let before = *remaining;
+    let mut rows = 0_usize;
     let mut end = 0;
     for pair in index.chunks_exact(2) {
         let first = pair[0].unsigned()?;
         if first < end {
             return Err(Error::Malformed);
         }
-        end = range_end(first, pair[1].unsigned()?, remaining)?;
+        let count = pair[1].unsigned()?;
+        rows = rows.checked_add(count).ok_or(Error::Malformed)?;
+        end = first
+            .checked_add(count)
+            .filter(|_| count > 0)
+            .ok_or(Error::Malformed)?;
         if u64::try_from(end).map_err(|_| Error::Malformed)? > size {
             return Err(Error::Malformed);
         }
     }
-    Ok(before - *remaining)
+    Ok(rows)
 }
 
 fn range_end(start: usize, count: usize, remaining: &mut usize) -> Result<usize> {

@@ -239,7 +239,8 @@ fn later_free_entry_does_not_resurrect_old_page() {
     let error = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("頁面已釋放");
     assert_eq!(error.stage, Stage::PageTree);
     assert_eq!(error.code, Error::Malformed);
-    assert_eq!(error.object.expect("錯誤含物件").number, 3);
+    // 釋放的物件不算頁面，因此是頁面清單沒有任何頁面。
+    assert_eq!(error.object.expect("錯誤含物件").number, 2);
 }
 
 #[test]
@@ -313,10 +314,19 @@ fn rejects_xref_cycle_and_excessive_row_count() {
     pdf.eof(here);
     assert_eq!(
         PdfDocument::open(&pdf.bytes, Limits::default(), &flag)
-            .expect_err("表項超限")
+            .expect_err("數量與內容不符")
             .code,
-        Error::Limit
+        Error::Malformed
     );
+    // 真的有這麼多項目才是超過上限。
+    for (rows, expected) in [(1_000_000, Error::Malformed), (1_000_001, Error::Limit)] {
+        let mut pdf = Pdf::new();
+        let entries = format!("/Type /XRef /W [1 0 0] /Size {rows} /Root 1 0 R /Length {rows}");
+        let at = pdf.stream(5, &entries, &vec![0; rows]);
+        pdf.eof(at);
+        let error = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("沒有頁面");
+        assert_eq!(error.code, expected);
+    }
 }
 
 #[test]
@@ -524,14 +534,12 @@ fn rejects_object_stream_with_inconsistent_first_or_count() {
             &rows,
         );
         pdf.table(&entries, &format!("/Size 6 /Root 1 0 R /XRefStm {at}"));
-        let error = PdfDocument::open(&pdf.bytes, Limits::default(), &flag)
-            .expect_err("ObjStm 標頭錯誤或超限");
-        let expected = if count > 1_000_000 {
-            Error::Limit
-        } else {
-            Error::Malformed
-        };
-        assert_eq!((error.stage, error.code), (Stage::PageTree, expected));
+        let error =
+            PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("ObjStm 標頭錯誤");
+        assert_eq!(
+            (error.stage, error.code),
+            (Stage::PageTree, Error::Malformed)
+        );
     }
 }
 

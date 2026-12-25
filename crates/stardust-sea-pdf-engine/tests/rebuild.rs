@@ -74,6 +74,36 @@ fn damaged_xref_is_rebuilt_from_object_headers() {
     }
 }
 
+/// 索引漏列的頁面若仍在檔案中，由重建取回。已釋放或確實不存在的物件則略過。
+#[test]
+fn pages_missing_from_the_index_are_looked_up_in_the_file() {
+    let pages = b"2 0 obj\n<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] >>\nendobj\n";
+    let content = squares(1);
+    let second = PAGE.to_vec();
+    let second = [b"5".as_slice(), &second[1..]].concat();
+    let free = "0000000000 00001 f \n";
+    for (row, extra, expected) in [
+        ("", second.as_slice(), (2, true)),
+        ("", b"", (1, false)),
+        (free, second.as_slice(), (1, false)),
+    ] {
+        let body = [CATALOG, pages, PAGE, &content, extra];
+        let offset = |part: usize| 9 + body[..part].iter().map(|part| part.len()).sum::<usize>();
+        let rows: Vec<_> = (0..4)
+            .map(|part| format!("{:010} 00000 n \n", offset(part)))
+            .collect();
+        let count = 5 + usize::from(!row.is_empty());
+        let rows = rows.concat();
+        let table = format!("xref\n0 {count}\n0000000000 65535 f \n{rows}{row}");
+        let end = format!("startxref\n{}\n%%EOF\n", offset(5));
+        let pdf = file(&[&body.concat(), table.as_bytes(), TRAILER, end.as_bytes()]);
+        let cancel = AtomicBool::new(false);
+        let document = PdfDocument::open(&pdf, Limits::default(), &cancel).expect("可開啟");
+        let found = (document.pages().len(), !document.warnings().is_empty());
+        assert_eq!(found, expected);
+    }
+}
+
 #[test]
 fn the_last_object_with_the_same_number_is_used() {
     let (old, new) = (squares(1), squares(3));

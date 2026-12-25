@@ -15,7 +15,7 @@ use crate::font::name;
 use crate::render::numeric::Trace;
 use crate::syntax::number::Decimal;
 use crate::syntax::object::{Dict, Value, field, push, required};
-use crate::syntax::resolver::Resolver;
+use crate::syntax::resolver::{Presence, Resolver};
 use crate::syntax::xref::MAX_ENTRIES;
 use crate::syntax::{self, FileStructure, ObjectRef, StructureError};
 use crate::{Buffer, BufferUsage, Error, Geometry, Limits, Result, Rotation, tolerate};
@@ -150,6 +150,8 @@ pub struct PdfDocument<'a> {
     cached_content_bytes: usize,
     limits: Limits,
     warnings: Vec<Warning>,
+    /// 頁面清單指到索引沒有列出的物件數。
+    unlisted: usize,
 }
 
 type SharedContents<'a> = HashMap<ObjectRef, SharedContent<'a>>;
@@ -264,31 +266,32 @@ impl<'a> PdfDocument<'a> {
         let mut tree = PageTree::new(resolver, limits);
         match tree.read() {
             Err(error) => {
-                let misplaced = error.code == Error::Malformed && tree.resolver.is_misplaced();
-                Err(failed(error, misplaced.then_some(structure)))
+                let again = error.code == Error::Malformed
+                    && (tree.resolver.is_misplaced() || tree.unlisted > 0);
+                Err(failed(error, again.then_some(structure)))
             }
             Ok(shared) => {
                 let misplaced = tree.resolver.is_misplaced();
                 let document = tree.finish(structure, shared);
-                match document
+                let lost = document
                     .pages
                     .iter()
-                    .find_map(|page| page.failure.map(|code| (page, code)))
-                {
-                    // 索引的位移錯誤，重建後可能取回更多頁面。
-                    Some((page, code)) if misplaced => {
-                        let error = ReadError {
-                            stage: Stage::PageTree,
-                            object: Some(page.object),
-                            ..read_error(code, start)
-                        };
-                        Err(Failed {
-                            usable: Some(Box::new(document)),
-                            ..failed(error, Some(structure))
-                        })
-                    }
-                    _ => Ok(document),
-                }
+                    .find_map(|page| page.failure.map(|code| (Some(page.object), code)))
+                    .filter(|_| misplaced)
+                    .or((document.unlisted > 0).then_some((None, Error::Malformed)));
+                // 索引的位移錯誤或有缺漏，重建後可能取回更多頁面。
+                let Some((object, code)) = lost else {
+                    return Ok(document);
+                };
+                let error = ReadError {
+                    stage: Stage::PageTree,
+                    object,
+                    ..read_error(code, start)
+                };
+                Err(Failed {
+                    usable: Some(Box::new(document)),
+                    ..failed(error, Some(structure))
+                })
             }
         }
     }
@@ -303,12 +306,10 @@ impl<'a> PdfDocument<'a> {
         Ok(tree.finish(structure, shared))
     }
 
-    /// 無法讀取的頁數。
+    /// 無法讀取或找不到的頁數。
     fn lost(&self) -> usize {
-        self.pages
-            .iter()
-            .filter(|page| page.failure.is_some())
-            .count()
+        let broken = self.pages.iter().filter(|page| page.failure.is_some());
+        broken.count() + self.unlisted
     }
 
     /// 與特定頁面無關的警告。
@@ -641,6 +642,7 @@ struct PageTree<'a> {
     visited: HashSet<ObjectRef>,
     content_refs_left: usize,
     limits: Limits,
+    unlisted: usize,
 }
 
 impl<'a> PageTree<'a> {
@@ -651,6 +653,7 @@ impl<'a> PageTree<'a> {
             content_refs_left: MAX_ENTRIES,
             visited: HashSet::new(),
             limits,
+            unlisted: 0,
         }
     }
 
@@ -670,6 +673,7 @@ impl<'a> PageTree<'a> {
             cached_content_bytes: 0,
             limits: self.limits,
             warnings: rebuilt.into_iter().chain(prohibited).collect(),
+            unlisted: self.unlisted,
         }
     }
 
@@ -785,19 +789,18 @@ impl<'a> PageTree<'a> {
         fields: &Inherited,
         depth: usize,
     ) -> std::result::Result<(), ReadError> {
-        let (count, kids) = self
-            .branch_values(dict)
+        // `Count` 可能有誤，以實際走訪的頁面為準。
+        let kids = required(dict, b"Kids")
+            .and_then(|kids| self.resolver.direct_value(kids))
             .map_err(|code| self.error(id, code))?;
-        // 數量只用來提早發現過大的檔案，以實際走訪的頁面為準。
-        if count > self.limits.pages.min(4096) {
-            let code = self.resolver.exceed("頁數超過 4,096 頁");
-            return Err(self.error(id, code));
-        }
         let kids = kids
             .as_deref()
             .or_else(|| dict.get(b"Kids".as_slice()))
             .ok_or_else(|| self.error(id, Error::Malformed))?;
         for child in kids.array().map_err(|code| self.error(id, code))? {
+            if self.is_absent(child) {
+                continue;
+            }
             let (child, walked) = match child.reference() {
                 Ok(child) => (child, self.walk(child, fields, depth + 1)),
                 Err(code) => (id, Err(self.error(id, code))),
@@ -819,11 +822,24 @@ impl<'a> PageTree<'a> {
         self.page(id, fields.clone(), 1., Err(code))
     }
 
-    fn branch_values(&mut self, dict: &Dict) -> Result<(usize, Option<Rc<Value>>)> {
-        let count = tolerate(self.field_with(dict, b"Count", Value::unsigned))?;
-        let count = count.flatten().unwrap_or(0);
-        let kids = self.resolver.direct_value(required(dict, b"Kids")?)?;
-        Ok((count, kids))
+    /// 清單中的 null 與不存在的物件不是頁面。存在但損壞的不在此列。
+    fn is_absent(&mut self, child: &Value) -> bool {
+        let id = match child {
+            Value::Null => return true,
+            Value::Ref(id) => *id,
+            _ => return false,
+        };
+        match self.resolver.presence(id) {
+            Presence::Listed => {
+                let object = self.resolver.resolve(id);
+                object.is_ok_and(|object| matches!(*object.value, Value::Null))
+            }
+            Presence::Freed => true,
+            Presence::Unlisted => {
+                self.unlisted += 1;
+                true
+            }
+        }
     }
 
     fn leaf(&mut self, id: ObjectRef, dict: &Dict, fields: Inherited) -> Result<()> {

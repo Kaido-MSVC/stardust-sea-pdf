@@ -92,6 +92,15 @@ struct Rebuilt {
     work: usize,
 }
 
+/// 物件在索引中的狀態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presence {
+    Listed,
+    /// 已釋放，或只有其他世代。
+    Freed,
+    Unlisted,
+}
+
 impl<'a> Resolver<'a> {
     pub(crate) fn new(
         input: &'a [u8],
@@ -298,6 +307,18 @@ impl<'a> Resolver<'a> {
         Ok(object)
     }
 
+    /// 索引是否列出這個物件。規格規定沒有列出或已釋放的物件視為 null。
+    pub(crate) fn presence(&self, id: ObjectRef) -> Presence {
+        match self.xref.entries.get(&id.number) {
+            None => Presence::Unlisted,
+            Some(Entry::Direct { generation, .. }) if *generation == id.generation => {
+                Presence::Listed
+            }
+            Some(Entry::Compressed { .. }) if id.generation == 0 => Presence::Listed,
+            Some(_) => Presence::Freed,
+        }
+    }
+
     fn load(&mut self, id: ObjectRef) -> Result<Object<'a>> {
         match self.xref.entries.get(&id.number).copied() {
             Some(Entry::Direct { offset, generation }) if generation == id.generation => {
@@ -424,8 +445,12 @@ impl<'a> Resolver<'a> {
         }
         let count = self.unsigned_field(dict, b"N")?;
         let first = self.unsigned_field(dict, b"First")?;
-        self.slots_left = self.slots_left.checked_sub(count).ok_or(Error::Limit)?;
         let bytes = self.decode(&object)?;
+        // 每個物件的編號與位移至少占 4 個位元組，放不下的數量是錯誤的宣告。
+        if count > bytes.len().div_ceil(4) {
+            return Err(Error::Malformed);
+        }
+        self.slots_left = self.slots_left.checked_sub(count).ok_or(Error::Limit)?;
         let cached = self
             .cached_bytes
             .checked_add(bytes.charged())

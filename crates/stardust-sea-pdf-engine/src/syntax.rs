@@ -19,7 +19,7 @@ const MAX_LEAD: usize = 1024;
 
 const MIB: usize = 1 << 20;
 
-/// 標頭版本與最後一筆 `startxref` 宣告的位移。結尾損壞而由物件重建時，位移為 0。
+/// 標頭版本與最後一筆 `startxref` 宣告的位移。版本無效時為 `[0, 0]`。結尾損壞而由物件重建時，位移為 0。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStructure {
     pub version: [u8; 2],
@@ -86,7 +86,8 @@ pub fn inspect(
 /// 標頭的位置與版本。標頭之前可以有少量多餘的位元組。
 pub(crate) fn header(input: &[u8]) -> Option<(usize, [u8; 2])> {
     let head = &input[..input.len().min(MAX_LEAD + 8)];
-    head.windows(8)
+    let valid = head
+        .windows(8)
         .enumerate()
         .find_map(|(at, window)| match window {
             [b'%', b'P', b'D', b'F', b'-', major, b'.', minor]
@@ -95,7 +96,11 @@ pub(crate) fn header(input: &[u8]) -> Option<(usize, [u8; 2])> {
                 Some((at, [major - b'0', minor - b'0']))
             }
             _ => None,
-        })
+        });
+    valid.or_else(|| {
+        let start = head.windows(5).position(|window| window == b"%PDF-");
+        start.map(|at| (at, [0, 0]))
+    })
 }
 
 /// 由 [`StructureError`] 判斷能否略過檔案結尾，改由物件標頭重建。

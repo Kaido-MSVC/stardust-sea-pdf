@@ -152,11 +152,11 @@ fn inspect(input: &[u8], cancel: &AtomicBool) -> std::result::Result<(), ReadErr
         document.visit_page_contents(index, |_| {})?;
     }
     let structure = document.structure();
-    let [major, minor] = structure.version;
-    println!(
-        "PDF {major}.{minor}，startxref 位移 {}",
-        structure.startxref
-    );
+    let version = match structure.version {
+        [0, 0] => "（版本號無效）".to_owned(),
+        [major, minor] => format!(" {major}.{minor}"),
+    };
+    println!("PDF{version}，startxref 位移 {}", structure.startxref);
     println!("頁數 {count}");
     for warning in document.warnings() {
         println!("警告：{warning}");
