@@ -16,8 +16,8 @@ type Case = (&'static str, &'static str, usize, &'static [WarningCause]);
 
 const CASES: &[Case] = {
     use WarningCause::{
-        BlankImage, DefaultPageSize, IgnoredRotation, MissingResource, PartialContent,
-        PartialImage, PartialPage, SkippedContent,
+        ApproximatedContent, BlankImage, DefaultPageSize, IgnoredRotation, MissingResource,
+        PartialContent, PartialImage, PartialPage, SkippedContent,
     };
     &[
         ("normal", PLAIN, 0, &[]),
@@ -88,6 +88,32 @@ const CASES: &[Case] = {
         ("jpeg2000", PLAIN, 1, &[BlankImage]),
         ("jbig2", PLAIN, 1, &[BlankImage]),
         ("one_broken_page", PLAIN, 0, &[PartialPage]),
+        ("jpeg_larger_than_declared", PLAIN, 1, &[]),
+        ("jpeg_smaller_than_declared", PLAIN, 1, &[]),
+        ("soft_mask_missing", PLAIN, 1, &[ApproximatedContent]),
+        ("soft_mask_null", PLAIN, 1, &[ApproximatedContent]),
+        ("soft_mask_damaged", PLAIN, 1, &[ApproximatedContent]),
+        ("mask_missing", PLAIN, 1, &[ApproximatedContent]),
+        ("mask_damaged", PLAIN, 1, &[ApproximatedContent]),
+        ("carriage_return_after_stream", PLAIN, 0, &[]),
+        ("bad_version", PLAIN, 0, &[]),
+        ("missing_kids", PLAIN, 0, &[]),
+        ("count_too_large", PLAIN, 0, &[]),
+        (
+            "to_unicode_garbage",
+            "Hello text|Mapped|After words",
+            0,
+            &[],
+        ),
+        (
+            "to_unicode_bad_entries",
+            "Hello text|MAPPed|After words",
+            0,
+            &[],
+        ),
+        ("endless_color_space", PLAIN, 0, &[SkippedContent]),
+        ("empty_fax", PLAIN, 1, &[BlankImage]),
+        ("endless_string", PLAIN, 0, &[SkippedContent]),
     ]
 };
 
@@ -218,6 +244,13 @@ fn a_broken_page_keeps_its_place() {
         .map(|warning| (warning.page, warning.to_string()))
         .collect();
     assert_eq!(warned.keys().copied().collect::<Vec<_>>(), [2]);
+}
+
+/// 頁面清單中不存在的物件不是頁面，也不改變頁碼。
+#[test]
+fn missing_pages_are_not_counted() {
+    let document = prepare(&read("missing_kids")).expect("其他頁可讀取");
+    assert_eq!(document.pages.len(), 2);
 }
 
 #[test]

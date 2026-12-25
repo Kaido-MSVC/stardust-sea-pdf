@@ -99,7 +99,7 @@ def fonts():
 
 
 def document(contents, resources=b"", extra=(), page=MEDIA,
-             fonts_used=b"/F1 4 0 R", **options):
+             fonts_used=b"/F1 4 0 R", tree=b"/Kids [%s] /Count %d", **options):
     """`contents` 為各頁的內容：位元組，或已寫成物件的 `(物件,)`。額外物件從 7 號起。"""
     if not isinstance(contents, list):
         contents = [contents]
@@ -107,7 +107,7 @@ def document(contents, resources=b"", extra=(), page=MEDIA,
     kids = b" ".join(b"%d 0 R" % (first + 2 * i) for i in range(len(contents)))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, len(contents)),
+        b"<< /Type /Pages " + tree % (kids, len(contents)) + b" >>",
         b"<< /Font << %s >> %s >>" % (fonts_used, resources),
         *fonts(),
         *extra,
@@ -120,9 +120,16 @@ def document(contents, resources=b"", extra=(), page=MEDIA,
     return assemble(objects, **options)
 
 
-def with_image(entries, data, **options):
+def with_image(entries, data, more=(), **options):
     return document(HELLO + PLACE + AFTER, b"/XObject << /I1 7 0 R >>",
-                    [stream(b"/Type /XObject /Subtype /Image " + entries, data)], **options)
+                    [stream(b"/Type /XObject /Subtype /Image " + entries, data), *more], **options)
+
+
+def mapped(cmap):
+    """第二個字型另有 `ToUnicode`。"""
+    font = fonts()[0].replace(b"/Encoding", b"/ToUnicode 8 0 R /Encoding")
+    return document(HELLO + b"BT /F2 12 Tf 72 650 Td (Mapped) Tj ET\n" + AFTER,
+                    extra=[font, stream(b"", cmap)], fonts_used=b"/F1 4 0 R /F2 7 0 R")
 
 
 def around(middle):
@@ -181,6 +188,19 @@ def cases():
     yield "pixels_short", with_image(rgb, pixels[:-200])
     yield "pixels_long", with_image(rgb, pixels + b"\0" * 50)
 
+    yield "jpeg_larger_than_declared", with_image(
+        dct.replace(b"32", b"20").replace(b"16", b"9"), jpeg)
+    yield "jpeg_smaller_than_declared", with_image(
+        dct.replace(b"32", b"99999").replace(b"16", b"77777"), jpeg)
+    gray = b"/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 "
+    missing = b"/SMask 99 0 R "
+    yield "soft_mask_missing", with_image(rgb + missing, pixels)
+    yield "soft_mask_null", with_image(rgb + b"/SMask 8 0 R ", pixels, [b"null"])
+    yield "soft_mask_damaged", with_image(
+        rgb + b"/SMask 8 0 R ", pixels, [stream(gray + b"/ColorSpace /DeviceGray /Filter /Nope", b"")])
+    yield "mask_missing", with_image(rgb + b"/Mask 99 0 R ", pixels)
+    yield "mask_damaged", with_image(rgb + b"/Mask [0 (x) 1] ", pixels)
+
     # Flate
     flate = b"/Filter /FlateDecode"
     packed = zlib.compress(HELLO + AFTER)
@@ -207,7 +227,15 @@ def cases():
     yield "missing_media_box", document(body, page=b"")
     yield "odd_rotation", document(body, page=MEDIA + b" /Rotate 45")
 
+    yield "carriage_return_after_stream", document(body).replace(b"stream\nBT", b"stream\rBT")
+    yield "bad_version", document(body).replace(b"%PDF-1.7", b"%PDF-1.a")
+    yield "missing_kids", document([HELLO, AFTER], tree=b"/Kids [null %s 99 0 R] /Count %d")
+    yield "count_too_large", document(body, tree=b"/Kids [%s] /Count 9999%d")
+
     # 字型
+    yield "to_unicode_garbage", mapped(b"beginbfchar <41> <<< endbf garbage")
+    yield "to_unicode_bad_entries", mapped(
+        b"999999 beginbfchar <4D> <zz> <61> <0041> <<< endbf\n1 beginbfchar <70> <0050> endbfchar")
     cid = [
         b"<< /Type /Font /Subtype /Type0 /BaseFont /BoxSans /Encoding /Identity-H"
         b" /DescendantFonts [8 0 R] /ToUnicode 9 0 R >>",
@@ -243,6 +271,15 @@ def cases():
     yield "jbig2", with_image(
         b"/Width 32 /Height 16 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
         jbig2())
+
+    # 循環或無效的數值不是資源不足
+    yield "endless_color_space", document(
+        HELLO + b"/L cs 1 sc 72 640 50 20 re f 0 g\n" + AFTER,
+        b"/ColorSpace << /L 7 0 R >>", [b"[/Indexed 7 0 R 1 <0001>]"])
+    yield "empty_fax", with_image(
+        b"/Width 32 /Height 16 /ColorSpace /DeviceGray /BitsPerComponent 1"
+        b" /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 0 >>", b"\0")
+    yield "endless_string", document(HELLO + AFTER + b"(" + b"x" * 40)
 
     # 頁面
     broken = (b"<< /Not /AStream >>",)
