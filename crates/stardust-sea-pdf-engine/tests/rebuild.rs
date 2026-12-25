@@ -141,7 +141,9 @@ fn a_lost_carriage_return_is_restored_only_with_a_matching_checksum() {
     let mut broken = data;
     broken[at + 4] ^= 0x55;
     let pdf = file(&[CATALOG, PAGES, PAGE, &content(&broken), TRAILER, END]);
-    assert_eq!(paths(&pdf), Err(Error::Malformed));
+    // 補不回時保留能解出的部分。
+    let (count, rebuilt) = paths(&pdf).expect("部分內容");
+    assert!(rebuilt && (1..400).contains(&count), "{count}");
 }
 
 #[test]

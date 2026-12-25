@@ -14,6 +14,11 @@ pub(crate) mod xref;
 
 pub use object::ObjectRef;
 
+/// 標頭之前最多容許的位元組數。
+const MAX_LEAD: usize = 1024;
+
+const MIB: usize = 1 << 20;
+
 /// 標頭版本與最後一筆 `startxref` 宣告的位移。結尾損壞而由物件重建時，位移為 0。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStructure {
@@ -36,8 +41,11 @@ impl fmt::Display for StructureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => f.write_str("已取消"),
+            Self::InputLimit { limit, .. } if limit % MIB == 0 => {
+                write!(f, "PDF 檔案超過 {} MiB 的上限", limit / MIB)
+            }
             Self::InputLimit { limit, observed } => {
-                write!(f, "輸入大小 {observed} 位元組，超出上限 {limit} 位元組")
+                write!(f, "PDF 檔案為 {observed} 位元組，超過 {limit} 位元組的上限")
             }
             Self::Header => f.write_str("PDF 標頭格式無效"),
             Self::EndMarker => f.write_str("找不到有效的 PDF 結尾標記"),
@@ -70,28 +78,24 @@ pub fn inspect(
         });
     }
 
-    let [
-        b'%',
-        b'P',
-        b'D',
-        b'F',
-        b'-',
-        major,
-        b'.',
-        minor,
-        b'\r' | b'\n',
-        ..,
-    ] = input
-    else {
-        return Err(StructureError::Header);
-    };
-    if !major.is_ascii_digit() || !minor.is_ascii_digit() {
-        return Err(StructureError::Header);
-    }
-
-    let version = [major - b'0', minor - b'0'];
+    let (_, version) = header(input).ok_or(StructureError::Header)?;
     let startxref = start(input)?;
     Ok(FileStructure { version, startxref })
+}
+
+/// 標頭的位置與版本。標頭之前可以有少量多餘的位元組。
+pub(crate) fn header(input: &[u8]) -> Option<(usize, [u8; 2])> {
+    let head = &input[..input.len().min(MAX_LEAD + 8)];
+    head.windows(8)
+        .enumerate()
+        .find_map(|(at, window)| match window {
+            [b'%', b'P', b'D', b'F', b'-', major, b'.', minor]
+                if major.is_ascii_digit() && minor.is_ascii_digit() =>
+            {
+                Some((at, [major - b'0', minor - b'0']))
+            }
+            _ => None,
+        })
 }
 
 /// 由 [`StructureError`] 判斷能否略過檔案結尾，改由物件標頭重建。
@@ -100,8 +104,7 @@ pub(crate) fn rebuildable(input: &[u8], error: StructureError) -> Option<FileStr
         error,
         StructureError::EndMarker | StructureError::StartXref | StructureError::XrefOffset
     );
-    // 標頭已先檢查過，版本是一位數字。
-    let version = [*input.get(5)?, *input.get(7)?].map(|digit| digit.wrapping_sub(b'0'));
+    let (_, version) = header(input)?;
     damaged.then_some(FileStructure {
         version,
         startxref: 0,

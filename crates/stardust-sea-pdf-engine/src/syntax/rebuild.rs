@@ -178,7 +178,12 @@ fn opens_stream(data: &[u8], at: usize) -> bool {
             .is_some_and(|before| boundary(data[before]))
 }
 
-fn find(data: &[u8], start: usize, text: &[u8], cancel: &AtomicBool) -> Result<Option<usize>> {
+pub(super) fn find(
+    data: &[u8],
+    start: usize,
+    text: &[u8],
+    cancel: &AtomicBool,
+) -> Result<Option<usize>> {
     let mut at = start;
     while at < data.len() {
         cancelled(cancel)?;

@@ -240,6 +240,8 @@ pub(crate) struct Parser<'a, 'm, 'c> {
     scanned: usize,
     meter: &'m mut Meter<'c>,
     references: bool,
+    /// 盡量還原無效的數字、名稱與十六進位字串。
+    lenient: bool,
 }
 
 impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
@@ -250,11 +252,19 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
             scanned: pos,
             meter,
             references: true,
+            lenient: false,
         }
     }
 
     pub(crate) fn without_references(mut self) -> Self {
         self.references = false;
+        self
+    }
+
+    /// 用於內容串流：沒有間接參照，且盡量還原無效的運算元。
+    pub(crate) fn lenient(mut self) -> Self {
+        self.references = false;
+        self.lenient = true;
         self
     }
 
@@ -408,14 +418,13 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
         let text = std::str::from_utf8(word).map_err(|_| Error::Malformed)?;
         let body = text.strip_prefix(['+', '-']).unwrap_or(text);
         if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-            return Err(Error::Malformed);
+            return self.salvaged(text);
         }
         if body.contains('.') {
-            let value = text
-                .parse::<f64>()
-                .ok()
-                .filter(|n| n.is_finite())
-                .ok_or(Error::Malformed)?;
+            let value = text.parse::<f64>().ok().filter(|n| n.is_finite());
+            let Some(value) = value else {
+                return self.salvaged(text);
+            };
             let exact = Decimal::parse(word);
             let number = Number::new(value, exact);
             return Ok(match exact {
@@ -430,7 +439,9 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
                 _ => Value::Real(number),
             });
         }
-        let integer = text.parse::<i64>().map_err(|_| Error::Malformed)?;
+        let Ok(integer) = text.parse::<i64>() else {
+            return self.salvaged(text);
+        };
         if self.references && word.iter().all(u8::is_ascii_digit) {
             let end = self.pos;
             self.skip()?;
@@ -445,11 +456,32 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
         Ok(Value::Int(integer))
     }
 
+    /// 寬鬆模式下取開頭有意義的部分：`1.2.3` 為 1.2，`--5` 為 -5，沒有數字為 0。
+    fn salvaged(&self, text: &str) -> Result<Value> {
+        if !self.lenient {
+            return Err(Error::Malformed);
+        }
+        let body = text.trim_start_matches(['+', '-']);
+        let mut seen = false;
+        let end = body
+            .find(|ch: char| {
+                !(ch.is_ascii_digit() || (ch == '.' && !std::mem::replace(&mut seen, true)))
+            })
+            .unwrap_or(body.len());
+        let value = body[..end].parse::<f64>().unwrap_or(0.);
+        if !value.is_finite() {
+            return Err(Error::Malformed);
+        }
+        let value = if text.starts_with('-') { -value } else { value };
+        Ok(Value::Real(Number::new(value, None)))
+    }
+
     fn name(&mut self) -> Result<Vec<u8>> {
         self.take()?;
         let mut out = Vec::new();
         while self.peek().is_some_and(|b| !boundary(b)) {
             let byte = match self.take()? {
+                b'#' if self.lenient && !self.at_hex_pair() => b'#',
                 b'#' => {
                     (hex(self.take()?).ok_or(Error::Malformed)? << 4)
                         | hex(self.take()?).ok_or(Error::Malformed)?
@@ -462,6 +494,11 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
             string_byte(&mut out, byte)?;
         }
         Ok(out)
+    }
+
+    fn at_hex_pair(&self) -> bool {
+        let pair = self.data.get(self.pos..).unwrap_or_default();
+        pair.len() >= 2 && pair[..2].iter().all(u8::is_ascii_hexdigit)
     }
 
     fn literal(&mut self) -> Result<Vec<u8>> {
@@ -544,7 +581,10 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
             if is_pdf_whitespace(byte) {
                 continue;
             }
-            let digit = hex(byte).ok_or(Error::Malformed)?;
+            let digit = match hex(byte) {
+                None if self.lenient => continue,
+                digit => digit.ok_or(Error::Malformed)?,
+            };
             if let Some(high) = high.take() {
                 string_byte(&mut out, (high << 4) | digit)?;
             } else {

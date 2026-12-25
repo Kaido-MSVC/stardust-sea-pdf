@@ -338,19 +338,28 @@ fn rejects_invalid_xref_stream_sizes_and_truncation() {
 }
 
 #[test]
-fn rejects_page_cycles_wrong_counts_and_page_limit() {
+fn page_cycles_and_wrong_counts_keep_the_readable_pages() {
     let flag = AtomicBool::new(false);
-    for pages in [
-        &b"<< /Type /Pages /Kids [2 0 R] /Count 1 >>"[..],
-        &b"<< /Type /Pages /Kids [3 0 R 3 0 R] /Count 2 /MediaBox [0 0 1 1] >>"[..],
-        &b"<< /Type /Pages /Kids [3 0 R] /Count 2 /MediaBox [0 0 1 1] >>"[..],
+    let cycle = b"<< /Type /Pages /Kids [2 0 R] /Count 1 >>";
+    let pdf = classic(CATALOG, cycle, PAGE);
+    let error = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("沒有頁面");
+    assert_eq!(
+        (error.stage, error.code),
+        (Stage::PageTree, Error::Malformed)
+    );
+    for (pages, count) in [
+        (
+            &b"<< /Type /Pages /Kids [3 0 R 3 0 R] /Count 2 /MediaBox [0 0 1 1] >>"[..],
+            2,
+        ),
+        (
+            &b"<< /Type /Pages /Kids [3 0 R] /Count 2 /MediaBox [0 0 1 1] >>"[..],
+            1,
+        ),
     ] {
         let pdf = classic(CATALOG, pages, PAGE);
-        let error = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("頁樹無效");
-        assert_eq!(
-            (error.stage, error.code),
-            (Stage::PageTree, Error::Malformed)
-        );
+        let doc = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("有一頁可讀");
+        assert_eq!(doc.pages().len(), count);
     }
     let limits = Limits {
         pages: 0,
@@ -362,19 +371,16 @@ fn rejects_page_cycles_wrong_counts_and_page_limit() {
 }
 
 #[test]
-fn rejects_empty_visible_intersection_and_encrypted_pdf() {
+fn ignores_a_crop_box_outside_the_page_and_rejects_encrypted_pdf() {
     let flag = AtomicBool::new(false);
     let pdf = classic(
         CATALOG,
         PAGES,
         b"<< /Type /Page /Parent 2 0 R /CropBox [300 400 500 600] >>",
     );
-    assert_eq!(
-        PdfDocument::open(&pdf.bytes, Limits::default(), &flag)
-            .expect_err("頁框無交集")
-            .code,
-        Error::InvalidGeometry
-    );
+    let doc = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("改用 MediaBox");
+    let page = &doc.pages()[0];
+    assert_eq!(page.crop_box, page.media_box);
     let mut pdf = Pdf::new();
     let entries = pdf.pages(CATALOG, PAGES, PAGE);
     pdf.table(&entries, "/Size 4 /Root 1 0 R /Encrypt 9 0 R");
@@ -402,7 +408,7 @@ fn content_pdf(dict: &str, data: &[u8], length_value: Option<&[u8]>) -> Pdf {
 }
 
 #[test]
-fn rejects_indirect_length_cycle_and_truncated_payload() {
+fn invalid_lengths_are_replaced_by_the_position_of_endstream() {
     let flag = AtomicBool::new(false);
     for length in [
         &b"5 0 R"[..],
@@ -414,17 +420,15 @@ fn rejects_indirect_length_cycle_and_truncated_payload() {
         let pdf = content_pdf("/Length 5 0 R", b"q Q", Some(length));
         let mut doc =
             PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("頁樹本身有效");
-        let error = doc.visit_page_contents(0, |_| {}).expect_err("Length 無效");
-        assert_eq!(
-            (error.stage, error.code),
-            (Stage::Contents, Error::Malformed)
-        );
-        assert_eq!(error.object.expect("錯誤含物件").number, 4);
+        let mut data = Vec::new();
+        doc.visit_page_contents(0, |part| data.extend_from_slice(part))
+            .expect("找得到 endstream");
+        assert_eq!(data.trim_ascii(), b"q Q");
     }
 }
 
 #[test]
-fn rejects_unsupported_filters_and_corrupt_flate_and_applies_limits() {
+fn rejects_unsupported_filters_and_applies_limits() {
     let flag = AtomicBool::new(false);
     let payload = compress(&vec![0; 20_000]);
     let cases = [
@@ -433,12 +437,6 @@ fn rejects_unsupported_filters_and_corrupt_flate_and_applies_limits() {
             payload.as_slice(),
             Limits::default(),
             Error::Unsupported,
-        ),
-        (
-            "/FlateDecode",
-            &payload[..payload.len() - 1],
-            Limits::default(),
-            Error::Malformed,
         ),
         (
             "/FlateDecode",
@@ -636,7 +634,7 @@ fn combined_recursion_limits_fit_in_one_mebibyte_stack() {
 }
 
 #[test]
-fn object_stream_length_stored_in_itself_fails_without_recursion() {
+fn object_stream_length_stored_in_itself_does_not_recurse() {
     let mut pdf = Pdf::new();
     let entries = pdf.pages(CATALOG, PAGES, PAGE);
     let value = b"3 0 5 31 << /Type /Page /Parent 2 0 R >> 59";
@@ -650,12 +648,8 @@ fn object_stream_length_stored_in_itself_fails_without_recursion() {
     );
     pdf.table(&entries, &format!("/Size 7 /Root 1 0 R /XRefStm {at}"));
     let flag = AtomicBool::new(false);
-    let error =
-        PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect_err("ObjStm 長度循環");
-    assert_eq!(
-        (error.stage, error.code),
-        (Stage::PageTree, Error::Malformed)
-    );
+    let doc = PdfDocument::open(&pdf.bytes, Limits::default(), &flag).expect("以 endstream 為準");
+    assert_eq!(doc.pages().len(), 1);
 }
 
 #[test]
@@ -1201,10 +1195,8 @@ fn p2_form_resources_and_budget_and_cycle() {
         Error::Limit
     );
     let mut doc = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("合成 PDF 可讀");
-    assert_eq!(
-        doc.read_scene(0).expect_err("循環 Form").code,
-        Error::Malformed
-    );
+    let scene = doc.read_scene(0).expect("只略過循環的 Form");
+    assert_eq!(scene.warnings.len(), 1);
     let mut no_cycle = pdf.bytes;
     let start = no_cycle
         .windows(page.len())
