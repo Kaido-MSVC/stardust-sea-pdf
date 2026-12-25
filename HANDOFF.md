@@ -1,12 +1,40 @@
 # 交接紀錄
 
-2026-12-24，版本 0.4.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-25，版本 0.5.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
-- PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，支援範圍見 [README](README.md)。
+- PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.3.0 至 v0.4.0 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.1.0 至 v0.5.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.5.0 的變更
+
+| 項目 | 0.4.0 | 0.5.0 |
+|---|---|---|
+| 不齊右的英文段落 | 長單字之前較短的行被當成段落結尾 | 下一個詞放不下時視為正常換行 |
+| 標記後只有空白的清單 | 續行可能自成一段 | 併入同一項 |
+| 加密的 PDF | 一律報錯 | 不需密碼的 RC4（40 至 128 位元）與 AES-128 可開啟 |
+| 長邊超過 4,096 像素的 JPG | 該頁失敗 | 以可輸出的最大 DPI 輸出並警告 |
+
+仍不支援需要密碼的檔案、AES-256 與公開金鑰加密。已加密且交叉引用損壞的檔案不重建。禁止複製內容的檔案不輸出 DOCX 與 ODT，JPG 照常輸出並警告。
+
+### 公開介面的變化
+
+主套件 `stardust-sea-pdf`：
+
+- `Error` 新增 `UnsupportedEncryption` 與 `CopyingProhibited`。`Error` 是 `non_exhaustive`，既有的 `match` 可照常編譯。
+- `Error::PasswordRequired` 只表示需要密碼，先前包含所有加密的檔案。已加密且損壞的檔案改為 `Error::Damaged`。
+- `convert::prepare` 對禁止複製內容的檔案回傳 `CopyingProhibited`，請提示使用者改用 JPG。
+- `pages::export` 遇到過大的頁面不再失敗，改為降低 DPI，並在 `PageReport::warnings` 警告。
+
+引擎 `stardust-sea-pdf-engine`：
+
+- `Error` 新增 `Encryption`。這個列舉不是 `non_exhaustive`，完整列出所有情況的 `match` 需要補上。
+- 新增 `PdfDocument::allows_copying`。直接使用引擎取出文字的程式須自行檢查。
+- 新增 `ImageAsset::jpeg_data`。加密檔案的 `ImageAsset::jpeg` 為 `None`，因為輸入中沒有可用的範圍。
+- 新增 `Page::read_to_fit` 與 `Image::reduced_dpi`。`Page::read` 不變，頁面過大時仍報錯。
+- `content::WarningCause` 新增 `ReducedDpi` 與 `CopyingProhibited`（`non_exhaustive`），並新增 `is_document_wide`，可分辨整份文件的警告。
 
 ## 0.4.0 的變更
 
@@ -54,13 +82,19 @@ cargo +1.85.0 test --workspace --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo fmt --all --check
 pwsh -File scripts/fuzz.ps1 -Target convert -Seconds 60
+pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
 ```
+
+比較版本速度時，請用程式印出的階段耗時或處理器週期。剛建立的執行檔每次啟動可能多出約 60 ms，與程式碼無關。
 
 測試只用合成檔。真實 PDF 與轉換結果屬於私人資料，不提交，也不寫進報告。
 
 ## 已知限制
 
-- 重建的檔案可能缺內容。頁面長邊超過 2,048 pt 時無法輸出 JPG。
+- 重建的檔案可能缺內容。
+- 不能輸入密碼。
+- 齊右的窄欄字距拉得很開時，該行可能被當成以定位點分開的欄位，段落因此切開。
+- 段落之間沒有間距與縮排，而且上一段的末行接近寫滿時，可能與下一段合併。
 - 直排的圖片字形夾在文字之間時，LibreOffice 的繞排會使列距不均、文字重疊。Word 顯示正常。
 - 多欄接成單欄，沒有框線的表格以定位點排列，表單中上下並排的選項接成一行。
 - 不內嵌字型，電腦缺少字型時換行與頁數可能改變。掃描檔只有圖片。
@@ -70,5 +104,4 @@ pwsh -File scripts/fuzz.ps1 -Target convert -Seconds 60
 ## 後續順序
 
 1. 整合進 pdfword。
-2. 加密 PDF（RC4 與 AES-128）。
-3. 合成粗體。
+2. 合成粗體。

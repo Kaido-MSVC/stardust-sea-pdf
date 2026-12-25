@@ -4,7 +4,7 @@
 
 - [HANDOFF.md](../HANDOFF.md)：目前狀態、驗證方式與後續順序。
 - [pdfword-Rust-Spec.md](pdfword-Rust-Spec.md)：引擎架構與開發規格。
-- [encryption-assessment.md](encryption-assessment.md)：不需密碼即可開啟的加密 PDF 評估，等待決定。
+- [encryption-assessment.md](encryption-assessment.md)：不需密碼即可開啟的加密 PDF 評估，結果見 ADR-024。
 
 ## 架構決策
 
@@ -31,6 +31,7 @@
 - [ADR-021](adr/ADR-021.md)：真實 PDF 相容性
 - [ADR-022](adr/ADR-022.md)：註解、已安裝字型、錯誤型別與圖層
 - [ADR-023](adr/ADR-023.md)：結構 DOCX 與 ODT、降級規則與上限
+- [ADR-024](adr/ADR-024.md)：加密 PDF 的範圍、權限與檢查
 
 ## 歷史報告
 

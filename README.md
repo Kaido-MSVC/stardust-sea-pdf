@@ -7,7 +7,7 @@ This is an early version for personal use: APIs may change, and unsupported feat
 ## 現況
 
 - 用途：供其他 Rust 專案引用的函式庫，另附命令列程式。
-- 早期版本（0.4.0），介面仍可能變動。沒有發佈到 crates.io。
+- 早期版本（0.5.0），介面仍可能變動。沒有發佈到 crates.io。
 - JPG：可處理多數含文字、向量圖與圖片的 PDF，未支援的項目見下方清單。
 - 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。沒有外觀而畫不出來的欄位會列為警告。
 - DOCX 與 ODT：文字與表格保留為可編輯內容，圖形、漸層與圖表轉成圖片並列為警告。版面只求接近原稿，不保證相同。
@@ -21,7 +21,7 @@ This is an early version for personal use: APIs may change, and unsupported feat
 
 ```toml
 [dependencies]
-stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.4.0" }
+stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.5.0" }
 ```
 
 倉庫為私人時，本機的 Git 必須已能存取它。若 Cargo 內建的 Git 無法使用你的登入資訊，在專案的 `.cargo/config.toml` 加上：
@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-單頁失敗不會使函式回傳錯誤，請檢查每頁的 `result` 與 `warnings`。整份文件的警告列在第一頁。每處理完一頁會呼叫一次最後的參數，可用於更新進度。
+單頁失敗不會使函式回傳錯誤，請檢查每頁的 `result` 與 `warnings`。整份文件的警告列在第一頁。長邊超過 4,096 像素的頁面會改用可輸出的最大 DPI，並警告實際的 DPI。每處理完一頁會呼叫一次最後的參數，可用於更新進度。
 
 ### 未嵌入的字型
 
@@ -127,7 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 處理途中可由其他執行緒把 `cancel` 設為 `true` 來取消，函式會回傳 `Error::Cancelled`。已寫出的頁面會保留。
 
-錯誤的型別是 `stardust_sea_pdf::Error`，可區分取消、需要密碼、檔案損壞、未支援、超過上限、檔案已存在與寫入失敗：
+錯誤的型別是 `stardust_sea_pdf::Error`，可區分取消、需要密碼、尚不支援的加密方式、禁止複製內容、檔案損壞、未支援、超過上限、檔案已存在與寫入失敗：
 
 ```rust
 use stardust_sea_pdf::Error;
@@ -135,6 +135,8 @@ use stardust_sea_pdf::Error;
 fn explain(error: &Error) -> String {
     match error {
         Error::Cancelled => "使用者取消".into(),
+        Error::PasswordRequired => "請先移除檔案的密碼".into(),
+        Error::CopyingProhibited => "檔案禁止複製內容，只能輸出 JPG".into(),
         Error::Unsupported(problem) if problem.try_installed_fonts => {
             format!("{problem}。可改用電腦上的字型重試")
         }
@@ -143,6 +145,20 @@ fn explain(error: &Error) -> String {
     }
 }
 ```
+
+### 加密的 PDF
+
+不需密碼即可開啟的檔案會自動解密，不必另外設定。
+
+| 檔案 | JPG | DOCX 與 ODT |
+|---|---|---|
+| RC4（40 至 128 位元）或 AES-128，不需密碼 | 輸出 | 輸出 |
+| 同上，但權限設定禁止複製內容 | 輸出並警告 | `Error::CopyingProhibited` |
+| 需要密碼 | `Error::PasswordRequired` | `Error::PasswordRequired` |
+| AES-256 與其他加密方式 | `Error::UnsupportedEncryption` | `Error::UnsupportedEncryption` |
+| 已加密且交叉引用損壞 | `Error::Damaged` | `Error::Damaged` |
+
+不能輸入密碼，也沒有略過權限的選項。直接使用引擎時，請以 `PdfDocument::allows_copying` 判斷能否輸出可編輯的內容。
 
 ## 命令列
 
@@ -166,7 +182,8 @@ stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|20
 
 | 項目 | 支援 | 未支援 |
 |---|---|---|
-| 檔案結構 | 傳統與串流 xref、物件串流、混合與增量更新。交叉引用損壞時由物件重建一次並警告 | 加密的 PDF、物件或頁面內容本身損壞的檔案 |
+| 檔案結構 | 傳統與串流 xref、物件串流、混合與增量更新。交叉引用損壞時由物件重建一次並警告 | 物件或頁面內容本身損壞的檔案 |
+| 加密 | 不需密碼的 RC4（40 至 128 位元）與 AES-128 | 需要密碼的檔案、AES-256、公開金鑰加密 |
 | 字型 | 內嵌的 TrueType、CFF、OpenType、Type 1、Type 3，以及 Identity-H 與 Identity-V。未嵌入的字型可選用已安裝的字型 | 只有 CID 而沒有 Unicode 對照的未嵌入字型、合成粗體與斜體、其他預先定義的 CMap |
 | 色彩空間 | Device 系列、ICCBased（只依通道數）、CalGray、CalRGB、Indexed、Separation、DeviceN | Lab |
 | 圖片壓縮 | Flate、LZW、JPEG、CCITT G3 與 G4、RunLength、ASCII85、ASCIIHex | JPEG 2000、JBIG2 |
@@ -192,12 +209,13 @@ DOCX 與 ODT 的內容：
 - DOCX 與 ODT 記錄原本的字型名稱，不內嵌字型。電腦上沒有該字型時，換行與頁數可能改變。
 - 表單中上下並排的選項會接成一行，內容與順序不變，位置會不同。
 - 重建的檔案可能缺少內容，請與原稿核對。只有字型或圖片的位移錯誤、頁面結構仍可讀取時不會重建，該頁會報錯。
-- 頁面長邊超過 2,048 pt 時，最低的 144 DPI 也超過輸出上限，無法輸出 JPG，仍可轉成 DOCX 與 ODT。
+- 頁面長邊超過 2,048 pt 時，JPG 低於 144 DPI。`--render-candidate` 的 PNG 不降低解析度，仍會報錯。
+- 齊右的窄欄字距拉得很開時，該行可能被當成以定位點分開的欄位，段落因此切開。
+- 段落之間沒有間距與縮排，而且上一段的末行接近寫滿時，可能與下一段合併。
 - 掃描的 PDF 只會得到圖片，沒有文字辨識。
-- 有加密的 PDF 一律無法開啟，即使不需要密碼。評估見 [encryption-assessment.md](docs/encryption-assessment.md)。
 - 很多層整頁半透明群組重疊時會很慢。
 
-完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md) 與 [ADR-023](docs/adr/ADR-023.md)。
+完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md) 與 [ADR-024](docs/adr/ADR-024.md)。
 
 ## 資源上限
 
@@ -218,7 +236,7 @@ DOCX 與 ODT 的內容：
 | DOCX 或 ODT 檔案，以及其中的 XML 原文 | 各 128 MiB |
 | 單一已安裝的字型檔 | 48 MiB |
 
-大尺寸頁面用 300 DPI 可能超過長邊上限，請改用較低的 DPI。
+大尺寸頁面用 300 DPI 可能超過長邊上限，JPG 會自動降低該頁的 DPI 並警告。
 
 ## 從原始碼建置
 
