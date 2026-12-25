@@ -9,7 +9,7 @@ use crate::filters::Decoded;
 use crate::font::{lookup, name};
 use crate::syntax::object::{Dict, ObjectRef, Value, field, required};
 use crate::syntax::resolver::{Object, Resolver};
-use crate::{Error, Result, Source};
+use crate::{Error, Result, Source, tolerate};
 
 const MAX_SOURCE_PIXELS: usize = 36_000_000;
 pub(crate) const MAX_PAGE_PIXELS: usize = 24_000_000;
@@ -204,6 +204,8 @@ struct ImageSpec {
     mask_key: Option<[[u16; 2]; 4]>,
     encoding: Encoding,
     max: u16,
+    /// `Mask` 的色鍵無效，沒有套用。
+    broken_key: bool,
 }
 
 impl ImageSpec {
@@ -214,17 +216,15 @@ impl ImageSpec {
         kind: Kind,
     ) -> Result<Self> {
         let encoding = encoding(resolver, dict)?;
-        let width = lookup(resolver, dict, b"Width", Value::unsigned)?.ok_or(Error::Malformed)?;
-        let height = lookup(resolver, dict, b"Height", Value::unsigned)?.ok_or(Error::Malformed)?;
-        let area = width.checked_mul(height).ok_or(Error::Limit)?;
-        if area == 0 {
-            return Err(Error::Malformed);
-        }
-        if area > MAX_SOURCE_PIXELS
-            || (encoding == Encoding::Packed && width.max(height) > MAX_EDGE)
-        {
-            return Err(Error::Limit);
-        }
+        let [width, height] = if encoding == Encoding::Jpeg {
+            // 以 JPEG 本身記載的尺寸為準，見 `measured`。
+            [0, 0]
+        } else {
+            let mut edge = |key| lookup(resolver, dict, key, Value::unsigned);
+            let size = [edge(b"Width")?, edge(b"Height")?].map(|edge| edge.unwrap_or(0));
+            check_size(size, MAX_EDGE)?;
+            size
+        };
         let stencil = matches!(kind, Kind::Stencil);
         let bpc = lookup(resolver, dict, b"BitsPerComponent", Value::unsigned)?
             .or(stencil.then_some(1))
@@ -273,10 +273,11 @@ impl ImageSpec {
         })?;
         let unit_decode = ranges.is_none();
         decode = ranges.unwrap_or(decode);
+        let mut broken_key = false;
         let mask_key = if matches!(field(dict, b"SMask"), Some(Value::Ref(_))) {
             None
         } else {
-            with_mask_value(resolver, dict, |value| {
+            tolerate(with_mask_value(resolver, dict, |value| {
                 let Ok(ranges) = value.array() else {
                     return Ok(None);
                 };
@@ -293,8 +294,14 @@ impl ImageSpec {
                     *range = [low, high];
                 }
                 Ok(Some(key))
-            })?
-            .flatten()
+            }))?
+            .map_or_else(
+                || {
+                    broken_key = true;
+                    None
+                },
+                Option::flatten,
+            )
         };
         Ok(Self {
             width,
@@ -306,7 +313,18 @@ impl ImageSpec {
             mask_key,
             encoding,
             max,
+            broken_key,
         })
+    }
+
+    /// JPEG 採用本身記載的尺寸。字典的 `Width` 與 `Height` 可能有誤。
+    fn measured(mut self, bytes: &[u8]) -> Result<Self> {
+        if self.encoding == Encoding::Jpeg {
+            let size = crate::jpeg::dimensions(bytes).ok_or(Error::Malformed)?;
+            check_size(size, usize::MAX)?;
+            [self.width, self.height] = size;
+        }
+        Ok(self)
     }
 
     fn target(&self) -> Result<[usize; 2]> {
@@ -361,9 +379,6 @@ impl ImageSpec {
         paint: [f64; 3],
         available: usize,
     ) -> Result<ImageAsset> {
-        if self.target_pixels()? > available {
-            return Err(Error::Limit);
-        }
         if self.encoding == Encoding::Jpeg {
             let direct = matches!(
                 self.color,
@@ -372,8 +387,12 @@ impl ImageSpec {
             ) && self.unit_decode
                 && self.mask_key.is_none();
             let data = resolver.data(object)?;
+            let spec = self.measured(&data)?;
+            if spec.target_pixels()? > available {
+                return Err(Error::Limit);
+            }
             let (mut asset, pixels) =
-                self.unpack_jpeg(resolver, &data, crate::jpeg::Boundary::Exact, available)?;
+                spec.unpack_jpeg(resolver, &data, crate::jpeg::Boundary::Exact, available)?;
             if pixels.is_partial {
                 resolver.note_partial();
                 return Ok(asset);
@@ -389,6 +408,9 @@ impl ImageSpec {
                 }
             }
             return Ok(asset);
+        }
+        if self.target_pixels()? > available {
+            return Err(Error::Limit);
         }
         let raw = resolver.decode_samples(object, self.stride() * self.height, self.height)?;
         self.unpack(&raw, resolver, kind, paint)
@@ -519,6 +541,18 @@ fn with_mask_value<T>(
     }
 }
 
+/// 尺寸不得為零，也不得超過像素上限。
+fn check_size([width, height]: [usize; 2], longest: usize) -> Result<()> {
+    if width == 0 || height == 0 {
+        return Err(Error::Malformed);
+    }
+    let area = width.checked_mul(height).ok_or(Error::Limit)?;
+    if area > MAX_SOURCE_PIXELS || width.max(height) > longest {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
 fn stencil(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<bool> {
     Ok(lookup(resolver, dict, b"ImageMask", |v| match v {
         Value::True => Ok(true),
@@ -561,7 +595,7 @@ pub(crate) fn load_inline(
     } else {
         Kind::Color
     };
-    let spec = ImageSpec::read(resolver, dict, resources, kind)?;
+    let spec = ImageSpec::read(resolver, dict, resources, kind)?.measured(bytes)?;
     if spec.target_pixels()? > remaining_pixels {
         return Err(Error::Limit);
     }
@@ -603,13 +637,14 @@ impl CacheKey {
     }
 }
 
+/// 載入圖片。第二項為假時，遮罩不存在或損壞，沒有套用。
 pub(crate) fn load<'a>(
     resolver: &mut Resolver<'a>,
     object: &Object<'a>,
     resources: &Dict,
     paint: [f64; 3],
     remaining_pixels: usize,
-) -> Result<ImageAsset> {
+) -> Result<(ImageAsset, bool)> {
     let dict = object.value.dict()?;
     let image_mask = stencil(resolver, dict)?;
     let kind = if image_mask {
@@ -618,88 +653,104 @@ pub(crate) fn load<'a>(
         Kind::Color
     };
     let spec = ImageSpec::read(resolver, dict, resources, kind)?;
-    let area = spec.target_pixels()?;
-    let remaining = remaining_pixels.checked_sub(area).ok_or(Error::Limit)?;
-    let mask = if let Some((reference, mask_kind)) = mask(resolver, dict)? {
-        if image_mask {
-            return Err(Error::Malformed);
-        }
-        let mask = resolver.dereference(reference)?;
-        if mask.id == object.id {
-            return Err(Error::Malformed);
-        }
-        let mask_dict = mask.value.dict()?;
-        if name(resolver, mask_dict, b"Subtype")?.as_deref() != Some(b"Image")
-            || field(mask_dict, b"Mask").is_some()
-            || field(mask_dict, b"SMask").is_some()
-            || field(mask_dict, b"Matte").is_some()
-            || matches!(mask_kind, Kind::Stencil) != stencil(resolver, mask_dict)?
-        {
-            return Err(resolver.unsupported("圖片遮罩的巢狀遮罩或 Matte"));
-        }
-        let mask_spec = ImageSpec::read(resolver, mask_dict, resources, mask_kind)?;
-        if mask_spec.target_pixels()? > remaining {
-            return Err(Error::Limit);
-        }
-        let interpolation = interpolate(resolver, mask_dict)?;
-        Some((mask, mask_kind, mask_spec, interpolation))
-    } else {
-        None
-    };
+    let broken_key = spec.broken_key;
     let mut asset = spec.decode_object(resolver, object, kind, paint, remaining_pixels)?;
-    if let Some((mask, mask_kind, mask_spec, interpolation)) = mask {
-        let mask = mask_spec.decode_object(resolver, &mask, mask_kind, [1.; 3], remaining)?;
-        asset.opaque = false;
-        asset.encoded = None;
-        asset.decrypted = None;
-        asset.mask_pixels = mask.width.checked_mul(mask.height).ok_or(Error::Limit)?;
-        let channel = if matches!(mask_kind, Kind::Stencil) {
-            3
-        } else {
-            0
-        };
-        let pool = resolver.pool();
-        let mut opacity = ManagedVec::new(&pool);
-        opacity.reserve_total(asset.mask_pixels)?;
-        for row in mask.rgba.chunks_exact(mask.width * 4) {
-            resolver.check_cancel()?;
-            for pixel in row.chunks_exact(4) {
-                opacity.push(pixel[channel])?;
-            }
-        }
-        let [width, height] = [mask.width, mask.height];
-        drop(mask);
-        // 相容投影維持 P3-2 公開 RGBA8 的格位與取樣行為。
-        let mut compatibility = ManagedVec::new(&pool);
-        compatibility.reserve_total(asset.rgba.len())?;
-        for row in asset.rgba.chunks_exact(asset.width * 4) {
-            resolver.check_cancel()?;
-            compatibility.extend_from_slice(row)?;
-        }
-        let source_rgba = std::mem::replace(&mut asset.rgba, compatibility);
-        for (y, row) in asset.rgba.chunks_exact_mut(asset.width * 4).enumerate() {
-            resolver.check_cancel()?;
-            let sy = y * height / asset.height;
-            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-                let sx = x * width / asset.width;
-                let alpha = opacity[sy * width + sx];
-                pixel[3] = u8::try_from((u16::from(pixel[3]) * u16::from(alpha) + 127) / 255)
-                    .map_err(|_| Error::Limit)?;
-                if pixel[3] == 0 {
-                    pixel[..3].fill(0);
-                }
-            }
-        }
-        asset.external = Some(ExternalMask {
-            width,
-            height,
-            interpolation,
-            opacity,
-            source_rgba,
-        });
+    let remaining = remaining_pixels
+        .checked_sub(asset.width * asset.height)
+        .ok_or(Error::Limit)?;
+    let partial = resolver.take_partial();
+    let masked = tolerate(apply_mask(
+        resolver, object, resources, &mut asset, kind, remaining,
+    ))?;
+    if masked.is_none() {
+        // 遮罩本身的瑕疵已由呼叫端警告。
+        resolver.take_partial();
+        resolver.take_feature();
+    }
+    if partial {
+        resolver.note_partial();
     }
     resolver.check_cancel()?;
-    Ok(asset)
+    Ok((asset, masked.is_some() && !broken_key))
+}
+
+/// 套用 `SMask` 或 `Mask` 指定的圖片。遮罩無法使用時不改變 `asset`。
+fn apply_mask<'a>(
+    resolver: &mut Resolver<'a>,
+    object: &Object<'a>,
+    resources: &Dict,
+    asset: &mut ImageAsset,
+    kind: Kind,
+    remaining: usize,
+) -> Result<()> {
+    let Some((reference, mask_kind)) = mask(resolver, object.value.dict()?)? else {
+        return Ok(());
+    };
+    let mask = resolver.dereference(reference)?;
+    if matches!(kind, Kind::Stencil) || mask.id == object.id {
+        return Err(Error::Malformed);
+    }
+    let mask_dict = mask.value.dict()?;
+    if name(resolver, mask_dict, b"Subtype")?.as_deref() != Some(b"Image")
+        || field(mask_dict, b"Mask").is_some()
+        || field(mask_dict, b"SMask").is_some()
+        || field(mask_dict, b"Matte").is_some()
+        || matches!(mask_kind, Kind::Stencil) != stencil(resolver, mask_dict)?
+    {
+        return Err(Error::Unsupported);
+    }
+    let mask_spec = ImageSpec::read(resolver, mask_dict, resources, mask_kind)?;
+    let interpolation = interpolate(resolver, mask_dict)?;
+    let mask = mask_spec.decode_object(resolver, &mask, mask_kind, [1.; 3], remaining)?;
+    asset.opaque = false;
+    asset.encoded = None;
+    asset.decrypted = None;
+    asset.mask_pixels = mask.width.checked_mul(mask.height).ok_or(Error::Limit)?;
+    let channel = if matches!(mask_kind, Kind::Stencil) {
+        3
+    } else {
+        0
+    };
+    let pool = resolver.pool();
+    let mut opacity = ManagedVec::new(&pool);
+    opacity.reserve_total(asset.mask_pixels)?;
+    for row in mask.rgba.chunks_exact(mask.width * 4) {
+        resolver.check_cancel()?;
+        for pixel in row.chunks_exact(4) {
+            opacity.push(pixel[channel])?;
+        }
+    }
+    let [width, height] = [mask.width, mask.height];
+    drop(mask);
+    // 相容投影維持 P3-2 公開 RGBA8 的格位與取樣行為。
+    let mut compatibility = ManagedVec::new(&pool);
+    compatibility.reserve_total(asset.rgba.len())?;
+    for row in asset.rgba.chunks_exact(asset.width * 4) {
+        resolver.check_cancel()?;
+        compatibility.extend_from_slice(row)?;
+    }
+    let source_rgba = std::mem::replace(&mut asset.rgba, compatibility);
+    for (y, row) in asset.rgba.chunks_exact_mut(asset.width * 4).enumerate() {
+        resolver.check_cancel()?;
+        let sy = y * height / asset.height;
+        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+            let sx = x * width / asset.width;
+            let alpha = opacity[sy * width + sx];
+            pixel[3] = u8::try_from((u16::from(pixel[3]) * u16::from(alpha) + 127) / 255)
+                .map_err(|_| Error::Limit)?;
+            if pixel[3] == 0 {
+                pixel[..3].fill(0);
+            }
+        }
+    }
+    asset.external = Some(ExternalMask {
+        width,
+        height,
+        interpolation,
+        opacity,
+        source_rgba,
+    });
+    Ok(())
 }
 
 #[cfg(test)]

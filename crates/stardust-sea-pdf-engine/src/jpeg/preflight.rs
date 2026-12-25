@@ -95,7 +95,10 @@ impl Frame {
 
     fn plan(&self, metadata: usize) -> Result<Plan, Error> {
         let source = mul(self.width, self.height)?;
-        if !(1..=36_000_000).contains(&source) {
+        if source == 0 {
+            return Err(Error::Malformed);
+        }
+        if source > 36_000_000 {
             return Err(Error::Limit);
         }
         let d = [1, 2, 4, 8]

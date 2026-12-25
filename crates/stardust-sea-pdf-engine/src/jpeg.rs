@@ -67,6 +67,33 @@ fn classify(error: jpeg_decoder::Error, cancel: &AtomicBool) -> Error {
     }
 }
 
+/// JPEG 檔本身記載的寬與高。找不到影像標頭時為 `None`。
+pub(crate) fn dimensions(bytes: &[u8]) -> Option<[usize; 2]> {
+    let mut rest = bytes.strip_prefix(&[0xff, 0xd8])?;
+    loop {
+        rest = rest.strip_prefix(&[0xff])?;
+        while let [0xff, tail @ ..] = rest {
+            rest = tail;
+        }
+        let [marker, a, b, tail @ ..] = rest else {
+            return None;
+        };
+        match marker {
+            0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
+                let [_, h0, h1, w0, w1, ..] = *tail else {
+                    return None;
+                };
+                let [w, h] = [[w0, w1], [h0, h1]].map(u16::from_be_bytes);
+                return Some([w, h].map(usize::from));
+            }
+            0xd8..=0xda => return None,
+            _ => {}
+        }
+        let length = usize::from(u16::from_be_bytes([*a, *b]));
+        rest = tail.get(length.checked_sub(2)?..)?;
+    }
+}
+
 /// 解碼 Image `XObject` 的完整串流，或內嵌圖從 SOI 到 EOI 的前綴。
 pub(crate) fn decode(
     bytes: &[u8],
@@ -140,7 +167,10 @@ pub(crate) fn decode(
         decoder.decode().map_err(|e| classify(e, cancel))?
     };
     check_cancel(cancel)?;
-    if decoded.len() != expected || decoded.capacity() > plan.output_capacity {
+    if decoded.len() != expected {
+        return Err(Error::Malformed);
+    }
+    if decoded.capacity() > plan.output_capacity {
         return Err(Error::Limit);
     }
     if channels == 4 {

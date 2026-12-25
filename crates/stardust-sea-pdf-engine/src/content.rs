@@ -1330,7 +1330,15 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             let loaded =
                 crate::image::load(self.resolver, object, resources, graphics.fill, remaining);
             let asset = match loaded {
-                Ok(asset) => Rc::new(asset),
+                Ok((asset, masked)) => {
+                    if !masked {
+                        self.lose(
+                            WarningCause::ApproximatedContent,
+                            Some("無法解讀的圖片遮罩".to_owned()),
+                        )?;
+                    }
+                    Rc::new(asset)
+                }
                 Err(code) => return self.blank_image(code, graphics, source),
             };
             self.note_partial(WarningCause::PartialImage)?;
@@ -1617,8 +1625,9 @@ fn inline_dictionary(parser: &mut Parser<'_, '_, '_>) -> Result<Dict> {
         let Value::Name(mut key) = parser.value()? else {
             return Err(Error::Malformed);
         };
+        // 內嵌圖片只有十餘種項目，過多代表缺少 `ID`。
         if dictionary.len() >= 32 {
-            return Err(Error::Limit);
+            return Err(Error::Malformed);
         }
         if let Some(full) = match key.as_slice() {
             b"BPC" => Some(b"BitsPerComponent".as_slice()),
