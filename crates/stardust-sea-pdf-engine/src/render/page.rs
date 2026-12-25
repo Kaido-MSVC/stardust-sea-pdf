@@ -10,8 +10,8 @@ use super::pixel::{Paint, Pixel, straight};
 use super::resample::Resampler;
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::content::{
-    BlendMode, ClipNode, ClipPath, ClipShape, Event, FillRule, Matrix, Outline, Path, PathSegment,
-    Scene, Text, TextStroke,
+    BlendMode, ClipNode, ClipShape, Event, FillRule, Matrix, Outline, Path, PathSegment, Scene,
+    Text, TextStroke,
 };
 use crate::image::Placement;
 use crate::syntax::object::cancelled;
@@ -663,8 +663,6 @@ impl Replay<'_> {
             window = meet(window, self.rectangle([l, b], [r, t])?);
         }
         let scene = self.scene;
-        // 漏寫 `Q` 的頁面會反覆套用同一個裁切，相同的只算一層。
-        let mut seen = Vec::<&ClipPath>::new();
         let mut next = clip.node;
         while let Some(id) = next {
             self.raster.meter.pay(1)?;
@@ -678,11 +676,9 @@ impl Replay<'_> {
                 ClipShape::Path(path) => {
                     if let Some([a, b]) = diagonal(path.segments()) {
                         window = meet(window, self.rectangle(a, b)?);
-                    } else if !seen.contains(&path) {
+                    } else {
                         self.raster.layer(path.fill_rule)?;
                         self.raster.path(path.segments(), |p| map.point(p))?;
-                        // 層數有上限，因此這裡也有。
-                        seen.push(path);
                     }
                 }
                 ClipShape::Stroke(clip) => {

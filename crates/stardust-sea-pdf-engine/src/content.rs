@@ -1133,6 +1133,19 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         Ok(id)
     }
 
+    /// 目前的裁切是否已包含 `clip`。漏寫 `Q` 的頁面會反覆套用同樣的幾個裁切，
+    /// 重複記錄會使裁切鏈越來越長。
+    fn is_clipped_by(&self, current: Option<usize>, clip: &ClipPath) -> bool {
+        /// 往回比對的層數，與點陣化可疊加的層數相同。
+        const DEPTH: usize = 16;
+        let nodes = std::iter::successors(current.and_then(|id| self.clips.get(id)), |node| {
+            self.clips.get(node.parent?)
+        });
+        nodes
+            .take(DEPTH)
+            .any(|node| matches!(&node.shape, ClipShape::Path(path) if path == clip))
+    }
+
     fn path_clip(&mut self, g: &mut Graphics, path: &PathBuilder, rule: FillRule) -> Result<()> {
         if let Ok(rect) = path.clipping_rect() {
             g.clip = Some(intersect(g.clip, rect));
@@ -1140,14 +1153,14 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         } else {
             let mut segments = crate::buffers::ManagedVec::new(&self.resolver.pool());
             segments.extend_from_slice(&path.pieces)?;
-            g.clip_id = Some(self.save_clip(
-                g.clip_id,
-                ClipShape::Path(ClipPath {
-                    fill_rule: rule,
-                    segments,
-                }),
-                &path.exact,
-            )?);
+            let clip = ClipPath {
+                fill_rule: rule,
+                segments,
+            };
+            if !self.is_clipped_by(g.clip_id, &clip) {
+                let shape = ClipShape::Path(clip);
+                g.clip_id = Some(self.save_clip(g.clip_id, shape, &path.exact)?);
+            }
         }
         Ok(())
     }

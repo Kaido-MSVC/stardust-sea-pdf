@@ -239,7 +239,7 @@ impl Default for Limits {
 /// 處理一頁時讀取的編碼資料上限。
 const MAX_ENCODED: usize = 512 << 20;
 /// 處理一頁時 JBIG2 解碼的工作量上限，約為解出的像素數。
-const MAX_STEPS: usize = 1 << 30;
+const MAX_STEPS: usize = 1 << 29;
 
 /// 解碼用量。處理完即釋放的資料只計入該頁，整份文件另有寬鬆的總量，用來擋下解壓縮炸彈。
 #[derive(Debug)]

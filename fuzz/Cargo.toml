@@ -64,3 +64,10 @@ path = "fuzz_targets/convert.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "jbig2"
+path = "fuzz_targets/jbig2.rs"
+test = false
+doc = false
+bench = false

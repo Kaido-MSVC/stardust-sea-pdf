@@ -1467,21 +1467,22 @@ fn p3_jpeg_xobject_and_inline_scale_and_return_budget_after_fault() {
 
 /// 邊長上限為 4,096。A4 300 DPI 的掃描在此範圍內，不會降低解析度。
 #[test]
-fn p3_images_up_to_4096_keep_their_resolution() {
+fn p3_images_beyond_4096_are_reduced() {
     use stardust_sea_pdf_engine::content::Event;
 
     let half = include_bytes!("fixtures/p3-image/half.jpg").as_slice();
     let gray = |width: usize| (width, 1, "/ColorSpace /DeviceGray", vec![90; width]);
     let photo = "/ColorSpace /DeviceRGB /Filter /DCTDecode";
     for ((width, height, extra, data), expected) in [
-        (gray(4096), Ok(())),
-        (gray(4097), Err(Error::Limit)),
-        ((1, 4096, "/ColorSpace /DeviceGray", vec![90; 4096]), Ok(())),
+        (gray(4096), Ok((4096, 1))),
+        (gray(4097), Ok((2049, 1))),
+        (gray(32_768), Ok((4096, 1))),
+        (gray(32_769), Err(Error::Limit)),
         (
             (1, 4097, "/ColorSpace /DeviceGray", vec![90; 4097]),
-            Err(Error::Limit),
+            Ok((1, 2049)),
         ),
-        ((3001, 8, photo, half.to_vec()), Ok(())),
+        ((3001, 8, photo, half.to_vec()), Ok((3001, 8))),
     ] {
         let mut pdf = Pdf::new();
         let mut entries = pdf.pages(
@@ -1500,18 +1501,13 @@ fn p3_images_up_to_4096_keep_their_resolution() {
         pdf.table(&entries, "/Size 6 /Root 1 0 R");
         let cancel = AtomicBool::new(false);
         let mut document = PdfDocument::open(&pdf.bytes, Limits::default(), &cancel).expect("PDF");
-        let scene = document.read_scene(0);
-        assert_eq!(
-            scene.as_ref().map(drop).map_err(|e| e.code),
-            expected,
-            "{width}×{height}"
-        );
-        if let Ok(scene) = scene {
+        let size = document.read_scene(0).map(|scene| {
             let [Event::Image(image)] = scene.events.as_slice() else {
                 panic!("應有一張圖片");
             };
-            assert_eq!((image.asset.width, image.asset.height), (width, height));
-        }
+            (image.asset.width, image.asset.height)
+        });
+        assert_eq!(size.map_err(|e| e.code), expected, "{width}×{height}");
     }
 }
 
