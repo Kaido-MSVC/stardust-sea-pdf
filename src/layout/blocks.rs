@@ -85,13 +85,14 @@ fn join_same_baseline(lines: &[Line]) -> Vec<Line> {
     out
 }
 
-/// 只在標記之後有定位點的項目，以及對齊其內容的續行。
+/// 標記之後以定位點或空白分開、沒有其他定位點的項目，以及對齊其內容的續行。
 fn hangs(item: &Line, next: &Line) -> bool {
     let tabs = item.runs.iter().filter(|run| run.is_tab()).count();
-    tabs == 1
+    tabs <= 1
         && !next.has_tab()
         && marker(item).is_some_and(|found| {
-            item.text().chars().nth(found.chars) == Some('\t')
+            let follow = if tabs == 1 { '\t' } else { ' ' };
+            item.text().chars().nth(found.chars) == Some(follow)
                 && found.text_x.is_some_and(|x| (x - next.bbox.x0).abs() <= 2.)
         })
 }
@@ -128,6 +129,67 @@ pub fn append_runs(runs: &mut Vec<Run>, next: &[Run]) {
     push_runs(runs, next);
 }
 
+/// 哪些行是因為放不下下一行的第一個詞才換行，索引為下一行。
+///
+/// 欄寬取自最長的一行，因此詩句、地址與表單的短行也可能放不下。
+/// 連續的行多半這樣換行，而且續行多以小寫或中日韓文字開頭，才視為內文。
+fn wraps(lines: &[Line], col: Rect) -> Vec<bool> {
+    let mut found = vec![false; lines.len()];
+    let near = |p: &Line, l: &Line| {
+        let size = p.size.max(l.size);
+        (l.size - p.size).abs() <= 0.2 * p.size
+            && (0. ..=1.75 * size).contains(&(l.baseline - p.baseline))
+            && (!p.has_tab() || hangs(p, l))
+            && !l.has_tab()
+    };
+    // 行尾的中文標點可能超出版心，不計入欄寬。
+    let right = lines
+        .iter()
+        .map(|l| match l.last_char() {
+            Some(c) if is_cjk(c) && !c.is_alphanumeric() => l.bbox.x1 - l.size,
+            _ => l.bbox.x1,
+        })
+        .fold(f32::MIN, f32::max);
+    let right = if col.x1 - right <= lines.iter().map(|l| l.size).fold(0., f32::max) {
+        right
+    } else {
+        col.x1
+    };
+    let mut start = 0;
+    for block in lines.chunk_by(near) {
+        let pitch = block
+            .windows(2)
+            .map(|pair| pair[1].baseline - pair[0].baseline)
+            .fold(f32::MAX, f32::min);
+        let full: Vec<bool> = block
+            .windows(2)
+            .map(|pair| {
+                let (p, l) = (&pair[0], &pair[1]);
+                p.bbox.x1 + 0.25 * p.size + l.first_word > right
+            })
+            .collect();
+        let count = full.iter().filter(|&&full| full).count();
+        let flows = full
+            .iter()
+            .zip(&block[1..])
+            .filter(|(full, _)| **full)
+            .filter_map(|(_, l)| l.first_char())
+            .filter(|&c| c.is_lowercase() || is_cjk(c))
+            .count();
+        if 2 * count >= full.len() && 2 * flows >= count {
+            for (index, (pair, full)) in block.windows(2).zip(full).enumerate() {
+                let (p, l) = (&pair[0], &pair[1]);
+                // 行距變大是段落間距，比上一行縮排是新段落。
+                let gap = l.baseline - p.baseline;
+                let aligned = l.bbox.x0 <= p.bbox.x0 + 0.5 * p.size || hangs(p, l);
+                found[start + index + 1] = full && aligned && gap <= pitch + 0.2 * p.size;
+            }
+        }
+        start += block.len();
+    }
+    found
+}
+
 #[expect(clippy::as_conversions, reason = "沿用相容版面的小數與取樣換算")]
 #[expect(
     clippy::cast_precision_loss,
@@ -141,7 +203,8 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
     }
     // 依段落切分
     let mut groups: Vec<Vec<&Line>> = Vec::new();
-    for l in &lines {
+    let wraps = wraps(&lines, col);
+    for (l, wrapped) in lines.iter().zip(wraps) {
         let new_para = match groups.last().and_then(|g| g.first().zip(g.last())) {
             None => true,
             Some((head, p)) => {
@@ -154,7 +217,7 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
                     && near_center(&p.bbox)
                     && near_center(&l.bbox)
                     && p.bbox.x0 > col.x0 + 2.0 * size;
-                let prev_short = p.bbox.x1 < col.x1 - 2.5 * size;
+                let prev_short = p.bbox.x1 < col.x1 - 2.5 * size && !wrapped;
                 let flushed = [&p.bbox, &l.bbox]
                     .iter()
                     .all(|r| (col.x1 - r.x1).abs() < 3. && r.x0 > col.x0 + 0.3 * col.width());
@@ -520,6 +583,106 @@ mod tests {
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].align, Align::Justify);
         assert!(p[0].text().ends_with(" end"));
+    }
+
+    /// 依寬度換行，模擬文書軟體的不齊右排版。
+    fn wrapped(text: &str, width: usize) -> Vec<String> {
+        let mut rows: Vec<String> = Vec::new();
+        for word in text.split(' ') {
+            match rows.last_mut() {
+                Some(row) if row.len() + 1 + word.len() <= width => {
+                    row.push(' ');
+                    row.push_str(word);
+                }
+                _ => rows.push(word.to_owned()),
+            }
+        }
+        rows
+    }
+
+    fn texts(rows: &[&str], width: f32) -> Vec<String> {
+        let mut baseline = 88.;
+        let placed: Vec<_> = rows
+            .iter()
+            .map(|&row| {
+                baseline += 12.;
+                (row, 50., baseline)
+            })
+            .collect();
+        let col = Rect::new(50., 90., 50. + width, baseline + 2.);
+        paragraphs(&lines_of(&placed, 10.), col, 10.)
+            .iter()
+            .map(Paragraph::text)
+            .collect()
+    }
+
+    #[test]
+    fn ragged_lines_wrap_when_the_next_word_does_not_fit() {
+        let first = "The committee published its recommendations after an \
+            extraordinary consultation with neighbourhood representatives and \
+            independent environmental organizations across the region.";
+        let second = "A second statement described the administrative \
+            responsibilities of international manufacturers.";
+        let rows: Vec<String> = [first, second]
+            .iter()
+            .flat_map(|text| wrapped(text, 40))
+            .collect();
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        // 至少一行空出超過 2.5 倍字級，原本會被切開。
+        assert!(rows[..rows.len() - 1].iter().any(|row| row.len() < 34));
+        assert_eq!(texts(&rows, 200.), [first, second]);
+    }
+
+    #[test]
+    fn list_items_keep_continuations_aligned_with_their_content() {
+        // 標記後的間距太窄，不成為定位點。
+        let rows = [
+            ("•", 50., 100.),
+            ("The committee published its", 62., 100.),
+            ("recommendations after a long year", 62., 112.),
+            ("of work.", 62., 124.),
+            ("•", 50., 136.),
+            ("Second item", 62., 136.),
+        ];
+        let col = Rect::new(50., 90., 222., 140.);
+        let found = paragraphs(&lines_of(&rows, 10.), col, 10.);
+        let texts: Vec<_> = found.iter().map(Paragraph::text).collect();
+        assert_eq!(
+            texts,
+            [
+                "• The committee published its recommendations after a long year of work.",
+                "• Second item"
+            ]
+        );
+        assert_eq!((found[0].indent_left, found[0].indent_first), (12., -12.));
+    }
+
+    #[test]
+    fn short_verse_and_address_lines_stay_apart() {
+        let verse = [
+            "Beneath the quiet northern sky",
+            "The river turns through silver grass",
+            "Remembering the summer",
+            "Unhurried water, stone and reed",
+            "Extraordinary, calm",
+            "Consider every fallen leaf",
+        ];
+        assert_eq!(texts(&verse, 196.), verse);
+        let address = [
+            "Eleanor Whitfield",
+            "Environmental Department",
+            "1250 Commonwealth Avenue",
+            "Northumberland",
+            "Massachusetts",
+        ];
+        assert_eq!(texts(&address, 146.), address);
+        let lower = [
+            "small rain",
+            "understanding nobody at all",
+            "waiting",
+            "for snow",
+        ];
+        assert_eq!(texts(&lower, 160.), lower);
     }
 
     #[test]
