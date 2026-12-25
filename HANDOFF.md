@@ -1,12 +1,25 @@
 # 交接紀錄
 
-2026-12-25，版本 0.7.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-25，版本 0.8.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
 - PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.1.0 至 v0.7.0 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.1.0 至 v0.8.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.8.0 的變更
+
+| 項目 | 0.7.0 | 0.8.0 |
+|---|---|---|
+| 比內容寬度 20% 更窄的側欄 | 依高度混入正文的段落 | 固定在原位置的可編輯文字框 |
+| 縮排的摘要與引文 | 在短行處切開，可能誤判為置中 | 一段，靠左 |
+| 文字框內的連結（ODT） | LibreOffice 不顯示 | 正常顯示 |
+| 嵌入的 PNG | 一律 RGBA | 1 位元、灰階、調色盤、RGB 或 RGBA |
+
+判定門檻與格式選擇見 ADR-023。100 頁 300 DPI 的 JBIG2 掃描檔轉成 DOCX，由約 42 秒降為約 16 秒，峰值記憶體維持約 49 MiB。樣本重複使用 5 種頁面，輸出由 1.41 MB 降為 0.90 MB。
+
+公開介面的變化：`model::Figure` 新增 `blocks`，內容是固定位置的文字框。自行建立 `Figure` 的程式需要補上這個欄位。
 
 ## 0.7.0 的變更
 
@@ -173,6 +186,7 @@ pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
 - 疊加超過 16 種不同的非矩形裁切時失敗。
 - 掃描檔上看不見的辨識文字不納入 DOCX 與 ODT。
 - 不能輸入密碼。
+- 側欄的判定不明確時仍與正文接成單欄，例如正文不到 3 行、側欄基線與正文逐行對齊且沒有底色。側欄內不建立標題與清單格式。
 - 齊右的窄欄字距拉得很開時，該行可能被當成以定位點分開的欄位，段落因此切開。
 - 段落之間沒有間距與縮排，而且上一段的末行接近寫滿時，可能與下一段合併。
 - 直排的圖片字形夾在文字之間時，LibreOffice 的繞排會使列距不均、文字重疊。Word 顯示正常。

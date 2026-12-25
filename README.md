@@ -7,7 +7,7 @@ This is an early version for personal use: APIs may change, and content that can
 ## 現況
 
 - 用途：供其他 Rust 專案引用的函式庫，另附命令列程式。
-- 早期版本（0.7.0），介面仍可能變動。沒有發佈到 crates.io。
+- 早期版本（0.8.0），介面仍可能變動。沒有發佈到 crates.io。
 - JPG：可處理多數含文字、向量圖與圖片的 PDF，未支援的項目見下方清單。
 - 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。沒有外觀而畫不出來的欄位會列為警告。
 - DOCX 與 ODT：文字與表格保留為可編輯內容，圖形、漸層與圖表轉成圖片並列為警告。版面只求接近原稿，不保證相同。
@@ -21,7 +21,7 @@ This is an early version for personal use: APIs may change, and content that can
 
 ```toml
 [dependencies]
-stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.7.0" }
+stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.8.0" }
 ```
 
 倉庫為私人時，本機的 Git 必須已能存取它。若 Cargo 內建的 Git 無法使用你的登入資訊，在專案的 `.cargo/config.toml` 加上：
@@ -198,7 +198,7 @@ DOCX 與 ODT 的內容：
 |---|---|---|
 | 文字 | 段落、標題、清單、對齊、縮排、字級、顏色、粗斜體、底線、刪除線、底色、超連結 | 沒有 Unicode 對照的字形、做成單一字形的標誌 |
 | 表格 | 有框線的表格，含合併儲存格、底色與跨頁延續 | 沒有框線的表格以定位點排列 |
-| 版面 | 頁面大小與方向、頁首、頁尾、頁碼 | 多欄依閱讀順序接成單欄 |
+| 版面 | 頁面大小與方向、頁首、頁尾、頁碼 | 側欄放在固定位置的可編輯文字框，一般多欄依閱讀順序接成單欄 |
 | 圖片 | 保留位置、旋轉與透明度，相同圖片只存一份 | |
 | 圖形 | 圖表內的短文字 | 向量圖、漸層、圖樣、透明群組、註解圖形 |
 
@@ -212,6 +212,7 @@ DOCX 與 ODT 的內容：
 - 頁面長邊超過 2,048 pt 時，JPG 低於 144 DPI。`--render-candidate` 的 PNG 不降低解析度，仍會報錯。
 - 齊右的窄欄字距拉得很開時，該行可能被當成以定位點分開的欄位，段落因此切開。
 - 段落之間沒有間距與縮排，而且上一段的末行接近寫滿時，可能與下一段合併。
+- 側欄依文字的位置判斷，不明確時仍與正文接成單欄。側欄內不建立標題與清單格式。
 - 掃描的 PDF 只會得到圖片，沒有文字辨識。
 - 很多層整頁半透明群組重疊時會很慢。
 
