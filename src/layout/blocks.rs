@@ -133,8 +133,9 @@ pub fn append_runs(runs: &mut Vec<Run>, next: &[Run]) {
 ///
 /// 欄寬取自最長的一行，因此詩句、地址與表單的短行也可能放不下。
 /// 連續的行多半這樣換行，而且續行多以小寫或中日韓文字開頭，才視為內文。
-fn wraps(lines: &[Line], col: Rect) -> Vec<bool> {
-    let mut found = vec![false; lines.len()];
+/// 第二個值表示該行屬於縮排的區塊，見 [`inset`]。
+fn wraps(lines: &[Line], col: Rect) -> Vec<[bool; 2]> {
+    let mut found = vec![[false; 2]; lines.len()];
     let near = |p: &Line, l: &Line| {
         let size = p.size.max(l.size);
         (l.size - p.size).abs() <= 0.2 * p.size
@@ -143,13 +144,14 @@ fn wraps(lines: &[Line], col: Rect) -> Vec<bool> {
             && !l.has_tab()
     };
     // 行尾的中文標點可能超出版心，不計入欄寬。
-    let right = lines
-        .iter()
-        .map(|l| match l.last_char() {
+    let edge = |lines: &[Line]| {
+        let ends = lines.iter().map(|l| match l.last_char() {
             Some(c) if is_cjk(c) && !c.is_alphanumeric() => l.bbox.x1 - l.size,
             _ => l.bbox.x1,
-        })
-        .fold(f32::MIN, f32::max);
+        });
+        ends.fold(f32::MIN, f32::max)
+    };
+    let right = edge(lines);
     let right = if col.x1 - right <= lines.iter().map(|l| l.size).fold(0., f32::max) {
         right
     } else {
@@ -161,6 +163,11 @@ fn wraps(lines: &[Line], col: Rect) -> Vec<bool> {
             .windows(2)
             .map(|pair| pair[1].baseline - pair[0].baseline)
             .fold(f32::MAX, f32::min);
+        let within = inset(block, col);
+        for line in &mut found[start..start + block.len()] {
+            line[1] = within;
+        }
+        let right = if within { edge(block) } else { right };
         let full: Vec<bool> = block
             .windows(2)
             .map(|pair| {
@@ -182,12 +189,25 @@ fn wraps(lines: &[Line], col: Rect) -> Vec<bool> {
                 // 行距變大是段落間距，比上一行縮排是新段落。
                 let gap = l.baseline - p.baseline;
                 let aligned = l.bbox.x0 <= p.bbox.x0 + 0.5 * p.size || hangs(p, l);
-                found[start + index + 1] = full && aligned && gap <= pitch + 0.2 * p.size;
+                found[start + index + 1][0] = full && aligned && gap <= pitch + 0.2 * p.size;
             }
         }
         start += block.len();
     }
     found
+}
+
+/// 左緣一致且比欄位內縮的多行文字，例如摘要與引文。以自己的右緣判斷換行，也不是置中。
+fn inset(block: &[Line], col: Rect) -> bool {
+    let first = &block[0];
+    block.len() >= 4
+        && first.bbox.x0 > col.x0 + 2. * first.size
+        && block
+            .iter()
+            .all(|l| (l.bbox.x0 - first.bbox.x0).abs() < 0.2 * l.size)
+        && block
+            .iter()
+            .any(|l| (l.bbox.x1 - first.bbox.x1).abs() > 0.5 * l.size)
 }
 
 #[expect(clippy::as_conversions, reason = "沿用相容版面的小數與取樣換算")]
@@ -203,8 +223,9 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
     }
     // 依段落切分
     let mut groups: Vec<Vec<&Line>> = Vec::new();
+    let mut insets = Vec::new();
     let wraps = wraps(&lines, col);
-    for (l, wrapped) in lines.iter().zip(wraps) {
+    for (l, [wrapped, within]) in lines.iter().zip(wraps) {
         let new_para = match groups.last().and_then(|g| g.first().zip(g.last())) {
             None => true,
             Some((head, p)) => {
@@ -213,7 +234,8 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
                 let gap = l.baseline - p.baseline;
                 // 兩行都置中於欄（而不只是彼此中心相近）
                 let near_center = |r: &Rect| (r.cx() - col.cx()).abs() < 0.04 * col.width() + 3.0;
-                let centered = (p.bbox.cx() - l.bbox.cx()).abs() < 3.0
+                let centered = !within
+                    && (p.bbox.cx() - l.bbox.cx()).abs() < 3.0
                     && near_center(&p.bbox)
                     && near_center(&l.bbox)
                     && p.bbox.x0 > col.x0 + 2.0 * size;
@@ -239,6 +261,7 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
         };
         if new_para {
             groups.push(vec![l]);
+            insets.push(within);
         } else if let Some(group) = groups.last_mut() {
             group.push(l);
         }
@@ -260,7 +283,7 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
         .collect();
     let mut out = Vec::new();
     let mut prev_bottom: Option<f32> = None;
-    for (g, flush_left) in groups.into_iter().zip(flush_left) {
+    for ((g, flush_left), within) in groups.into_iter().zip(flush_left).zip(insets) {
         let first = g[0];
         let size = g.iter().map(|l| l.size).sum::<f32>() / g.len() as f32;
         let left = if g.len() > 1 {
@@ -281,6 +304,7 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
             && first.bbox.x0 > col.x0 + 2.0 * size
             && !cjk_indent
             && !flush_left
+            && !within
             && !first.has_tab();
         let right_aligned = !first.has_tab()
             && g.iter().all(|l| (col.x1 - l.bbox.x1).abs() < 3.0)
@@ -683,6 +707,42 @@ mod tests {
             "for snow",
         ];
         assert_eq!(texts(&lower, 160.), lower);
+    }
+
+    /// 縮排的引文比其他文字窄，仍是一段。同樣縮排的詩句保留分行。
+    #[test]
+    fn inset_blocks_wrap_at_their_own_edge() {
+        let quote = [
+            "the garden needs a little water in the warm",
+            "summer months when rain is rare and the sun",
+            "stays high above the old stone wall that",
+            "keeps the wind away from the small tomatoes",
+            "outside.",
+        ];
+        let verse = [
+            "Roses are red",
+            "Violets are blue",
+            "Sugar is sweet",
+            "So are you",
+        ];
+        let col = Rect::new(0., 0., 420., 500.);
+        let inset = |rows: &[&str]| {
+            let rows: Vec<_> = (0_u8..)
+                .zip(rows)
+                .map(|(index, row)| (*row, 60., 20. + 12. * f32::from(index)))
+                .collect();
+            paragraphs(&lines_of(&rows, 10.), col, 10.).len()
+        };
+        assert_eq!(inset(&quote), 1);
+        assert_eq!(inset(&verse), 4);
+        // 寬度接近的多行文字中心相近，仍是靠左。
+        let near: Vec<_> = (0_u8..)
+            .zip(quote)
+            .map(|(index, row)| (row, 104., 20. + 12. * f32::from(index)))
+            .collect();
+        let found = paragraphs(&lines_of(&near[..4], 10.), col, 10.);
+        assert_eq!(found.len(), 1);
+        assert_ne!(found[0].align, Align::Center);
     }
 
     #[test]

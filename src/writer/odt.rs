@@ -8,7 +8,7 @@ use super::docx::label_area;
 use super::package::Package;
 use super::{
     Capped, Frame, ListStyle, MAX_OUTPUT, Section, TINY, Xml, check_cancel, closes_table, hex,
-    invalid, register, sections, tab_stops,
+    invalid, register, sections, tab_stops, text_box,
 };
 use crate::convert::Prepared;
 use crate::fonts::{DEFAULT_EAST_ASIA, DEFAULT_LATIN, map_font};
@@ -532,6 +532,10 @@ struct Body<'a> {
     cancel: &'a AtomicBool,
     styles: Styles,
     drawings: usize,
+    /// 目前頁面的範圍。
+    page: Rect,
+    /// 正在寫出圖形內的文字。
+    boxed: bool,
 }
 
 type Properties<'a> = Vec<(&'a str, String)>;
@@ -555,6 +559,8 @@ impl<'a> Body<'a> {
                 lists: Vec::new(),
             },
             drawings: 0,
+            page: Rect::default(),
+            boxed: false,
         }
     }
 
@@ -565,6 +571,7 @@ impl<'a> Body<'a> {
         page: &PageLayout,
         mut opening: Opening<'_>,
     ) -> io::Result<()> {
+        self.page = Rect::new(0., 0., page.width, page.height);
         let frame = section.frame();
         let leads = matches!(page.blocks.first(), Some(Block::Paragraph(p)) if !p.is_blank());
         if !leads && !opening.is_plain() {
@@ -751,17 +758,8 @@ impl<'a> Body<'a> {
     fn runs(&mut self, xml: &mut Xml<impl Write>, runs: &[Run]) -> io::Result<()> {
         for group in runs.chunk_by(|a, b| a.link == b.link) {
             let link = group.first().and_then(|run| run.link.as_ref());
-            if let Some(uri) = link {
-                // 沿用原稿的外觀，不套用軟體預設的連結樣式。
-                xml.start(
-                    "text:a",
-                    &[
-                        ("xlink:type", "simple"),
-                        ("xlink:href", uri),
-                        ("text:style-name", LINK),
-                        ("text:visited-style-name", LINK),
-                    ],
-                )?;
+            if let Some(uri) = link.filter(|_| !self.boxed) {
+                anchor(xml, uri)?;
             }
             for run in group {
                 match &run.kind {
@@ -777,6 +775,14 @@ impl<'a> Body<'a> {
                     .name("text", &[], |xml| text_properties(xml, run))?;
                 xml.start("text:span", &[("text:style-name", &name)])?;
                 match run.kind {
+                    _ if self.boxed && link.is_some() => {
+                        // LibreOffice 在圖形文字內只讀取連結直屬的文字。
+                        if let Some(uri) = link {
+                            anchor(xml, uri)?;
+                        }
+                        spaced(xml, &run.text)?;
+                        xml.end("text:a")?;
+                    }
                     RunKind::Tab(_) => xml.empty("text:tab", &[])?,
                     RunKind::PageNumber => {
                         xml.start("text:page-number", &[("text:select-page", "current")])?;
@@ -787,7 +793,7 @@ impl<'a> Body<'a> {
                 }
                 xml.end("text:span")?;
             }
-            if link.is_some() {
+            if link.is_some() && !self.boxed {
                 xml.end("text:a")?;
             }
         }
@@ -934,7 +940,8 @@ impl<'a> Body<'a> {
 
     /// 寫出圖片與圖上的文字。固定位置的圖片以頁面為基準。
     fn figure(&mut self, xml: &mut Xml<impl Write>, figure: &Figure, raise: f32) -> io::Result<()> {
-        if figure.picture.is_none() && figure.labels.is_empty() {
+        let framed = !figure.blocks.is_empty();
+        if figure.picture.is_none() && figure.labels.is_empty() && !framed {
             return Ok(());
         }
         let bbox = figure.bbox;
@@ -988,6 +995,9 @@ impl<'a> Body<'a> {
         } else {
             (bbox.x0, bbox.y0)
         };
+        if framed {
+            return self.text_box(xml, figure, &place);
+        }
         if let (Some(picture), true) = (figure.picture, figure.labels.is_empty()) {
             return self.picture(xml, picture, bbox, origin, &place);
         }
@@ -1003,6 +1013,63 @@ impl<'a> Body<'a> {
             self.label(xml, label, (origin.0 - bbox.x0, origin.1 - bbox.y0))?;
         }
         xml.end("draw:g")
+    }
+
+    /// 含有完整段落的文字框，沒有底色與外框。
+    fn text_box(
+        &mut self,
+        xml: &mut Xml<impl Write>,
+        figure: &Figure,
+        place: &[(&str, String)],
+    ) -> io::Result<()> {
+        let bbox = text_box(figure, self.page);
+        self.drawings += 1;
+        let (name, order) = (format!("Text{}", self.drawings), self.drawings.to_string());
+        let geometry = [
+            pt(bbox.x0)?,
+            pt(bbox.y0)?,
+            pt(bbox.width().max(0.05))?,
+            pt(bbox.height().max(0.05))?,
+        ];
+        let mut attributes = vec![
+            ("draw:name", name.as_str()),
+            ("draw:z-index", &order),
+            ("svg:x", &geometry[0]),
+            ("svg:y", &geometry[1]),
+            ("svg:width", &geometry[2]),
+            ("svg:height", &geometry[3]),
+        ];
+        attributes.extend(place.iter().map(|(name, value)| (*name, value.as_str())));
+        xml.start("draw:frame", &attributes)?;
+        xml.start("draw:text-box", &[])?;
+        let outer = std::mem::replace(&mut self.boxed, true);
+        let mut written = false;
+        for block in &figure.blocks {
+            match block {
+                Block::Paragraph(p) => {
+                    let frame = Frame {
+                        left: figure.bbox.x0,
+                        right: figure.bbox.x1,
+                    };
+                    written |= self.paragraph(xml, p, frame, &Opening::default())?;
+                }
+                Block::Separator(separator) => {
+                    let frame = Frame {
+                        left: bbox.x0,
+                        right: bbox.x1,
+                    };
+                    self.rule(xml, separator, frame, 0.)?;
+                    written = true;
+                }
+                Block::Table(_) => return Err(invalid("文字框不可含有表格")),
+            }
+        }
+        if !written {
+            self.tiny(xml, TINY)?;
+        }
+        self.boxed = outer;
+        xml.end("draw:text-box")?;
+        xml.end("draw:frame")
     }
 
     fn picture(
@@ -1109,7 +1176,9 @@ impl<'a> Body<'a> {
         }
         xml.start("draw:custom-shape", &attributes)?;
         xml.start("text:p", &[("text:style-name", &paragraph)])?;
+        let outer = std::mem::replace(&mut self.boxed, true);
         self.runs(xml, &label.runs)?;
+        self.boxed = outer;
         xml.end("text:p")?;
         xml.empty(
             "draw:enhanced-geometry",
@@ -1124,6 +1193,19 @@ impl<'a> Body<'a> {
         )?;
         xml.end("draw:custom-shape")
     }
+}
+
+/// 連結的開頭。沿用原稿的外觀，不套用軟體預設的連結樣式。
+fn anchor(xml: &mut Xml<impl Write>, uri: &str) -> io::Result<()> {
+    xml.start(
+        "text:a",
+        &[
+            ("xlink:type", "simple"),
+            ("xlink:href", uri),
+            ("text:style-name", LINK),
+            ("text:visited-style-name", LINK),
+        ],
+    )
 }
 
 /// 由指定列起垂直合併的列數。

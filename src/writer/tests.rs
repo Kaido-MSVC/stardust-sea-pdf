@@ -398,6 +398,57 @@ fn drawing_keeps_its_labels_editable() {
     assert_eq!(output.pictures().map(|found| found.len()), [1, 1]);
 }
 
+/// 側欄寫成一個文字框，段落完整，不夾在正文之間。
+#[test]
+fn sidebar_is_written_as_one_editable_box() {
+    let body = [
+        "the quick brown fox jumps over the lazy dog and then",
+        "keeps running through the quiet field until the long",
+        "evening light fades behind the hills and every other",
+        "animal has already gone back home to sleep while the",
+        "river continues to carry small leaves toward the big",
+        "lake where the old boats rest.",
+    ];
+    let notes = [
+        "Notes explain the",
+        "background of the",
+        "study in short",
+        "words.",
+    ];
+    let mut content = "0.8 0.9 1 rg 290 0 110 600 re f 0 g\n".to_owned();
+    for (y, line) in (0..).map(|index| 500 - 14 * index).zip(body) {
+        content.push_str(&text("F", 10, 30, y, line));
+    }
+    for (y, line) in (0..).map(|index| 497 - 11 * index).zip(notes) {
+        content.push_str(&text("F", 8, 300, y, line));
+    }
+    // 側欄第一行是連結。
+    let link = "/Annots [<< /Type /Annot /Subtype /Link /Rect [298 494 390 506] \
+                /A << /S /URI /URI (https://example.com/) >> >>]";
+    let output = convert(&document(&[(&content, "", link)], Vec::new()));
+    let (word, open) = (output.word(), output.open());
+    for text in [plain(word), plain(open)] {
+        assert!(text.contains(&body.concat().replace(' ', "")), "{text}");
+        assert!(text.contains(&notes.concat().replace(' ', "")), "{text}");
+    }
+    assert_eq!(word.matches("<w:txbxContent>").count(), 1);
+    assert_eq!(open.matches("<draw:text-box>").count(), 1);
+    let framed = |xml: &str, open: &str, close: &str| {
+        let start = xml.find(open).expect("文字框");
+        let end = xml.find(close).expect("文字框結尾");
+        xml[start..end].to_owned()
+    };
+    let inside = framed(word, "<w:txbxContent>", "</w:txbxContent>");
+    assert_eq!(inside.matches("<w:p>").count(), 1, "{inside}");
+    let inside = framed(open, "<draw:text-box>", "</draw:text-box>");
+    assert_eq!(inside.matches("<text:p ").count(), 1, "{inside}");
+    // LibreOffice 在圖形文字內只讀取連結直屬的文字。
+    assert!(inside.contains("\">Notes explain the"), "{inside}");
+    assert!(inside.contains("</text:a></text:span>"), "{inside}");
+    // 底圖不受影響。
+    assert_eq!(output.pictures().map(|found| found.len()), [1, 1]);
+}
+
 #[test]
 fn cancelled_writers_fail_and_output_is_reproducible() {
     let pdf = document(&[(&text("F", 12, 40, 500, "Text"), "", "")], Vec::new());

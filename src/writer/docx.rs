@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use super::package::Package;
 use super::{
     Frame, ListStyle, Section, TINY, Xml, check_cancel, closes_table, hex, invalid, register,
-    sections, tab_stops,
+    sections, tab_stops, text_box,
 };
 use crate::convert::Prepared;
 use crate::fonts::{DEFAULT_EAST_ASIA, DEFAULT_LATIN, map_font};
@@ -23,6 +23,7 @@ const PACKAGE_RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/package/2
 const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const PICTURE: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
 const GROUP: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup";
+const SHAPE: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
 const NAMESPACES: [(&str, &str); 7] = [
     ("xmlns:w", WORD),
     ("xmlns:r", RELATIONSHIPS),
@@ -33,10 +34,7 @@ const NAMESPACES: [(&str, &str); 7] = [
     ("xmlns:a", DRAWING),
     ("xmlns:pic", PICTURE),
     ("xmlns:wpg", GROUP),
-    (
-        "xmlns:wps",
-        "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
-    ),
+    ("xmlns:wps", SHAPE),
 ];
 
 /// 寫出大小有上限的 DOCX 封裝。
@@ -54,6 +52,7 @@ pub(crate) fn write<W: Write>(document: &Prepared, out: W, cancel: &AtomicBool) 
         links: BTreeMap::new(),
         lists: Vec::new(),
         drawings: 0,
+        page: Rect::default(),
     };
     package.add("word/document.xml", |out| body.write(out, &sections))?;
     let running = sections
@@ -393,6 +392,8 @@ struct Body<'a> {
     /// 標記與標記後是否有定位點。
     lists: Vec<ListStyle>,
     drawings: usize,
+    /// 目前頁面的範圍。
+    page: Rect,
 }
 
 impl Body<'_> {
@@ -457,6 +458,7 @@ impl Body<'_> {
         page: &PageLayout,
         order: usize,
     ) -> io::Result<()> {
+        self.page = Rect::new(0., 0., page.width, page.height);
         let page_break = order > 0 && !page.continues;
         let frame = section.frame();
         let mut opening = Opening {
@@ -750,10 +752,15 @@ impl Body<'_> {
 
     /// 寫出圖片與圖上的文字。固定位置的圖片以頁面為基準。
     fn figure(&mut self, xml: &mut Xml<impl Write>, figure: &Figure, raise: f32) -> io::Result<()> {
-        if figure.picture.is_none() && figure.labels.is_empty() {
+        let framed = !figure.blocks.is_empty();
+        if figure.picture.is_none() && figure.labels.is_empty() && !framed {
             return Ok(());
         }
-        let bbox = figure.bbox;
+        let bbox = if framed {
+            text_box(figure, self.page)
+        } else {
+            figure.bbox
+        };
         let size = [emu_length(bbox.width())?, emu_length(bbox.height())?];
         let extent = [("cx", size[0].as_str()), ("cy", size[1].as_str())];
         let inline = matches!(figure.placement, Placement::Flow | Placement::Inline);
@@ -822,7 +829,10 @@ impl Body<'_> {
         xml.empty("wp:docPr", &[("id", &id), ("name", &name)])?;
         xml.empty("wp:cNvGraphicFramePr", &[])?;
         xml.start("a:graphic", &[])?;
-        if let (Some(picture), true) = (figure.picture, figure.labels.is_empty()) {
+        if framed {
+            xml.start("a:graphicData", &[("uri", SHAPE)])?;
+            self.text_box(xml, figure, &size)?;
+        } else if let (Some(picture), true) = (figure.picture, figure.labels.is_empty()) {
             xml.start("a:graphicData", &[("uri", PICTURE)])?;
             self.picture(xml, picture, &size)?;
         } else {
@@ -834,6 +844,51 @@ impl Body<'_> {
         xml.end(container)?;
         xml.end("w:drawing")?;
         xml.end("w:r")
+    }
+
+    /// 含有完整段落的文字框，沒有底色與外框。
+    fn text_box(
+        &mut self,
+        xml: &mut Xml<impl Write>,
+        figure: &Figure,
+        size: &[String; 2],
+    ) -> io::Result<()> {
+        xml.start("wps:wsp", &[])?;
+        xml.empty("wps:cNvSpPr", &[("txBox", "1")])?;
+        xml.start("wps:spPr", &[])?;
+        transform(xml, ["0", "0"], size, 0.)?;
+        invisible(xml)?;
+        xml.end("wps:spPr")?;
+        xml.start("wps:txbx", &[])?;
+        xml.start("w:txbxContent", &[])?;
+        let mut written = false;
+        for block in &figure.blocks {
+            match block {
+                Block::Paragraph(p) => {
+                    let frame = Frame {
+                        left: figure.bbox.x0,
+                        right: figure.bbox.x1,
+                    };
+                    written |= self.paragraph(xml, p, frame, &Opening::default())?;
+                }
+                Block::Separator(separator) => {
+                    let frame = Frame {
+                        left: figure.bbox.x0,
+                        right: text_box(figure, self.page).x1,
+                    };
+                    rule(xml, separator, frame, 0.)?;
+                    written = true;
+                }
+                Block::Table(_) => return Err(invalid("文字框不可含有表格")),
+            }
+        }
+        if !written {
+            tiny(xml, TINY)?;
+        }
+        xml.end("w:txbxContent")?;
+        xml.end("wps:txbx")?;
+        body_properties(xml, "square", "t")?;
+        xml.end("wps:wsp")
     }
 
     fn picture(
@@ -904,11 +959,7 @@ impl Body<'_> {
         xml.empty("wps:cNvSpPr", &[("txBox", "1")])?;
         xml.start("wps:spPr", &[])?;
         transform(xml, [&offset[0], &offset[1]], &size, label.angle)?;
-        rectangle(xml)?;
-        xml.empty("a:noFill", &[])?;
-        xml.start("a:ln", &[])?;
-        xml.empty("a:noFill", &[])?;
-        xml.end("a:ln")?;
+        invisible(xml)?;
         xml.end("wps:spPr")?;
         xml.start("wps:txbx", &[])?;
         xml.start("w:txbxContent", &[])?;
@@ -933,20 +984,7 @@ impl Body<'_> {
         xml.end("w:p")?;
         xml.end("w:txbxContent")?;
         xml.end("wps:txbx")?;
-        xml.start(
-            "wps:bodyPr",
-            &[
-                ("rot", "0"),
-                ("wrap", "none"),
-                ("lIns", "0"),
-                ("tIns", "0"),
-                ("rIns", "0"),
-                ("bIns", "0"),
-                ("anchor", "ctr"),
-            ],
-        )?;
-        xml.empty("a:noAutofit", &[])?;
-        xml.end("wps:bodyPr")?;
+        body_properties(xml, "none", "ctr")?;
         xml.end("wps:wsp")
     }
 }
@@ -978,6 +1016,33 @@ fn transform(
     xml.empty("a:off", &[("x", x), ("y", y)])?;
     xml.empty("a:ext", &[("cx", &size[0]), ("cy", &size[1])])?;
     xml.end("a:xfrm")
+}
+
+/// 沒有底色與外框的矩形。
+fn invisible(xml: &mut Xml<impl Write>) -> io::Result<()> {
+    rectangle(xml)?;
+    xml.empty("a:noFill", &[])?;
+    xml.start("a:ln", &[])?;
+    xml.empty("a:noFill", &[])?;
+    xml.end("a:ln")
+}
+
+/// 文字框的換行與垂直對齊方式。
+fn body_properties(xml: &mut Xml<impl Write>, wrap: &str, anchor: &str) -> io::Result<()> {
+    xml.start(
+        "wps:bodyPr",
+        &[
+            ("rot", "0"),
+            ("wrap", wrap),
+            ("lIns", "0"),
+            ("tIns", "0"),
+            ("rIns", "0"),
+            ("bIns", "0"),
+            ("anchor", anchor),
+        ],
+    )?;
+    xml.empty("a:noAutofit", &[])?;
+    xml.end("wps:bodyPr")
 }
 
 fn rectangle(xml: &mut Xml<impl Write>) -> io::Result<()> {

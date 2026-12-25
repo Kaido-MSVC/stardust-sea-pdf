@@ -262,6 +262,7 @@ fn read_page(
                     picture: Some(picture),
                     labels: std::mem::take(&mut labels),
                     placement,
+                    blocks: Vec::new(),
                 });
                 data.figures.extend(figures);
             }
@@ -277,6 +278,7 @@ fn read_page(
                         picture: None,
                         labels: region.labels,
                         placement: region.placement,
+                        blocks: Vec::new(),
                     });
                 }
             }
@@ -319,6 +321,7 @@ fn whole_page(source: &Source<'_, '_>, store: &mut Store) -> Result<Option<PageD
                 picture: Some(picture),
                 labels: Vec::new(),
                 placement: Placement::Behind,
+                blocks: Vec::new(),
             }],
             ..PageData::default()
         })),

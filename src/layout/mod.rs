@@ -8,6 +8,7 @@ pub mod flow;
 pub mod lines;
 pub mod lists;
 pub mod running;
+mod sidebar;
 pub mod tables;
 pub mod underlines;
 
@@ -199,8 +200,13 @@ fn accompanies(index: usize, figures: &[&Figure]) -> Option<Placement> {
     })
 }
 
-#[expect(clippy::too_many_lines, reason = "保留已驗證的相容版面分析與分組次序")]
+/// 分析一頁。側欄與正文分開處理。
 pub fn analyze(page: &PageData, body_size: f32) -> PageLayout {
+    sidebar::analyze(page, body_size).unwrap_or_else(|| flat(page, body_size))
+}
+
+#[expect(clippy::too_many_lines, reason = "保留已驗證的相容版面分析與分組次序")]
+fn flat(page: &PageData, body_size: f32) -> PageLayout {
     let page_rect = Rect::new(0.0, 0.0, page.width, page.height);
     let texts: Vec<Rect> = page.glyphs.iter().map(|g| g.bbox).collect();
     let grids = tables::find(&page.rulings, &texts, page_rect);

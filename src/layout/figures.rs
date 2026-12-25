@@ -799,6 +799,7 @@ fn rotated(glyphs: &mut Vec<Placed>, figures: &mut Vec<Figure>) {
                 picture: None,
                 labels: vec![label],
                 placement: Placement::Front,
+                blocks: Vec::new(),
             });
         }
         current.clear();

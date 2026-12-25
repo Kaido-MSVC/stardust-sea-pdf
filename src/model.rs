@@ -163,6 +163,8 @@ pub struct Figure {
     pub picture: Option<usize>,
     pub labels: Vec<Label>,
     pub placement: Placement,
+    /// 固定在頁面座標的文字框，內容為段落與分隔線。有內容時沒有圖片與標籤。
+    pub blocks: Vec<Block>,
 }
 
 /// 水平或垂直的線段（表格框線候選）

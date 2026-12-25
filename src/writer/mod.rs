@@ -12,7 +12,7 @@ use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 
 use crate::fonts::map_font;
 use crate::layout::flow;
-use crate::model::{Align, Block, ListItem, Marker, PageLayout, Paragraph, Rect, RunKind};
+use crate::model::{Align, Block, Figure, ListItem, Marker, PageLayout, Paragraph, Rect, RunKind};
 
 /// 封裝後的大小上限，也是所有 XML 原文的合計上限。
 const MAX_OUTPUT: usize = 512 << 20;
@@ -152,6 +152,18 @@ fn valid_xml(value: &str) -> bool {
 
 fn hex([r, g, b]: [u8; 3]) -> String {
     format!("{r:02X}{g:02X}{b:02X}")
+}
+
+/// 文字框的範圍。右側與下方略為放寬，吸收字型替代造成的差異。
+fn text_box(figure: &Figure, page: Rect) -> Rect {
+    let bbox = figure.bbox;
+    let grow = |length: f32, room: f32| (2. + 0.04 * length).min(room.max(0.));
+    Rect {
+        x1: bbox.x1 + grow(bbox.width(), page.x1 - bbox.x1),
+        // 最後一行的下緣之外再保留幾行，文字多換一行時不會被切掉。
+        y1: bbox.y1 + (24. + 0.1 * bbox.height()).min((page.y1 - bbox.y1).max(0.)),
+        ..bbox
+    }
 }
 
 /// 欄或儲存格在頁面上的左右邊界。
