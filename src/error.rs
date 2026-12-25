@@ -42,7 +42,7 @@ pub enum Error {
 pub struct Problem {
     /// 由 1 起算的頁碼。整份文件的問題為 `None`。
     pub page: Option<usize>,
-    /// 未支援的功能或字型名稱。
+    /// 未支援的功能或字型名稱。[`Error::LimitExceeded`] 則為超過的項目。
     pub feature: Option<String>,
     /// 缺少的字型可能在這台電腦上，啟用
     /// [`installed_fonts`](crate::pages::Options::installed_fonts) 後可以重試。

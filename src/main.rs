@@ -188,11 +188,15 @@ fn main() -> ExitCode {
     }
 
     let mut input = Vec::new();
-    let read_limit = u64::try_from(MAX_INPUT_BYTES + 1).expect("128 MiB 加一可表示為 u64");
+    let read_limit = u64::try_from(MAX_INPUT_BYTES + 1).expect("上限加一可表示為 u64");
     if let Err(error) = File::open(&path).and_then(|file| {
-        if !file.metadata()?.is_file() {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "需要一般檔案"));
         }
+        // 先配置所需的大小，讀取大檔時不必反覆搬移。
+        let size = usize::try_from(metadata.len().min(read_limit)).unwrap_or(0);
+        input.try_reserve_exact(size.saturating_add(1))?;
         file.take(read_limit).read_to_end(&mut input)
     }) {
         eprintln!("無法讀取 PDF（{:?}）", error.kind());

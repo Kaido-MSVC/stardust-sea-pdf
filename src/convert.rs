@@ -59,6 +59,9 @@ impl Prepared {
     }
 }
 
+/// 一份文件可編輯文字的字數上限。版面分析需要同時保留所有頁面的文字。
+const MAX_GLYPHS: usize = 3_000_000;
+
 /// 沒有以可編輯內容表達的部分，或整份文件的問題。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -76,6 +79,8 @@ pub enum WarningCause {
     Rebuilt(content::Warning),
     /// 註解或表單欄位的外觀缺少、過時或無法解譯。
     Appearance(content::Warning),
+    /// 檔案的瑕疵影響了這一頁，例如資料損壞、資源不存在或圖片無法解碼。
+    Content(content::Warning),
     /// 圖形已轉成圖片，放在原本的位置。獨立的點陣圖不計入。
     Redrawn { count: usize },
     /// 沒有 Unicode 對照的字形已轉成圖片。
@@ -95,7 +100,9 @@ pub enum WarningCause {
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.cause {
-            WarningCause::Rebuilt(warning) | WarningCause::Appearance(warning) => warning.fmt(f),
+            WarningCause::Rebuilt(warning)
+            | WarningCause::Appearance(warning)
+            | WarningCause::Content(warning) => warning.fmt(f),
             WarningCause::Redrawn { count } => write!(f, "{count} 處圖形以圖片表達"),
             WarningCause::GlyphsAsPicture { count } => {
                 write!(f, "{count} 個字形沒有對應的文字，以圖片表達")
@@ -117,11 +124,12 @@ impl fmt::Display for Warning {
 ///
 /// 每讀取一頁呼叫一次 `on_progress`。`cancel` 可由其他執行緒設定。
 ///
-/// 任何一頁失敗時不產生版面，以免輸出缺頁的文件。錯誤附有頁碼。
+/// 檔案的小瑕疵只影響該處，並列於 [`Prepared::warnings`]。無法讀取的頁面以空白頁保留位置。
+/// 所有頁面都無法讀取，或任何一頁超過資源上限時，不產生版面。錯誤附有頁碼。
 ///
 /// # Errors
 ///
-/// 解析失敗、頁面無法讀取、超過資源上限或取消。檔案的權限設定禁止複製內容時為
+/// 解析失敗、所有頁面都無法讀取、超過資源上限或取消。檔案的權限設定禁止複製內容時為
 /// [`Error::CopyingProhibited`]。
 pub fn prepare(
     bytes: &[u8],
@@ -149,9 +157,16 @@ pub fn prepare(
     let total = pdf.pages().len();
     pages
         .try_reserve_exact(total)
-        .map_err(|_| Error::limit("無法配置頁面空間"))?;
+        .map_err(|_| Error::limit("記憶體不足，無法處理這麼多頁"))?;
+    let mut unread = Vec::new();
     for page in 1..=total {
-        let scene = pdf.read_scene(page - 1)?;
+        let scene = match pdf.read_scene(page - 1) {
+            Err(error) if error.code.is_recoverable() => {
+                unread.push(error);
+                pdf.blank_scene(page - 1)?
+            }
+            scene => scene?,
+        };
         let source = Source {
             pdf: &pdf,
             input: bytes,
@@ -162,10 +177,15 @@ pub fn prepare(
         warnings.extend(causes.into_iter().map(|cause| Warning { page, cause }));
         count = count
             .checked_add(data.glyphs.len())
-            .filter(|&count| count <= 1_000_000)
-            .ok_or_else(|| Error::limit("文件字形超出上限"))?;
+            .filter(|&count| count <= MAX_GLYPHS)
+            .ok_or_else(|| Error::limit("整份文件的文字超過 3,000,000 字"))?;
         pages.push(data);
         on_progress(Progress::new(page, total));
+    }
+    if unread.len() == total {
+        if let Some(error) = unread.into_iter().next() {
+            return Err(error.into());
+        }
     }
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
@@ -186,7 +206,7 @@ pub fn prepare(
 fn refused(refusal: &Refusal) -> Option<Error> {
     match refusal {
         Refusal::Cancelled => Some(Error::Cancelled),
-        Refusal::Full => Some(Error::limit("文件的圖片超出總量上限")),
+        Refusal::Full => Some(Error::limit("文件的圖片合計超過 512 MiB")),
         Refusal::Unsupported => None,
     }
 }
@@ -202,7 +222,13 @@ fn read_page(
         .warnings
         .iter()
         .cloned()
-        .map(WarningCause::Appearance)
+        .map(|warning| {
+            if warning.cause.is_annotation() {
+                WarningCause::Appearance(warning)
+            } else {
+                WarningCause::Content(warning)
+            }
+        })
         .collect();
     let raw = match extract::rust::project(source.scene, Request::Compatibility) {
         Ok(raw) if readable(&raw) => raw,
@@ -212,6 +238,8 @@ fn read_page(
         outcome => {
             if let Some(data) = whole_page(source, store)? {
                 causes.push(WarningCause::PageAsPicture);
+                let count = store.take_skipped();
+                causes.extend((count > 0).then_some(WarningCause::NotDrawn { count }));
                 return Ok((data, causes));
             }
             outcome.map_err(|code| Error::projection(code, page))?
@@ -254,6 +282,7 @@ fn read_page(
             }
         }
     }
+    missing += store.take_skipped();
     causes.extend(
         [
             (redrawn, WarningCause::Redrawn { count: redrawn }),

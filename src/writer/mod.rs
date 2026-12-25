@@ -15,7 +15,7 @@ use crate::layout::flow;
 use crate::model::{Align, Block, ListItem, Marker, PageLayout, Paragraph, Rect, RunKind};
 
 /// 封裝後的大小上限，也是所有 XML 原文的合計上限。
-const MAX_OUTPUT: usize = 128 << 20;
+const MAX_OUTPUT: usize = 512 << 20;
 /// 分頁與錨點用的極小段落高度（pt）。
 const TINY: f32 = 1.;
 
@@ -31,7 +31,7 @@ impl<W: Write> Write for Capped<W> {
         if data.len() > self.left {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
-                "文件超出輸出大小上限",
+                "輸出的檔案超過 512 MiB 的上限",
             ));
         }
         let written = self.inner.write(data)?;

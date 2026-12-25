@@ -3,21 +3,20 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
 use std::sync::atomic::Ordering;
 
+use stardust_sea_pdf_engine as engine;
 use stardust_sea_pdf_engine::candidate::{Area, Failure, Image};
 use stardust_sea_pdf_engine::content::{Event, Scene};
 use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::image::Placement;
-use stardust_sea_pdf_engine::{self as engine, Buffer};
 
 use crate::layout::figures::Region;
 use crate::model::{Picture, PictureFormat, Placement as Position, Rect};
 use crate::png::Encoder;
 
 /// 一份文件內所有圖片檔的合計上限。
-const MAX_TOTAL: usize = 96 << 20;
+const MAX_TOTAL: usize = 512 << 20;
 /// 單一區域輸出的邊長上限，超過時降低解析度。
 const MAX_SIDE: f64 = 4000.;
 
@@ -32,7 +31,7 @@ const MAX_PARTS: usize = 16;
 #[derive(Debug)]
 pub(crate) enum Refusal {
     Cancelled,
-    /// 超過圖片總量或文件緩衝區上限。
+    /// 超過圖片總量上限。
     Full,
     /// 含有無法繪製的內容，或單一圖形的工作量超過上限。
     Unsupported,
@@ -49,46 +48,50 @@ impl From<engine::Error> for Refusal {
 
 impl From<std::io::Error> for Refusal {
     fn from(_: std::io::Error) -> Self {
-        // 只寫入記憶體，唯一的失敗原因是緩衝區上限。
-        Self::Full
+        // 只寫入記憶體，失敗的原因是尺寸無效。
+        Self::Unsupported
     }
 }
 
 type Outcome<T> = Result<T, Refusal>;
 
-/// 文件中的圖片。編碼後的資料計入 PDF 的緩衝區上限，直到 [`Store::finish`]。
+/// 文件中的圖片。合計大小以 [`MAX_TOTAL`] 為限，不占用處理頁面的緩衝區。
 #[derive(Default)]
 pub(crate) struct Store {
-    items: Vec<(PictureFormat, Buffer)>,
+    items: Vec<Picture>,
     known: HashMap<u64, Vec<usize>>,
     total: usize,
+    /// 繪製時略過的內容數。
+    skipped: usize,
 }
 
 impl Store {
-    fn add(&mut self, format: PictureFormat, data: Buffer) -> Outcome<usize> {
+    fn add(&mut self, format: PictureFormat, mut data: Vec<u8>) -> Outcome<usize> {
         let mut hasher = DefaultHasher::new();
         data.hash(&mut hasher);
         let same = self.known.entry(hasher.finish()).or_default();
-        if let Some(&index) = same.iter().find(|&&index| *self.items[index].1 == *data) {
+        if let Some(&index) = same.iter().find(|&&index| self.items[index].data == data) {
             return Ok(index);
         }
         let total = self.total.saturating_add(data.len());
         if total > MAX_TOTAL {
             return Err(Refusal::Full);
         }
+        data.shrink_to_fit();
         self.total = total;
         let index = self.items.len();
         same.push(index);
-        self.items.push((format, data));
+        self.items.push(Picture { format, data });
         Ok(index)
     }
 
+    /// 取出上次之後略過的內容數。
+    pub(crate) fn take_skipped(&mut self) -> usize {
+        std::mem::take(&mut self.skipped)
+    }
+
     pub(crate) fn finish(self) -> Vec<Picture> {
-        let convert = |(format, data): (PictureFormat, Buffer)| Picture {
-            format,
-            data: data.into_vec(),
-        };
-        self.items.into_iter().map(convert).collect()
+        self.items
     }
 }
 
@@ -124,10 +127,12 @@ impl Edges {
         self.emit()
     }
 
-    fn finish(mut self, output: &mut Buffer) -> std::io::Result<()> {
+    fn finish(mut self) -> std::io::Result<Vec<u8>> {
         self.advance();
         self.emit()?;
-        self.encoder.finish(output)
+        let mut output = Vec::new();
+        self.encoder.finish(&mut output)?;
+        Ok(output)
     }
 
     fn advance(&mut self) {
@@ -242,6 +247,7 @@ impl Source<'_, '_> {
             }
         }
         let (image, bounds) = self.draw(region.bounds, &skip)?;
+        store.skipped += image.skipped();
         let [width, height] = image.size();
         let whole = [0, 0, width, height];
         let parts = match region.placement {
@@ -273,6 +279,7 @@ impl Source<'_, '_> {
     /// 將整頁內容畫成一張圖片。
     pub(crate) fn page(&self, bounds: Rect, store: &mut Store) -> Outcome<(usize, Rect)> {
         let (image, bounds) = self.draw(bounds, &[])?;
+        store.skipped += image.skipped();
         let [width, height] = image.size();
         let index = self.encode(&image, [0, 0, width, height], store)?;
         Ok((index, bounds))
@@ -303,9 +310,7 @@ impl Source<'_, '_> {
                 encoder.row(row).map_err(|_| engine::Error::Render)
             })
             .map_err(Refusal::from)?;
-        let mut data = self.pdf.buffer();
-        encoder.finish(&mut data)?;
-        store.add(PictureFormat::Png, data)
+        store.add(PictureFormat::Png, encoder.finish()?)
     }
 
     /// 直接取用點陣圖的像素。傾斜放置時為 `None`，改由區域繪製。
@@ -323,11 +328,7 @@ impl Source<'_, '_> {
         let whole = crop == [0, 0, view.size[0], view.size[1]];
         if whole && view.upright && placement.alpha >= 1. {
             if let Some(parts) = asset.jpeg_data(self.input).and_then(plain_jpeg) {
-                let mut data = self.pdf.buffer();
-                for part in parts {
-                    data.write_all(part)?;
-                }
-                let index = store.add(PictureFormat::Jpeg, data)?;
+                let index = store.add(PictureFormat::Jpeg, parts.concat())?;
                 return Ok(Some((index, view.bounds)));
             }
         }
@@ -353,9 +354,7 @@ impl Source<'_, '_> {
                 return Err(Refusal::Cancelled);
             }
         }
-        let mut data = self.pdf.buffer();
-        encoder.finish(&mut data)?;
-        let index = store.add(PictureFormat::Png, data)?;
+        let index = store.add(PictureFormat::Png, encoder.finish()?)?;
         Ok(Some((index, view.area(crop))))
     }
 }

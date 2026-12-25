@@ -324,8 +324,11 @@ fn oversized_pages_are_exported_at_the_highest_possible_dpi() {
 fn failing_pages_do_not_stop_the_others() {
     let folder = Folder::new("partial");
     let cancel = AtomicBool::new(false);
-    // 第 2 頁使用不存在的運算子。
-    let pdf = document(&[SHAPES, "0 0 1 1 re sh", SHAPES], &[]);
+    // 第 2 頁使用未嵌入的字型，啟用已安裝字型後才可能完整。
+    let font = "/Subtype /Form /BBox [0 0 40 24] /Resources << /Font << /F << /Type /Font \
+                /Subtype /Type1 /BaseFont /Helvetica >> >> >>";
+    let form = stream(font, b"BT /F 9 Tf (A) Tj ET");
+    let pdf = document(&[SHAPES, "/X Do", SHAPES], &[form]);
     let stem = OsStr::new("報表 2026 年");
     let mut seen = Vec::new();
     let mut run = || {
@@ -449,10 +452,8 @@ fn page_errors_carry_the_page_and_feature() {
     let feature = problem.feature.as_deref();
     assert_eq!(feature, Some("未嵌入的字型 Helvetica"));
     assert!(problem.try_installed_fonts);
-    let Err(Error::Damaged(problem)) = &reports[2].result else {
-        panic!("{:?}", reports[2].result);
-    };
-    assert_eq!(problem.page, Some(3));
+    // 多餘的 Q 不影響結果。
+    assert!(reports[2].result.is_ok() && reports[2].warnings.is_empty());
     let broken = export(b"%PDF-1.7", &folder.0, stem, &options, &cancel, |_, _| {});
     assert!(matches!(broken, Err(Error::Damaged(_))));
 }
@@ -481,10 +482,12 @@ fn cmyk_jpegs_keep_their_direction() {
                 assert!(a.abs_diff(w) <= 3, "{color:?} {sampling:?} {actual:?}");
             }
         }
-        // 通道數與色彩空間不符時拒絕。
+        // 通道數與色彩空間不符時留下空白並警告。
         let pdf = document(&["/X Do"], &[photo([32, 32], "DeviceRGB", &jpeg)]);
         let cancel = AtomicBool::new(false);
         let mut pdf = PdfDocument::open(&pdf, Limits::default(), &cancel).expect("PDF");
-        assert!(pdf.read_scene(0).is_err());
+        let warnings = pdf.read_scene(0).expect("頁面").warnings;
+        let causes: Vec<_> = warnings.iter().map(|warning| warning.cause).collect();
+        assert_eq!(causes, [WarningCause::BlankImage]);
     }
 }

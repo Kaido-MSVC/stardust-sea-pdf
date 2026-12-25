@@ -25,8 +25,7 @@ pub struct PageReport {
     pub number: usize,
     /// 寫出的圖片，或沒有寫出的原因。
     pub result: Result<Written>,
-    /// 沒有畫出或可能與預期不同的註解與表單欄位，以及 [`export`] 因頁面太大而降低的解析度。
-    /// 頁面無法解析時為空。
+    /// 檔案的瑕疵、沒有畫出或可能與預期不同的內容，以及 [`export`] 因頁面太大而降低的解析度。
     ///
     /// 整份文件的警告列在第一頁，以 [`WarningCause::is_document_wide`] 分辨，
     /// 例如檔案經過重建，或權限設定禁止複製內容。
@@ -119,6 +118,9 @@ fn save_png(image: Image, target: &Path, cancel: &AtomicBool) -> io::Result<()> 
 ///
 /// 長邊超過 4,096 像素的頁面改用可輸出的最大 DPI，並列在該頁的警告。
 ///
+/// 內容的小瑕疵只影響該處，並列於 [`PageReport::warnings`]。其他頁面可以讀取時，
+/// 無法讀取的頁面輸出為空白並附上警告。
+///
 /// 單頁失敗不影響其他頁面，原因記在該頁的 [`PageReport::result`]。既有檔案不會被覆寫。
 ///
 /// 每處理完一頁呼叫一次 `on_page`，可用於更新進度。`cancel` 可由其他執行緒設定。
@@ -181,10 +183,22 @@ fn each(
     let mut reports = Vec::new();
     reports
         .try_reserve_exact(total)
-        .map_err(|_| Error::limit("無法配置頁面空間"))?;
+        .map_err(|_| Error::limit("記憶體不足，無法處理這麼多頁"))?;
+    // 是否有頁面可以讀取。所有頁面都無法讀取時回報錯誤，不輸出整份空白。
+    let mut readable = None;
     for number in 1..=total {
         let start = Instant::now();
-        let page = read(&mut pdf, number - 1, options.dpi);
+        let mut page = read(&mut pdf, number - 1, options.dpi);
+        match &page {
+            Err(Failure::Scene(error)) if error.code.is_recoverable() => {
+                let mut rest = number..total;
+                if *readable.get_or_insert_with(|| rest.any(|index| pdf.read_scene(index).is_ok()))
+                {
+                    page = Page::blank(&pdf, number - 1, options.dpi);
+                }
+            }
+            page => readable = readable.or_else(|| page.is_ok().then_some(true)),
+        }
         let parse_time = start.elapsed();
         let mut warnings = std::mem::take(&mut document);
         let (drawn, substitutions) = page.as_ref().map_or_else(
@@ -195,6 +209,11 @@ fn each(
         let start = Instant::now();
         let image = page.and_then(|page| page.render(cancel));
         let render_time = start.elapsed();
+        if let Ok(image) = &image {
+            let known: Vec<_> = warnings.iter().map(|warning| warning.cause).collect();
+            let found = image.warnings().into_iter();
+            warnings.extend(found.filter(|warning| !known.contains(&warning.cause)));
+        }
         let start = Instant::now();
         let result = image
             .map_err(|failure: Failure| Error::render(&failure, number))
