@@ -54,14 +54,11 @@ fn graphics_state_accepts_names_and_indirect_numbers() {
         &[&objects[..], &[object("1")]].concat(),
     );
     assert_eq!(page[0], [0, 0, 0, 64]);
-    for (state, code) in [
-        ("/Nome /R7", Error::Unsupported),
-        ("/ca /R7", Error::Malformed),
-        ("/D [10 0 R 0]", Error::Malformed),
-        ("/D [[[1]] 0]", Error::Malformed),
-    ] {
-        let extra = format!("/ExtGState << /S << {state} >> >>");
-        assert_eq!(texts("/S gs", &extra, &objects), Err(code), "{state}");
+    // 無效的項目只略過該項。
+    for state in ["/Nome /R7", "/ca /R7", "/D [10 0 R 0]", "/D [[[1]] 0]"] {
+        let extra = format!("/ExtGState << /S << {state} /LW 2 >> >>");
+        let warning = warned(&resourced("/S gs", 16., &extra, &objects));
+        assert!(warning.contains("圖形狀態"), "{state}：{warning}");
     }
 }
 
@@ -113,9 +110,14 @@ fn simple_font_fields_may_be_indirect() {
     let [a, b] = [known("A", 4.), known("B", 2.)];
     let expected = vec![a.clone(), b.clone(), a, b];
     assert_eq!(read("[500 15 0 R]", encoding), Ok(expected));
-    // 字寬個數不符、指向字典或自我參照仍須拒絕。
-    for widths in ["[500]", "[500 16 0 R]", "[500 [250]]", "14 0 R"] {
-        assert_eq!(read(widths, encoding), Err(Error::Malformed), "{widths}");
+    // 字寬個數不足時，已有的仍可使用。
+    let [a, b] = [known("A", 4.), known("B", 0.)];
+    let expected = vec![a.clone(), b.clone(), a, b];
+    assert_eq!(read("[500]", encoding), Ok(expected));
+    // 指向字典或自我參照的字寬無法使用，文字仍須保留。
+    for widths in ["[500 16 0 R]", "[500 [250]]", "14 0 R"] {
+        let found = read(widths, encoding).expect("頁面");
+        assert_eq!(found.len(), 4, "{widths}");
     }
 }
 
@@ -168,5 +170,9 @@ fn unpaired_surrogates_only_drop_their_own_mapping() {
     assert_eq!(read("<01> <D800>"), Ok(vec![x.clone(), b.clone()]));
     assert_eq!(read("<01> <0041DC00>"), Ok(vec![x.clone(), b]));
     assert_eq!(read("<DF> <D800>"), Ok(vec![x, mapped("Y", 2.)]));
-    assert_eq!(read("<DF> <D8>"), Err(Error::Malformed));
+    // 對照表損壞時，保留損壞處之前的對照。
+    assert_eq!(
+        read("<DF> <D8>"),
+        Ok(vec![mapped("X", 4.), mapped("Y", 2.)])
+    );
 }

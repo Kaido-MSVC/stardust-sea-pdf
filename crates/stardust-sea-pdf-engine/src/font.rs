@@ -151,6 +151,11 @@ pub(crate) fn lookup<T>(
     }
 }
 
+/// 字型的附屬資料損壞時改用預設值，其餘資料仍可使用。取消與資源上限照常往外傳。
+fn salvaged<T>(result: Result<T>, default: impl FnOnce() -> T) -> Result<T> {
+    crate::tolerate(result).map(|value| value.unwrap_or_else(default))
+}
+
 /// 名稱欄位，可為間接參照。
 pub(crate) fn name(
     resolver: &mut Resolver<'_>,
@@ -273,6 +278,7 @@ impl Font {
         Ok(())
     }
 
+    #[expect(clippy::too_many_lines, reason = "依序讀取字型字典的各個項目")]
     fn from_dict(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Self> {
         let subtype = name(resolver, dict, b"Subtype")?.ok_or(Error::Malformed)?;
         let subtype = subtype.as_slice();
@@ -284,18 +290,20 @@ impl Font {
         let name = match (name(resolver, dict, b"BaseFont")?, subtype) {
             (Some(name), _) => name,
             (None, b"Type3") => b"Type3".to_vec(),
-            (None, _) => return Err(Error::Malformed),
+            (None, _) => b"Unnamed".to_vec(),
         };
         let unicode = match field(dict, b"ToUnicode") {
-            Some(Value::Ref(id)) => load_cmap(resolver, *id, &mut Vec::new())?,
-            Some(_) => return Err(Error::Malformed),
-            None => Cmap::default(),
+            Some(Value::Ref(id)) => {
+                salvaged(load_cmap(resolver, *id, &mut Vec::new()), Cmap::default)?
+            }
+            _ => Cmap::default(),
         };
         let vertical = composite && is_vertical(resolver, dict)?;
         let (base, differences) = if composite {
             (None, HashMap::new())
         } else {
-            encoding(resolver, field(dict, b"Encoding"))?
+            let encoding = encoding(resolver, field(dict, b"Encoding"));
+            salvaged(encoding, || (None, HashMap::new()))?
         };
         let (mut metrics, embedded, has_program) = if composite {
             with_value(
@@ -309,7 +317,7 @@ impl Font {
                         let dict = value.dict()?;
                         Ok((
                             metrics(resolver, dict, Some(vertical))?,
-                            embedded::Embedded::load(resolver, dict)?,
+                            salvaged(embedded::Embedded::load(resolver, dict), || None)?,
                             has_program(resolver, dict)?,
                         ))
                     })
@@ -318,7 +326,7 @@ impl Font {
         } else {
             (
                 metrics(resolver, dict, None)?,
-                embedded::Embedded::load(resolver, dict)?,
+                salvaged(embedded::Embedded::load(resolver, dict), || None)?,
                 has_program(resolver, dict)?,
             )
         };
@@ -719,22 +727,13 @@ fn metrics(
             result.vertical = Some(VerticalMetrics { widths, default });
         }
     } else if field(dict, b"Widths").is_some() {
-        let first = lookup(resolver, dict, b"FirstChar", unsigned)?;
-        let last = lookup(resolver, dict, b"LastChar", unsigned)?;
+        // `LastChar` 與陣列長度不符時以陣列為準，超出一個位元組的部分用不到。
+        let first = lookup(resolver, dict, b"FirstChar", unsigned)?.unwrap_or(0);
         lookup(resolver, dict, b"Widths", |value| {
-            let (first, last) = first.zip(last).ok_or(Error::Malformed)?;
-            if last > 255
-                || last
-                    .checked_sub(first)
-                    .and_then(|delta| delta.checked_add(1))
-                    != u32::try_from(value.array()?.len()).ok()
-            {
-                return Err(Error::Malformed);
-            }
-            push(
-                &mut result.widths,
-                Width::Run(first, width_values(value.array()?)?),
-            )
+            let values = value.array()?;
+            let used = usize::try_from(256_u32.saturating_sub(first)).map_err(|_| Error::Limit)?;
+            let widths = width_values(&values[..values.len().min(used)])?;
+            push(&mut result.widths, Width::Run(first, widths))
         })?;
     }
     Ok(result)
@@ -937,7 +936,9 @@ fn load_cmap(
     .map_err(|error| match error {
         Error::Unsupported => resolver.unsupported("CMap 的 usecmap 運算子"),
         error => error,
-    })?;
+    })
+    // 損壞處之前的對照仍可使用。
+    .or_else(|error| salvaged(Err(error), || ()))?;
     Ok(result)
 }
 

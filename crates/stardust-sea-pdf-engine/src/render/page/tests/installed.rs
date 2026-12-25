@@ -152,6 +152,10 @@ fn page(font: &str, text: &str, objects: &[Vec<u8>]) -> Vec<u8> {
 
 struct Seen {
     result: std::result::Result<bool, Failure>,
+    /// 沒有字形而未畫出的字數。
+    blanks: usize,
+    /// 缺少字形的字型。
+    missing: Vec<String>,
     substitutions: Vec<(String, String)>,
     advances: Vec<f64>,
 }
@@ -164,7 +168,9 @@ fn seen(pdf: &[u8], fonts: Option<Arc<InstalledFonts>>) -> Seen {
         doc.use_installed_fonts(fonts);
     }
     let mut advances = Vec::new();
+    let (mut blanks, mut missing) = (0, Vec::new());
     if let Ok(scene) = doc.read_scene(0) {
+        missing.clone_from(&scene.missing);
         advances.extend(scene.events.iter().filter_map(|event| match event {
             crate::content::Event::Text(Text { cluster, .. }) => Some(cluster.advance_pt),
             _ => None,
@@ -175,6 +181,8 @@ fn seen(pdf: &[u8], fonts: Option<Arc<InstalledFonts>>) -> Seen {
         Err(error) => {
             return Seen {
                 result: Err(error),
+                blanks,
+                missing,
                 substitutions: Vec::new(),
                 advances,
             };
@@ -190,6 +198,7 @@ fn seen(pdf: &[u8], fonts: Option<Arc<InstalledFonts>>) -> Seen {
         )
         .collect();
     let result = page.render(&cancel).map(|image| {
+        blanks = image.skipped();
         let mut ink = false;
         for y in 0..image.size()[1] {
             ink |= image
@@ -201,6 +210,8 @@ fn seen(pdf: &[u8], fonts: Option<Arc<InstalledFonts>>) -> Seen {
     });
     Seen {
         result,
+        blanks,
+        missing,
         substitutions,
         advances,
     }
@@ -230,18 +241,17 @@ fn only_exact_names_and_the_fixed_aliases_match() {
     let used = |name: &str| {
         let seen = seen(&page(&simple(name), "(AB)", &[]), Some(Arc::clone(&fonts)));
         match seen.result {
-            Ok(ink) => {
-                assert!(ink, "{name}");
-                assert_eq!(seen.substitutions.len(), 1);
+            Ok(true) => {
+                assert_eq!((seen.substitutions.len(), seen.blanks), (1, 0), "{name}");
                 Some(seen.substitutions[0].1.clone())
             }
-            Err(error) => {
-                assert!(
-                    error.to_string().contains("未嵌入也未安裝的字型"),
-                    "{error}"
-                );
+            // 找不到時略過這些字，並可得知字型名稱。
+            Ok(false) => {
+                assert_eq!(seen.blanks, 2, "{name}");
+                assert!(seen.missing[0].contains("未嵌入也未安裝的字型"), "{name}");
                 None
             }
+            Err(error) => panic!("{name}：{error}"),
         }
     };
     for (name, expected) in [
@@ -274,10 +284,10 @@ fn substitution_is_off_by_default_and_the_error_names_the_option() {
     let error = seen(&pdf, None).result.expect_err("預設不替代").to_string();
     assert!(error.contains("未嵌入的字型 SomeSans"), "{error}");
     assert!(error.contains("--system-fonts"), "{error}");
-    // 啟用後仍找不到時不再提示選項。
+    // 啟用後仍找不到時略過該字，不影響其他內容。
     let folder = Folder::new();
-    let error = seen(&pdf, Some(folder.fonts())).result.expect_err("找不到");
-    assert!(!error.to_string().contains("--system-fonts"), "{error}");
+    let seen = seen(&pdf, Some(folder.fonts()));
+    assert_eq!((seen.result.ok(), seen.blanks), (Some(false), 1));
 }
 
 #[test]
@@ -323,7 +333,7 @@ fn advances_come_from_the_pdf_or_the_standard_metrics() {
     // 其他字型沒有字寬時不猜測。
     let unknown = "/Subtype /TrueType /BaseFont /Arial /Encoding /WinAnsiEncoding";
     let seen = seen(&page(unknown, "(A)", &[]), Some(fonts));
-    assert!(seen.result.is_err());
+    assert_eq!((seen.result.ok(), seen.blanks), (Some(false), 1));
 }
 
 #[test]
@@ -351,8 +361,9 @@ fn dingbats_cover_only_the_listed_form_symbols() {
     assert_eq!(found.advances[..2], [755. / 125., 846. / 125.]);
     let named = format!("{font} /Encoding << /Differences [1 /a20] >>");
     assert_eq!(run(&named, "(\\001)").result.ok(), Some(true));
-    let error = run(font, "(4\\101)").result.expect_err("未列出的符號");
-    assert!(error.to_string().contains("缺少部分字形"), "{error}");
+    let partly = run(font, "(4\\101)");
+    assert_eq!((partly.result.ok(), partly.blanks), (Some(true), 1));
+    assert!(partly.missing[0].contains("缺少部分字形"));
     // 符號字型以字碼查詢，字寬取自規格。
     let symbol = run("/Subtype /Type1 /BaseFont /Symbol", "(a)");
     assert_eq!(symbol.result.ok(), Some(true));
@@ -376,25 +387,23 @@ fn composite_fonts_need_a_unicode_mapping() {
     );
     let run = |entries: &str| {
         let pdf = page(&composite(entries), "<0007>", std::slice::from_ref(&map));
-        seen(&pdf, Some(folder.fonts())).result
+        let seen = seen(&pdf, Some(folder.fonts()));
+        (seen.result.ok(), seen.missing.concat())
     };
     assert_eq!(
-        run("/Encoding /Identity-H /ToUnicode 9 0 R").ok(),
-        Some(true)
+        run("/Encoding /Identity-H /ToUnicode 9 0 R"),
+        (Some(true), String::new())
     );
-    let error = run("/Encoding /Identity-H").expect_err("只有 CID");
-    assert!(error.to_string().contains("沒有 Unicode 對照"), "{error}");
-    assert!(run("/Encoding /Identity-V /ToUnicode 9 0 R").is_err());
+    let (ink, missing) = run("/Encoding /Identity-H");
+    assert!(ink == Some(false) && missing.contains("沒有 Unicode 對照"));
+    assert_eq!(run("/Encoding /Identity-V /ToUnicode 9 0 R").0, Some(false));
     let embedded = format!(
         "{} /FontDescriptor << /FontFile3 9 0 R >>",
         simple("DFKai-SB")
     );
-    let error = seen(&page(&embedded, "(A)", &[map]), Some(folder.fonts()));
-    let error = error.result.expect_err("格式未支援的內嵌字型");
-    assert!(
-        error.to_string().contains("缺少字形的字型 DFKai-SB"),
-        "{error}"
-    );
+    let seen = seen(&page(&embedded, "(A)", &[map]), Some(folder.fonts()));
+    assert_eq!((seen.result.ok(), seen.blanks), (Some(false), 1));
+    assert!(seen.missing[0].contains("缺少字形的字型 DFKai-SB"));
 }
 
 #[test]
@@ -417,7 +426,8 @@ fn collections_and_variable_fonts_are_indexed_by_face() {
     let fonts = folder.fonts();
     let used = |name: &str| {
         let seen = seen(&page(&simple(name), "(A)", &[]), Some(Arc::clone(&fonts)));
-        seen.result.ok().map(|_| seen.substitutions[0].1.clone())
+        assert!(seen.result.is_ok(), "{name}");
+        seen.substitutions.first().map(|used| used.1.clone())
     };
     assert_eq!(used("First").as_deref(), Some("First"));
     assert_eq!(used("Second").as_deref(), Some("Second"));
@@ -446,7 +456,7 @@ fn hostile_font_files_never_panic() {
         collection,
         vec![0xff; 4096],
     ] {
-        assert!(run(bytes).is_err());
+        assert_eq!(run(bytes).ok(), Some(false));
     }
     for length in (0..valid.len()).step_by(37) {
         let _ = run(valid[..length].to_vec());
@@ -462,8 +472,10 @@ fn hostile_font_files_never_panic() {
     // 字型內容無效時指出是哪個字型。
     let mut tables = face(&[(6, "Evil")], 0, cmap_table(1, &[0x41, 0x42]));
     tables.retain(|(tag, _)| tag != b"glyf");
-    let error = run(sfnt(0, &tables)).expect_err("沒有輪廓").to_string();
-    assert!(error.contains("Evil"), "{error}");
+    let folder = Folder::with(&[("evil.ttf", sfnt(0, &tables))]);
+    let seen = seen(&pdf, Some(folder.fonts()));
+    assert_eq!((seen.result.ok(), seen.blanks), (Some(false), 2));
+    assert!(seen.missing[0].contains("Evil"), "{:?}", seen.missing);
 }
 
 /// 相同檔案在同一份文件只讀入一次，並計入文件池。

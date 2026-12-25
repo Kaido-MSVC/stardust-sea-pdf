@@ -197,7 +197,7 @@ impl Embedded {
         cancelled(cancel)?;
         let mut pen = Pen::new(pool, cancel);
         let info = match &self.program {
-            Program::Cff(data) => cff_outline(data, None, key, &mut pen)?,
+            Program::Cff(data) => cff_outline(data, None, self.glyph_index(key)?, key, &mut pen)?,
             Program::Sfnt(data) => self.sfnt_outline(data, key, &mut pen, pool, cancel)?,
             Program::Type1(font) => type1_outline(font, key, &mut pen)?,
             Program::Installed(font) => {
@@ -223,6 +223,20 @@ impl Embedded {
         }))
     }
 
+    /// 不使用字型程式的字元集時，CID 對應的字形索引。簡單字型為 `None`。
+    fn glyph_index(&self, key: GlyphKey<'_>) -> Result<Option<GlyphId>> {
+        let Some(cid) = key.cid else {
+            return Ok(None);
+        };
+        let raw = u16::try_from(cid).map_err(|_| Error::Malformed)?;
+        let index = usize::from(raw) * 2;
+        let mapped = self.cid_map.as_ref().map_or(raw, |map| {
+            map.get(index..index + 2)
+                .map_or(0, |bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+        });
+        Ok(Some(GlyphId::new(u32::from(mapped))))
+    }
+
     fn sfnt_outline(
         &self,
         data: &[u8],
@@ -234,7 +248,8 @@ impl Embedded {
         let font = FontRef::new(data).map_err(|_| Error::Malformed)?;
         let upem = units_per_em(&font)?;
         if let Some(data) = font.data_for_tag(Tag::new(b"CFF ")) {
-            let mut info = cff_outline(data.as_bytes(), Some(i32::from(upem)), key, pen)?;
+            let index = self.glyph_index(key)?;
+            let mut info = cff_outline(data.as_bytes(), Some(i32::from(upem)), index, key, pen)?;
             if let Some((gid, _, advance)) = &mut info {
                 *advance = font
                     .glyph_metrics(Size::unscaled(), LocationRef::default())
@@ -244,14 +259,8 @@ impl Embedded {
             }
             return Ok(info);
         }
-        let gid = if let Some(cid) = key.cid {
-            let raw = u16::try_from(cid).map_err(|_| Error::Malformed)?;
-            let index = usize::from(raw) * 2;
-            let mapped = self.cid_map.as_ref().map_or(raw, |map| {
-                map.get(index..index + 2)
-                    .map_or(0, |bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
-            });
-            Some(GlyphId::new(u32::from(mapped)))
+        let gid = if let Some(index) = self.glyph_index(key)? {
+            Some(index)
         } else if self.builtin_truetype_encoding {
             builtin_glyph_id(&font, key.code, cancel)?
         } else {
@@ -498,17 +507,18 @@ fn named_glyph(font: &CffFontRef<'_>, name: &[u8], cancel: &AtomicBool) -> Resul
     Ok(None)
 }
 
+/// `index` 是 CID 直接對應的字形索引，用於宣告為 CID 字型、內容卻不是的字型程式。
 fn cff_outline(
     bytes: &[u8],
     upem: Option<i32>,
+    index: Option<GlyphId>,
     key: GlyphKey<'_>,
     pen: &mut Pen<'_>,
 ) -> Result<Option<OutlineInfo>> {
     let font = CffFontRef::new_cff(bytes, 0, upem).map_err(|_| Error::Malformed)?;
-    let gid = if let Some(cid) = key.cid {
-        if !font.is_cid() {
-            return Err(Error::Malformed);
-        }
+    let gid = if let Some(index) = index.filter(|_| !font.is_cid()) {
+        index
+    } else if let Some(cid) = key.cid {
         font.charset()
             .ok_or(Error::Malformed)?
             .glyph_id(Sid::new(u16::try_from(cid).map_err(|_| Error::Malformed)?))
@@ -974,7 +984,7 @@ mod tests {
         let pool = BufferPool::new(1 << 20);
         for (cid, gid, x) in [(42, 1, 0.), (43, 2, 25.)] {
             let mut pen = Pen::new(&pool, &cancel);
-            let (actual, _, advance) = cff_outline(bytes, None, by_cid(cid), &mut pen)
+            let (actual, _, advance) = cff_outline(bytes, None, None, by_cid(cid), &mut pen)
                 .expect("有效的多 FD 字型")
                 .expect("有 CID 輪廓");
             pen.check().expect("輪廓在預算內");
@@ -995,13 +1005,13 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let pool = BufferPool::new(1);
         let mut pen = Pen::new(&pool, &cancel);
-        cff_outline(bytes, None, by_cid(42), &mut pen).expect("有效的 CID 字型");
+        cff_outline(bytes, None, None, by_cid(42), &mut pen).expect("有效的 CID 字型");
         assert_eq!(pen.check(), Err(Error::Limit));
         assert_eq!(pool.usage().live, 0);
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut pen = Pen::new(&pool, &cancel);
         assert_eq!(
-            cff_outline(bytes, None, by_cid(42), &mut pen),
+            cff_outline(bytes, None, None, by_cid(42), &mut pen),
             Err(Error::Cancelled)
         );
     }
