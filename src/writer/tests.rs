@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 use crate::convert::{Options, Prepared, WarningCause, prepare};
 use crate::output::{write_docx, write_odt};
-use crate::testing::{assemble, parts, stream};
+use crate::testing::{assemble, parts, pixels, stream};
 
 /// 英文字型、以 `ToUnicode` 對照中文的字型，以及沒有對照的字型。
 const FONTS: &str = "/Font << /F 4 0 R /B 5 0 R /C 6 0 R /U 7 0 R >>";
@@ -237,6 +237,104 @@ fn pictures_keep_rotation_and_alpha_and_are_stored_once() {
             .open()
             .contains("svg:width=\"100.00pt\" svg:height=\"50.00pt\"")
     );
+}
+
+/// 色彩空間、位元數、高度、資料、遮罩、解碼後的 RGB、PNG 的位元數與色彩類型。
+type Picture = (
+    &'static str,
+    u8,
+    usize,
+    Vec<u8>,
+    Option<u8>,
+    Vec<u8>,
+    [u8; 2],
+);
+
+/// 轉換寬 10 像素的圖片，核對像素與 PNG 的格式。
+fn check_picture((space, bits, height, data, alpha, expected, format): Picture) {
+    let mask = alpha.map_or("", |_| "/SMask 11 0 R");
+    let size = format!("/Type /XObject /Subtype /Image /Width 10 /Height {height}");
+    let image = stream(
+        &format!("{size} /BitsPerComponent {bits} /ColorSpace {space} {mask}"),
+        &data,
+    );
+    let mask = stream(
+        &format!("{size} /BitsPerComponent 8 /ColorSpace /DeviceGray"),
+        &vec![alpha.unwrap_or(0); 10 * height],
+    );
+    // 第二次使用左右相反，必須重新排列像素。
+    let content = "q 100 0 0 60 40 500 cm /I Do Q q -100 0 0 60 340 400 cm /I Do Q";
+    let resources = "/XObject << /I 10 0 R >>";
+    let output = convert(&document(&[(content, resources, "")], vec![image, mask]));
+    let expected: Vec<[u8; 4]> = expected
+        .chunks_exact(3)
+        .map(|rgb| [rgb[0], rgb[1], rgb[2], alpha.unwrap_or(255)])
+        .collect();
+    let mirrored: Vec<[u8; 4]> = expected
+        .chunks(10)
+        .flat_map(|row| row.iter().rev().copied())
+        .collect();
+    for pictures in output.pictures() {
+        assert_eq!(pictures.len(), 2);
+        let found: Vec<_> = pictures.iter().map(|png| pixels(png).1).collect();
+        assert!(
+            found.contains(&expected) && found.contains(&mirrored),
+            "{format:?}"
+        );
+        for png in pictures {
+            assert_eq!([png[24], png[25]], format, "{space} {bits}");
+        }
+    }
+}
+
+/// 圖片以最小的無損格式寫出，像素不變。
+#[test]
+fn pictures_use_the_smallest_exact_format() {
+    // 每列 10 像素，不是整數個位元組。
+    let gray = |value: fn(usize) -> usize| -> Vec<u8> {
+        (0..30)
+            .map(|at| u8::try_from(value(at) % 256).expect("位元組"))
+            .collect()
+    };
+    let tinted = |count: usize, total: usize| -> Vec<u8> {
+        let color = |at: usize| [at % count % 251, at % count / 251 + 7, 90];
+        let all = (0..total).flat_map(color);
+        all.map(|value| u8::try_from(value).expect("位元組"))
+            .collect()
+    };
+    let spread = |data: &[u8]| -> Vec<u8> { data.iter().flat_map(|&v| [v, v, v]).collect() };
+    let shades = gray(|at| at * 8);
+    let binary = gray(|at| at / 3 % 2 * 255);
+    let bits: Vec<u8> = binary
+        .chunks(10)
+        .flat_map(|row| row.chunks(8))
+        .map(|group| {
+            let bits = group.iter().zip((0..8).rev());
+            bits.fold(0, |byte, (value, bit)| byte | (value & 1) << bit)
+        })
+        .collect();
+    let gray = "/DeviceGray";
+    let twice = [&binary, &shades].map(|data| spread(data));
+    check_picture((gray, 1, 3, bits, None, twice[0].clone(), [1, 0]));
+    for (alpha, format) in [(None, [1, 0]), (Some(128), [8, 6])] {
+        check_picture((gray, 8, 3, binary.clone(), alpha, twice[0].clone(), format));
+    }
+    check_picture((gray, 8, 3, shades, None, twice[1].clone(), [8, 0]));
+    let colors = [
+        (2, 3, None, [1, 3]),
+        (4, 3, None, [2, 3]),
+        (5, 3, Some(255), [4, 3]),
+        (17, 3, None, [8, 3]),
+        (256, 30, None, [8, 3]),
+        (257, 30, None, [8, 2]),
+    ];
+    let colors = colors
+        .map(|(count, height, alpha, format)| (height, tinted(count, height * 10), alpha, format));
+    for (height, data, alpha, format) in colors {
+        check_picture(("/DeviceRGB", 8, height, data.clone(), alpha, data, format));
+    }
+    let [_, shades] = twice;
+    check_picture(("/DeviceRGB", 8, 3, shades.clone(), None, shades, [8, 0]));
 }
 
 /// 以座標畫出框線。

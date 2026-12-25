@@ -1,7 +1,7 @@
 //! 把點陣圖與頁面區域編碼成文件可用的圖片，相同內容只保留一份。
 
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::Ordering;
 
@@ -13,7 +13,7 @@ use stardust_sea_pdf_engine::image::Placement;
 
 use crate::layout::figures::Region;
 use crate::model::{Picture, PictureFormat, Placement as Position, Rect};
-use crate::png::Encoder;
+use crate::png::{Encoder, Format};
 
 /// 一份文件內所有圖片檔的合計上限。
 const MAX_TOTAL: usize = 512 << 20;
@@ -112,7 +112,7 @@ struct Edges {
 impl Edges {
     fn new(size: [usize; 2]) -> std::io::Result<Self> {
         Ok(Self {
-            encoder: Encoder::compact(size)?,
+            encoder: Encoder::compact(size, Format::Rgba)?,
             rows: Default::default(),
             inked: [false; 3],
             near: Vec::new(),
@@ -176,6 +176,175 @@ impl Edges {
             left = self.near[x];
         }
         self.encoder.row(&self.output)
+    }
+}
+
+/// 逐一取出 RGBA 像素。
+fn quads(row: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
+    row.chunks_exact(4)
+        .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
+}
+
+/// 不透明的圖片，以最小的無損格式寫出。
+struct Plain {
+    encoder: Encoder,
+    format: Format,
+    /// 調色盤的顏色與索引。
+    indices: HashMap<[u8; 3], u8>,
+    pixels: Vec<[u8; 4]>,
+    output: Vec<u8>,
+}
+
+impl Plain {
+    fn new(size: [usize; 2], format: Format) -> std::io::Result<Self> {
+        let indices = match &format {
+            Format::Indexed(colors) => colors.iter().copied().zip(0..=u8::MAX).collect(),
+            _ => HashMap::new(),
+        };
+        Ok(Self {
+            encoder: Encoder::compact(size, format.clone())?,
+            format,
+            indices,
+            pixels: Vec::new(),
+            output: Vec::new(),
+        })
+    }
+
+    /// 加入一列 RGBA 像素。
+    fn row(&mut self, row: &[u8]) -> std::io::Result<()> {
+        let output = &mut self.output;
+        output.clear();
+        self.pixels.clear();
+        self.pixels.extend(quads(row));
+        let pixels = &self.pixels;
+        match &self.format {
+            Format::Mono => output.extend(pixels.chunks(8).map(|group| {
+                let bits = group.iter().zip((0..8).rev());
+                bits.fold(0, |byte, (pixel, bit)| byte | (pixel[0] & 1) << bit)
+            })),
+            Format::Gray => output.extend(pixels.iter().map(|pixel| pixel[0])),
+            Format::Rgb => {
+                output.extend(pixels.iter().flat_map(|&[r, g, b, _]| [r, g, b]));
+            }
+            Format::Rgba => output.extend_from_slice(row),
+            Format::Indexed(_) => {
+                let depth = self.format.depth();
+                let mut last = ([0; 3], self.indices.get(&[0; 3]).copied().unwrap_or(0));
+                let mut index = |&[r, g, b, _]: &[u8; 4]| {
+                    if last.0 != [r, g, b] {
+                        last = (
+                            [r, g, b],
+                            self.indices.get(&[r, g, b]).copied().unwrap_or(0),
+                        );
+                    }
+                    last.1
+                };
+                output.extend(pixels.chunks(8 / depth).map(|group| {
+                    let shifts = (0..8).step_by(depth).rev();
+                    let bits = group.iter().zip(shifts);
+                    bits.fold(0, |byte, (pixel, shift)| byte | index(pixel) << shift)
+                }));
+            }
+        }
+        self.encoder.row(output)
+    }
+}
+
+/// 依內容選擇寫出方式。
+enum Canvas {
+    Plain(Plain),
+    Clear(Edges),
+}
+
+impl Canvas {
+    fn new(size: [usize; 2], format: Format) -> std::io::Result<Self> {
+        Ok(match format {
+            Format::Rgba => Self::Clear(Edges::new(size)?),
+            format => Self::Plain(Plain::new(size, format)?),
+        })
+    }
+
+    fn row(&mut self, row: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(plain) => plain.row(row),
+            Self::Clear(edges) => edges.row(row),
+        }
+    }
+
+    fn finish(self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Self::Plain(plain) => {
+                let mut output = Vec::new();
+                plain.encoder.finish(&mut output)?;
+                Ok(output)
+            }
+            Self::Clear(edges) => edges.finish(),
+        }
+    }
+}
+
+/// 逐列加入 RGBA 像素，找出足以保存所有像素的格式。
+struct Tones {
+    /// 有不是完全不透明的像素。
+    clear: u8,
+    /// 三個分量不同。
+    tinted: u8,
+    /// 有黑白以外的亮度。
+    middle: u8,
+}
+
+impl Tones {
+    fn new() -> Self {
+        Self {
+            clear: 0,
+            tinted: 0,
+            middle: 0,
+        }
+    }
+
+    fn row(&mut self, row: &[u8]) {
+        for [r, g, b, a] in quads(row) {
+            self.clear |= !a;
+            self.tinted |= (r ^ g) | (g ^ b);
+            // 只有 0 與 255 加一之後不超過 1。
+            self.middle |= r.wrapping_add(1) & 0xfe;
+        }
+    }
+
+    fn format(&self) -> Format {
+        match self {
+            Self { clear: 1.., .. } => Format::Rgba,
+            Self { tinted: 1.., .. } => Format::Rgb,
+            Self { middle: 1.., .. } => Format::Gray,
+            _ => Format::Mono,
+        }
+    }
+}
+
+/// 依出現順序收集顏色，超過 256 色時停止。
+#[derive(Default)]
+struct Palette {
+    colors: Vec<[u8; 3]>,
+    known: HashSet<[u8; 3]>,
+    last: Option<[u8; 3]>,
+}
+
+impl Palette {
+    /// 顏色過多時為否。
+    fn row(&mut self, row: &[u8]) -> bool {
+        for [r, g, b, _] in quads(row) {
+            let color = [r, g, b];
+            if self.last != Some(color) {
+                self.last = Some(color);
+                if self.known.insert(color) {
+                    if self.colors.len() == 256 {
+                        return false;
+                    }
+                    self.colors.push(color);
+                }
+            }
+        }
+        true
     }
 }
 
@@ -304,7 +473,23 @@ impl Source<'_, '_> {
 
     fn encode(&self, image: &Image, part: [usize; 4], store: &mut Store) -> Outcome<usize> {
         let [left, top, right, bottom] = part;
-        let mut encoder = Edges::new([right - left, bottom - top])?;
+        let opaque = (top..bottom).all(|y| {
+            let alpha = image.alpha(y).into_iter().flatten().enumerate();
+            let mut inside = alpha.filter(|(x, _)| (left..right).contains(x));
+            inside.all(|(_, alpha)| alpha == 255)
+        });
+        let mut tones = Tones::new();
+        if opaque {
+            image
+                .part(part, self.pdf.cancel_flag(), |row| {
+                    tones.row(row);
+                    Ok(())
+                })
+                .map_err(Refusal::from)?;
+        } else {
+            tones.clear = 1;
+        }
+        let mut encoder = Canvas::new([right - left, bottom - top], tones.format())?;
         image
             .part(part, self.pdf.cancel_flag(), |row| {
                 encoder.row(row).map_err(|_| engine::Error::Render)
@@ -338,22 +523,50 @@ impl Source<'_, '_> {
         }
         let pixels = asset.rgba();
         let alpha = placement.alpha.clamp(0., 1.);
-        let mut encoder = Edges::new([right - left, bottom - top])?;
-        let mut row = Vec::with_capacity((right - left) * 4);
-        for y in top..bottom {
-            row.clear();
-            for x in left..right {
-                let start = view.source(x, y, asset.width) * 4;
-                let Some(&[r, g, b, a]) = pixels.get(start..start + 4) else {
-                    return Err(Refusal::Unsupported);
+        let mut buffer = Vec::with_capacity((right - left) * 4);
+        let mut rows = |sink: &mut dyn FnMut(&[u8]) -> Outcome<bool>| {
+            for y in top..bottom {
+                if y % 64 == 0 && self.pdf.cancel_flag().load(Ordering::Relaxed) {
+                    return Err(Refusal::Cancelled);
+                }
+                let more = if view.upright && alpha >= 1. {
+                    let start = y * asset.width;
+                    let row = pixels.get((start + left) * 4..(start + right) * 4);
+                    sink(row.ok_or(Refusal::Unsupported)?)?
+                } else {
+                    buffer.clear();
+                    for x in left..right {
+                        let start = view.source(x, y, asset.width) * 4;
+                        let Some(&[r, g, b, a]) = pixels.get(start..start + 4) else {
+                            return Err(Refusal::Unsupported);
+                        };
+                        buffer.extend([r, g, b, faded(a, alpha)]);
+                    }
+                    sink(&buffer)?
                 };
-                row.extend([r, g, b, faded(a, alpha)]);
+                if !more {
+                    return Ok(false);
+                }
             }
-            encoder.row(&row)?;
-            if y % 64 == 0 && self.pdf.cancel_flag().load(Ordering::Relaxed) {
-                return Err(Refusal::Cancelled);
+            Ok(true)
+        };
+        let mut tones = Tones::new();
+        rows(&mut |row| {
+            tones.row(row);
+            Ok(tones.clear == 0)
+        })?;
+        let mut format = tones.format();
+        if format == Format::Rgb {
+            let mut palette = Palette::default();
+            if rows(&mut |row| Ok(palette.row(row)))? {
+                format = Format::Indexed(palette.colors);
             }
         }
+        let mut encoder = Canvas::new([right - left, bottom - top], format)?;
+        rows(&mut |row| {
+            encoder.row(row)?;
+            Ok(true)
+        })?;
         let index = store.add(PictureFormat::Png, encoder.finish()?)?;
         Ok(Some((index, view.area(crop))))
     }

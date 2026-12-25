@@ -1,14 +1,62 @@
-//! 直通 alpha 的 RGBA8 逐列寫成 PNG。
+//! 逐列寫成 PNG。
 
 use std::io::{self, Write};
 
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Crc};
 
+/// 像素的儲存方式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Format {
+    /// 每像素一位元的灰階，1 為白。
+    Mono,
+    Gray,
+    /// 調色盤，最多 256 色。
+    Indexed(Vec<[u8; 3]>),
+    Rgb,
+    /// 直通 alpha。
+    Rgba,
+}
+
+impl Format {
+    /// 每個樣本的位元數。
+    pub(crate) fn depth(&self) -> usize {
+        match self {
+            Self::Mono => 1,
+            Self::Indexed(colors) => match colors.len() {
+                0..=2 => 1,
+                3..=4 => 2,
+                5..=16 => 4,
+                _ => 8,
+            },
+            _ => 8,
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Self::Mono | Self::Gray | Self::Indexed(_) => 1,
+            Self::Rgb => 3,
+            Self::Rgba => 4,
+        }
+    }
+
+    /// `IHDR` 的色彩類型。
+    fn kind(&self) -> u8 {
+        match self {
+            Self::Mono | Self::Gray => 0,
+            Self::Rgb => 2,
+            Self::Indexed(_) => 3,
+            Self::Rgba => 6,
+        }
+    }
+}
+
 /// 逐列接收像素，完成後一次寫出。
 #[derive(Debug)]
 pub(crate) struct Encoder {
     size: [u32; 2],
+    format: Format,
     stride: usize,
     rows: u32,
     data: ZlibEncoder<Vec<u8>>,
@@ -23,27 +71,36 @@ impl Encoder {
     ///
     /// 寬或高為零或超出 PNG 的整數範圍。
     pub(crate) fn new(size: [usize; 2]) -> io::Result<Self> {
-        Self::with(size, Compression::fast(), false)
+        Self::with(size, Format::Rgba, Compression::fast(), false)
     }
 
-    /// 逐列選擇濾鏡，檔案較小但較慢，供嵌入文件使用。
+    /// 供嵌入文件使用，檔案較小但較慢。連續調的格式逐列選擇濾鏡。
     ///
     /// # Errors
     ///
     /// 與 [`Self::new`] 相同。
-    pub(crate) fn compact(size: [usize; 2]) -> io::Result<Self> {
-        Self::with(size, Compression::default(), true)
+    pub(crate) fn compact(size: [usize; 2], format: Format) -> io::Result<Self> {
+        // 索引與一位元的數值沒有連續性，濾鏡只會使檔案變大。
+        let filtered = !matches!(format, Format::Mono | Format::Indexed(_));
+        Self::with(size, format, Compression::default(), filtered)
     }
 
     #[expect(clippy::fn_params_excessive_bools, reason = "只由上方兩個函式呼叫")]
-    fn with(size: [usize; 2], level: Compression, filtered: bool) -> io::Result<Self> {
+    fn with(
+        size: [usize; 2],
+        format: Format,
+        level: Compression,
+        filtered: bool,
+    ) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "圖片尺寸無效");
         let [width, height] = size.map(|v| i32::try_from(v).ok().filter(|v| *v > 0));
         let width = width.ok_or_else(invalid)?.unsigned_abs();
         let height = height.ok_or_else(invalid)?.unsigned_abs();
-        let stride = size[0].checked_mul(4).ok_or_else(invalid)?;
+        let bits = size[0].checked_mul(format.channels() * format.depth());
+        let stride = bits.ok_or_else(invalid)?.div_ceil(8);
         Ok(Self {
             size: [width, height],
+            format,
             stride,
             rows: 0,
             data: ZlibEncoder::new(Vec::new(), level),
@@ -66,7 +123,7 @@ impl Encoder {
         }
         self.rows += 1;
         if let Some(previous) = &mut self.previous {
-            let kind = best_filter(row, previous, &mut self.trials);
+            let kind = best_filter(row, previous, self.format.channels(), &mut self.trials);
             previous.copy_from_slice(row);
             let filtered = match kind {
                 1 => &self.trials[0],
@@ -94,20 +151,25 @@ impl Encoder {
         let mut header = Vec::with_capacity(13);
         header.extend(self.size[0].to_be_bytes());
         header.extend(self.size[1].to_be_bytes());
-        // 8 位元、RGBA、標準壓縮與濾鏡、不交錯。
-        header.extend([8, 6, 0, 0, 0]);
+        // 標準壓縮與濾鏡、不交錯。
+        let depth = u8::try_from(self.format.depth()).unwrap_or(8);
+        header.extend([depth, self.format.kind(), 0, 0, 0]);
         let data = self.data.finish()?;
         out.write_all(b"\x89PNG\r\n\x1a\n")?;
         chunk(&mut out, *b"IHDR", &header)?;
         // sRGB，知覺式轉換意圖。
         chunk(&mut out, *b"sRGB", &[0])?;
+        if let Format::Indexed(colors) = &self.format {
+            chunk(&mut out, *b"PLTE", colors.as_flattened())?;
+        }
         chunk(&mut out, *b"IDAT", &data)?;
         chunk(&mut out, *b"IEND", &[])
     }
 }
 
 /// 差值絕對值總和最小的濾鏡：無、左、上、Paeth。後三種的結果寫入 `trials`。
-fn best_filter(row: &[u8], previous: &[u8], trials: &mut [Vec<u8>; 3]) -> u8 {
+/// `pixel` 是每個像素的位元組數。
+fn best_filter(row: &[u8], previous: &[u8], pixel: usize, trials: &mut [Vec<u8>; 3]) -> u8 {
     const BLANK: [u8; 4] = [0; 4];
     let cost = |line: &[u8]| -> u64 {
         let costs = line.iter().map(|&value| value.min(value.wrapping_neg()));
@@ -123,9 +185,9 @@ fn best_filter(row: &[u8], previous: &[u8], trials: &mut [Vec<u8>; 3]) -> u8 {
     if up.iter().all(|&value| value == 0) {
         return 2;
     }
-    let left = || BLANK.iter().chain(row);
+    let left = || BLANK[..pixel].iter().chain(row);
     sub.extend(row.iter().zip(left()).map(|(a, b)| a.wrapping_sub(*b)));
-    let (head, body) = row.split_at(row.len().min(4));
+    let (head, body) = row.split_at(row.len().min(pixel));
     // 第一個像素的左方與左上方視為零，預測值等於上方。
     paeth.extend(&up[..head.len()]);
     let around = row.iter().zip(&previous[head.len()..]).zip(previous);
@@ -203,7 +265,7 @@ mod tests {
         assert_eq!(raw[1..13], pixels[..12]);
         assert_eq!(raw[14..], pixels[12..]);
 
-        let mut compact = Encoder::compact([3, 2]).expect("尺寸");
+        let mut compact = Encoder::compact([3, 2], Format::Rgba).expect("尺寸");
         compact.row(&pixels[..12]).expect("第一列");
         compact.row(&pixels[12..]).expect("第二列");
         let mut file = Vec::new();

@@ -52,18 +52,28 @@ pub(crate) fn parts(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
     found
 }
 
-/// RGBA8 PNG 的寬度與像素。
+/// PNG 的寬度與 RGBA 像素。
 pub(crate) fn pixels(png: &[u8]) -> (usize, Vec<[u8; 4]>) {
     let word = |at: usize| {
         let bytes = [png[at], png[at + 1], png[at + 2], png[at + 3]];
         usize::try_from(u32::from_be_bytes(bytes)).expect("長度")
     };
-    assert_eq!([png[24], png[25]], [8, 6], "RGBA8");
+    let depth = usize::from(png[24]);
+    let channels = match png[25] {
+        0 | 3 => 1,
+        2 => 3,
+        6 => 4,
+        kind => panic!("色彩類型 {kind}"),
+    };
     let (width, mut at, mut packed) = (word(16), 8, Vec::new());
+    let mut palette = Vec::new();
     while at < png.len() {
         let length = word(at);
         if &png[at + 4..at + 8] == b"IDAT" {
             packed.extend(&png[at + 8..at + 8 + length]);
+        }
+        if &png[at + 4..at + 8] == b"PLTE" {
+            palette.extend(&png[at + 8..at + 8 + length]);
         }
         at += 12 + length;
     }
@@ -71,13 +81,13 @@ pub(crate) fn pixels(png: &[u8]) -> (usize, Vec<[u8; 4]>) {
     flate2::read::ZlibDecoder::new(packed.as_slice())
         .read_to_end(&mut data)
         .expect("壓縮資料");
-    let stride = width * 4;
+    let stride = (width * channels * depth).div_ceil(8);
     let mut above = vec![0_u8; stride];
     let mut output = Vec::new();
     for line in data.chunks_exact(stride + 1) {
         let mut row = line[1..].to_vec();
         for index in 0..stride {
-            let [left, corner] = match index.checked_sub(4) {
+            let [left, corner] = match index.checked_sub(channels) {
                 Some(before) => [row[before], above[before]].map(i32::from),
                 None => [0; 2],
             };
@@ -97,7 +107,22 @@ pub(crate) fn pixels(png: &[u8]) -> (usize, Vec<[u8; 4]>) {
             };
             row[index] = row[index].wrapping_add(u8::try_from(guess).expect("位元組"));
         }
-        output.extend(row.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]));
+        let sample = |index: usize| {
+            let byte = usize::from(row[index * depth / 8]);
+            byte >> (8 - depth - index * depth % 8) & ((1 << depth) - 1)
+        };
+        output.extend((0..width).map(|x| match png[25] {
+            0 => {
+                let gray = u8::try_from(sample(x) * 255 / ((1 << depth) - 1)).expect("亮度");
+                [gray, gray, gray, 255]
+            }
+            2 => [row[x * 3], row[x * 3 + 1], row[x * 3 + 2], 255],
+            3 => {
+                let color = &palette[sample(x) * 3..][..3];
+                [color[0], color[1], color[2], 255]
+            }
+            _ => [row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3]],
+        }));
         above = row;
     }
     (width, output)
