@@ -3,8 +3,8 @@
 use crate::buffers::ManagedVec;
 use crate::{Error, Result};
 
-/// 每列像素上限。圖片邊長另有更嚴格的限制。
-const MAX_COLUMNS: usize = 1 << 16;
+/// 每列像素上限。圖片另有更嚴格的像素限制。
+const MAX_COLUMNS: usize = 1 << 20;
 const EOL: usize = 12;
 
 #[derive(Debug, Clone, Copy)]
@@ -226,13 +226,17 @@ impl Decoder<'_> {
 }
 
 /// 逐列解碼，每列以位元組對齊交給 `emit`。`limit` 是最多輸出的列數。
+///
+/// 回傳讀取的位元組數，包含 Group 4 緊接在後的結束標記。
 pub(crate) fn decode(
     data: &[u8],
     params: Params,
     limit: Option<usize>,
     buffers: [ManagedVec<usize>; 2],
     mut emit: impl FnMut(&[u8]) -> Result<()>,
-) -> Result<()> {
+) -> Result<usize> {
+    /// 連續兩個行尾碼。
+    const END: usize = 0x00_1001;
     if params.columns == 0 {
         return Err(Error::Malformed);
     }
@@ -294,7 +298,10 @@ pub(crate) fn decode(
         std::mem::swap(&mut reference, &mut line);
         count += 1;
     }
-    Ok(())
+    if params.k < 0 && decoder.bits.peek(2 * EOL) == END {
+        decoder.bits.position += 2 * EOL;
+    }
+    Ok(decoder.bits.position.div_ceil(8).min(data.len()))
 }
 
 fn invert(row: &mut [u8], start: usize, end: usize) {

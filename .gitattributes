@@ -1,2 +1,5 @@
 # 換行轉換會改變 PDF 內的位移。
 *.pdf binary
+*.jb2 binary
+*.globals binary
+*.pbm binary

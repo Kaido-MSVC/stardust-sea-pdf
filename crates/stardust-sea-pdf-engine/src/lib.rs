@@ -13,6 +13,7 @@ mod filters;
 mod font;
 mod function;
 pub mod image;
+mod jbig2;
 mod jpeg;
 mod lzw;
 mod render;
@@ -237,6 +238,8 @@ impl Default for Limits {
 
 /// 處理一頁時讀取的編碼資料上限。
 const MAX_ENCODED: usize = 512 << 20;
+/// 處理一頁時 JBIG2 解碼的工作量上限，約為解出的像素數。
+const MAX_STEPS: usize = 1 << 30;
 
 /// 解碼用量。處理完即釋放的資料只計入該頁，整份文件另有寬鬆的總量，用來擋下解壓縮炸彈。
 #[derive(Debug)]
@@ -244,6 +247,7 @@ pub struct Budget {
     limits: Limits,
     used: usize,
     encoded: usize,
+    steps: usize,
     /// 整份文件還能讀取與解碼的位元組數。
     left: u64,
     /// 最近一次超過的上限，供錯誤訊息使用。
@@ -256,6 +260,7 @@ impl Budget {
             limits,
             used: 0,
             encoded: 0,
+            steps: 0,
             left: u64::MAX,
             exceeded: None,
         }
@@ -277,6 +282,7 @@ impl Budget {
     pub(crate) fn next_page(&mut self) {
         self.used = 0;
         self.encoded = 0;
+        self.steps = 0;
         self.exceeded = None;
     }
 
@@ -308,6 +314,19 @@ impl Budget {
         }
         self.left = self.left_after(bytes)?;
         self.encoded = total;
+        Ok(())
+    }
+
+    /// 扣除 JBIG2 解碼的工作量。
+    pub(crate) fn step(&mut self, steps: usize, cancel: &AtomicBool) -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let total = self.steps.saturating_add(steps);
+        if total > MAX_STEPS {
+            return Err(self.exceed("這一頁的 JBIG2 圖片過於複雜"));
+        }
+        self.steps = total;
         Ok(())
     }
 

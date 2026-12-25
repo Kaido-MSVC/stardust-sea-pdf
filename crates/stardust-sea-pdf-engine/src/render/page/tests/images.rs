@@ -478,7 +478,6 @@ fn unsupported_kinds_keep_a_blank_place() {
         // 分色的換算函式缺少定義域。
         ("[/Separation /Spot /DeviceGray 9 0 R]", "", plain, ""),
         ("/DeviceGray", "/Filter /JPXDecode", plain, "JPXDecode"),
-        ("/DeviceGray", "/Filter /JBIG2Decode", plain, "JBIG2Decode"),
         (icc, "", "/N 2", "："),
         (icc, "", "", ""),
         (icc, "", "/N 3 /Alternate /DeviceCMYK", ""),
@@ -495,4 +494,50 @@ fn unsupported_kinds_keep_a_blank_place() {
         );
         assert_eq!(at(&show(content, &objects), 8, 8), [0; 4]);
     }
+}
+
+/// JBIG2 以 1 為黑色，濾鏡輸出則以 0 為黑色，之後再套用 `Decode` 與遮罩。
+#[test]
+fn jbig2_images_use_shared_segments_and_the_pdf_polarity() {
+    const DATA: &[u8] = include_bytes!("../../../../tests/fixtures/jbig2/text-small.jb2");
+    const GLOBALS: &[u8] = include_bytes!("../../../../tests/fixtures/jbig2/text-small.globals");
+    const EXPECTED: &[u8] = include_bytes!("../../../../tests/fixtures/jbig2/text-small.pbm");
+    let rows = &EXPECTED[EXPECTED.len() - 32..];
+    let is_black = |x: usize, y: usize| rows[(15 - y) * 2 + x / 8] >> (7 - x % 8) & 1 == 1;
+    let filter = "/Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 9 0 R >>";
+    let white = [255; 4];
+    for (entries, dark, light) in [
+        ("/ColorSpace /DeviceGray", BLACK, white),
+        ("/ColorSpace /DeviceGray /Decode [1 0]", white, BLACK),
+        (
+            "/ColorSpace [/Indexed /DeviceRGB 1 <FF00000000FF>]",
+            RED,
+            BLUE,
+        ),
+        ("/ImageMask true", GREEN, [0; 4]),
+        ("/ImageMask true /Decode [1 0]", [0; 4], GREEN),
+    ] {
+        let head = format!(
+            "/Type /XObject /Subtype /Image /Width 16 /Height 16 /BitsPerComponent 1 \
+             {entries} {filter}"
+        );
+        let objects = [stream(&head, DATA), stream("", GLOBALS)];
+        let page = show("0 1 0 rg 16 0 0 16 0 0 cm /X0 Do", &objects);
+        for y in 0..16 {
+            for x in 0..16 {
+                let expected = if is_black(x, y) { dark } else { light };
+                assert_eq!(at(&page, x, y), expected, "{entries} {x},{y}");
+            }
+        }
+    }
+    // 缺少共用區段時，文字區域無法解出。
+    let head = "/Type /XObject /Subtype /Image /Width 16 /Height 16 /BitsPerComponent 1 \
+                /ColorSpace /DeviceGray /Filter /JBIG2Decode \
+                /DecodeParms << /JBIG2Globals 99 0 R >>";
+    let warning = warned(&document(
+        "16 0 0 16 0 0 cm /X0 Do",
+        16.,
+        &[stream(head, DATA)],
+    ));
+    assert!(warning.starts_with("1 張圖片無法解碼"), "{warning}");
 }

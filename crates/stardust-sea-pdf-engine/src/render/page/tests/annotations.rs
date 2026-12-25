@@ -290,7 +290,7 @@ fn broken_appearances_are_reported() {
             b"/G gs 0 1 0 rg 0 0 1 1 re f Q",
         ),
         broken("", b"0 1 0 rg 0 0 1 1 re f magic"),
-        broken("/Filter /JBIG2Decode", b""),
+        broken("/Filter /JPXDecode", b""),
     ];
     let stamp = |x: u8, id: u8| {
         format!(
@@ -312,7 +312,7 @@ fn broken_appearances_are_reported() {
         [
             (WarningCause::SkippedContent, Some("運算子 Do"), 1),
             (WarningCause::SkippedContent, Some("不認得的運算子"), 1),
-            (broken, Some("串流濾鏡 JBIG2Decode"), 1),
+            (broken, Some("串流濾鏡 JPXDecode"), 1),
         ]
     );
     // Parent 循環。

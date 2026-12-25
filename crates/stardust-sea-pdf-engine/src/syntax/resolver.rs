@@ -596,6 +596,46 @@ impl<'a> Resolver<'a> {
         pipeline
     }
 
+    /// 濾鏡，以及 `JBIG2Globals` 的內容。
+    fn loaded_pipeline(&mut self, dict: &Dict) -> Result<Vec<filters::Filter>> {
+        let mut pipeline = self.pipeline(dict)?;
+        for filter in &mut pipeline {
+            if let filters::Filter::Jbig2(globals) = filter {
+                if let filters::Globals::Reference(id) = *globals {
+                    *globals = match self.globals(id) {
+                        // 不依賴共用區段的部分仍可解碼。
+                        Err(Error::Malformed) => {
+                            self.note_partial();
+                            filters::Globals::None
+                        }
+                        bytes => filters::Globals::Loaded(bytes?),
+                    };
+                }
+            }
+        }
+        Ok(pipeline)
+    }
+
+    fn globals(&mut self, id: ObjectRef) -> Result<ManagedVec<u8>> {
+        let object = self.dereference(id)?;
+        let pipeline = self.pipeline(object.value.dict()?)?;
+        // 共用區段本身不是圖片，也避免互相引用。
+        if pipeline
+            .iter()
+            .any(|filter| matches!(filter, filters::Filter::Jbig2(_)))
+        {
+            return Err(Error::Malformed);
+        }
+        match self.decode(&object)? {
+            Decoded::Owned(bytes) => Ok(bytes),
+            Decoded::Borrowed(bytes) => {
+                let mut copy = ManagedVec::new(&self.pool);
+                copy.extend_from_slice(bytes)?;
+                Ok(copy)
+            }
+        }
+    }
+
     pub(crate) fn decode(&mut self, object: &Object<'a>) -> Result<Decoded<'a>> {
         self.decoded(object, None)
     }
@@ -605,11 +645,24 @@ impl<'a> Resolver<'a> {
         object: &Object<'a>,
         expected: Option<(usize, usize)>,
     ) -> Result<Decoded<'a>> {
+        let decoded = self.filtered(object, expected);
+        // 不支援的濾鏡已有說明，其餘只會來自圖片本身的編碼。
+        if matches!(decoded, Err(Error::Unsupported)) && self.feature.borrow().is_none() {
+            return Err(self.unsupported("JBIG2 的延伸編碼"));
+        }
+        decoded
+    }
+
+    fn filtered(
+        &mut self,
+        object: &Object<'a>,
+        expected: Option<(usize, usize)>,
+    ) -> Result<Decoded<'a>> {
         let raw = match self.data(object)? {
             Decoded::Borrowed(raw) => raw,
             Decoded::Owned(data) => return self.decrypted(object, data, expected),
         };
-        let pipeline = self.pipeline(object.value.dict()?)?;
+        let pipeline = self.loaded_pipeline(object.value.dict()?)?;
         let cancel = self.meter.cancel;
         let decoded = filters::decode_bounded(
             raw,
@@ -664,7 +717,7 @@ impl<'a> Resolver<'a> {
         data: ManagedVec<u8>,
         expected: Option<(usize, usize)>,
     ) -> Result<Decoded<'a>> {
-        let pipeline = self.pipeline(object.value.dict()?)?;
+        let pipeline = self.loaded_pipeline(object.value.dict()?)?;
         let cancel = self.meter.cancel;
         let (budget, pool) = (&mut self.budget, &self.pool);
         let mut decoded = filters::decode_bounded(&data, &pipeline, budget, pool, cancel, expected);

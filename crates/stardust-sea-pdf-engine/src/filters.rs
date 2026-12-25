@@ -8,8 +8,8 @@ use flate2::{Decompress, FlushDecompress, Status};
 
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::syntax::is_pdf_whitespace;
-use crate::syntax::object::{Dict, Value, cancelled, field, hex, push};
-use crate::{Budget, Error, Result, ccitt, lzw};
+use crate::syntax::object::{Dict, ObjectRef, Value, cancelled, field, hex, push};
+use crate::{Budget, Error, Result, ccitt, jbig2, lzw};
 
 #[derive(Debug)]
 pub(crate) enum Filter {
@@ -19,6 +19,16 @@ pub(crate) enum Filter {
     Ascii85,
     RunLength,
     Fax(ccitt::Params),
+    Jbig2(Globals),
+}
+
+/// `JBIG2Globals`：多張圖片共用的區段。
+#[derive(Debug)]
+pub(crate) enum Globals {
+    None,
+    /// 尚未由物件載入處理讀取。
+    Reference(ObjectRef),
+    Loaded(ManagedVec<u8>),
 }
 
 /// 串流可以指名的加密方式。解密由物件載入處理，管線略過 `Crypt`。
@@ -127,6 +137,13 @@ pub(crate) fn pipeline(
             b"ASCII85Decode" => Filter::Ascii85,
             b"RunLengthDecode" => Filter::RunLength,
             b"CCITTFaxDecode" => Filter::Fax(fax(dict, &mut resolve)?),
+            b"JBIG2Decode" => {
+                Filter::Jbig2(match dict.and_then(|dict| field(dict, b"JBIG2Globals")) {
+                    Some(Value::Ref(id)) => Globals::Reference(*id),
+                    None | Some(Value::Null) => Globals::None,
+                    Some(_) => return Err(Error::Malformed),
+                })
+            }
             b"Crypt" if index == 0 => {
                 let name = dict.and_then(|dict| field(dict, b"Name"));
                 let name = name.map(Value::name).transpose()?;
@@ -331,6 +348,12 @@ pub(crate) fn decode_bounded<'a>(
                 let buffers = [ManagedVec::new(pool), ManagedVec::new(pool)];
                 ccitt::decode(&bytes, *params, rows, buffers, |row| out.append(row))?;
             }
+            Filter::Jbig2(globals) => {
+                let expected = expected.filter(|_| index + 1 == pipeline.len());
+                if jbig2(&bytes, globals, expected, &mut out)? {
+                    return Err(Error::Malformed);
+                }
+            }
         }
         // 前一階段的輸入在此釋放並歸還受管預算。
         bytes = Decoded::Owned(out.bytes);
@@ -417,6 +440,35 @@ impl Output<'_> {
     }
 }
 
+/// 解出一位元樣本，0 為黑色。回傳是否有資料遺漏。
+///
+/// `expected` 是需要的位元組數與列數，尺寸不同時裁切或以頁面的預設像素補齊。
+fn jbig2(
+    bytes: &[u8],
+    globals: &Globals,
+    expected: Option<(usize, usize)>,
+    out: &mut Output<'_>,
+) -> Result<bool> {
+    let globals = match globals {
+        Globals::Loaded(bytes) => Some(&**bytes),
+        Globals::None | Globals::Reference(_) => None,
+    };
+    let rows = expected.map(|(_, rows)| rows);
+    let pool = Rc::clone(out.bytes.pool());
+    let (page, partial) = jbig2::decode(bytes, globals, rows, &pool, out.budget, out.cancel)?;
+    let [stride, rows] = match expected {
+        Some((bytes, rows)) => [bytes / rows.max(1), rows],
+        None => page.shape(),
+    };
+    let mut row = ManagedVec::new(&pool);
+    row.resize(stride, 0)?;
+    for y in 0..rows {
+        page.write_row(y, &mut row);
+        out.append(&row)?;
+    }
+    Ok(partial)
+}
+
 /// 嚴格解碼失敗後，盡量取出能解讀的內容。
 ///
 /// 第二項表示有資料遺漏。只缺檢查碼、結束標記，或結尾有多餘資料時內容仍完整。
@@ -462,7 +514,11 @@ pub(crate) fn salvage<'a>(
                 let stride = params.columns.div_ceil(8);
                 let rows = expected.map(|(bytes, _)| bytes / stride.max(1));
                 let buffers = [ManagedVec::new(pool), ManagedVec::new(pool)];
-                ccitt::decode(&bytes, *params, rows, buffers, |row| out.append(row))
+                ccitt::decode(&bytes, *params, rows, buffers, |row| out.append(row)).map(drop)
+            }
+            Filter::Jbig2(globals) => {
+                partial |= jbig2(&bytes, globals, expected, &mut out)?;
+                Ok(())
             }
         };
         match done {
