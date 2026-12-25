@@ -160,6 +160,10 @@ def cases():
 
     # 內容串流
     yield "content_missing_restore", around(b"q 0.5 g 1 0 0 1 5 0 cm q")
+    circle = b"72 640 m 172 640 172 690 122 690 c 72 690 l h W n\n"
+    many = HELLO + AFTER + (b"q " + circle + b"72 640 50 25 re f\n") * 3000
+    yield "content_many_missing_restore", document(
+        (stream(b"/Filter /FlateDecode", zlib.compress(many)),))
     yield "content_extra_restore", around(b"Q Q q Q Q")
     yield "content_missing_end_text", document(
         HELLO + b"BT /F1 12 Tf 72 650 Td (Open) Tj\n72 640 50 5 re f\n" + AFTER[:-3])

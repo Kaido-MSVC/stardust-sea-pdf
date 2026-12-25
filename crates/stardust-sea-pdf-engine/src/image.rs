@@ -13,8 +13,16 @@ use crate::{Error, Result, Source, tolerate};
 
 const MAX_SOURCE_PIXELS: usize = 36_000_000;
 pub(crate) const MAX_PAGE_PIXELS: usize = 24_000_000;
-/// 圖片任一邊的上限。JPEG 超過時改以較低的解析度解碼，其他格式拒絕。
-pub(crate) const MAX_EDGE: usize = 4096;
+/// 解碼後任一邊的上限。超過時縮小，見 [`reduction`]。
+const MAX_EDGE: usize = 4096;
+
+/// 解碼時縮小的倍數：1、2、4 或 8，使最長邊不超過 [`MAX_EDGE`]。
+pub(crate) fn reduction([width, height]: [usize; 2]) -> Result<usize> {
+    [1, 2, 4, 8]
+        .into_iter()
+        .find(|&d| width.max(height).div_ceil(d) <= MAX_EDGE)
+        .ok_or(Error::Limit)
+}
 
 /// 單一圖片換算色彩的步數上限。主要限制逐像素執行的分色函式。
 const MAX_COLOR_WORK: usize = 1 << 28;
@@ -222,7 +230,7 @@ impl ImageSpec {
         } else {
             let mut edge = |key| lookup(resolver, dict, key, Value::unsigned);
             let size = [edge(b"Width")?, edge(b"Height")?].map(|edge| edge.unwrap_or(0));
-            check_size(size, MAX_EDGE)?;
+            check_size(size)?;
             size
         };
         let stencil = matches!(kind, Kind::Stencil);
@@ -321,21 +329,16 @@ impl ImageSpec {
     fn measured(mut self, bytes: &[u8]) -> Result<Self> {
         if self.encoding == Encoding::Jpeg {
             let size = crate::jpeg::dimensions(bytes).ok_or(Error::Malformed)?;
-            check_size(size, usize::MAX)?;
+            check_size(size)?;
             [self.width, self.height] = size;
         }
         Ok(self)
     }
 
     fn target(&self) -> Result<[usize; 2]> {
-        if self.encoding == Encoding::Packed {
-            return Ok([self.width, self.height]);
-        }
-        let d = [1, 2, 4, 8]
-            .into_iter()
-            .find(|&d| self.width.max(self.height).div_ceil(d) <= MAX_EDGE)
-            .ok_or(Error::Limit)?;
-        Ok([self.width.div_ceil(d), self.height.div_ceil(d)])
+        let size = [self.width, self.height];
+        let d = reduction(size)?;
+        Ok(size.map(|edge| edge.div_ceil(d)))
     }
 
     fn target_pixels(&self) -> Result<usize> {
@@ -427,19 +430,20 @@ impl ImageSpec {
         kind: Kind,
         paint: [f64; 3],
     ) -> Result<ImageAsset> {
-        let channels = self.color.count();
         let stride = self.stride();
         let whole = stride.checked_mul(self.height).ok_or(Error::Limit)?;
         // 資料較短的圖片只有前面幾列。
         if raw.len() > whole || (raw.len() < stride && raw.len() < whole) {
             return Err(Error::Malformed);
         }
-        let count = self.width * self.height * 4;
+        let d = reduction([self.width, self.height])?;
+        let [width, height] = self.target()?;
+        let count = width * height * 4;
         let mut rgba = ManagedVec::new(&resolver.pool());
         rgba.resize(count, 0)?;
         // 缺少的列留白：模板不上色，圖片為白色，軟遮罩為不透明。
         if !matches!(kind, Kind::Stencil) {
-            let known = raw.len() / stride * self.width * 4;
+            let known = (raw.len() / stride).div_ceil(d) * width * 4;
             rgba[known..].fill(255);
         }
         let plain = match &self.color {
@@ -460,51 +464,47 @@ impl ImageSpec {
             }
         }
         let mut last = None;
-        for (source, target) in raw
-            .chunks_exact(stride)
-            .zip(rgba.chunks_exact_mut(self.width * 4))
-        {
+        let mut convert = |source: &[u8], target: &mut [u8]| {
             resolver.check_cancel()?;
             if let Some(space) = plain {
                 copy_row(space, source, target);
-                continue;
+                return Ok(());
             }
-            for (column, pixel) in target.chunks_exact_mut(4).enumerate() {
-                let mut sample = [0; 4];
-                for (channel, value) in sample.iter_mut().take(channels).enumerate() {
-                    let offset = (column * channels + channel) * self.bpc;
-                    *value = if self.bpc == 16 {
-                        u16::from_be_bytes([source[offset / 8], source[offset / 8 + 1]])
-                    } else {
-                        u16::from(source[offset / 8] >> (8 - self.bpc - offset % 8)) & self.max
-                    };
+            self.convert_row(source, target, (kind, paint), &mut last)
+        };
+        let targets = rgba.chunks_exact_mut(width * 4);
+        if d == 1 {
+            for (source, target) in raw.chunks_exact(stride).zip(targets) {
+                convert(source, target)?;
+            }
+        } else {
+            let mut line = ManagedVec::new(&resolver.pool());
+            line.resize(self.width * 4, 0)?;
+            let mut sums = ManagedVec::new(&resolver.pool());
+            sums.resize(width, [0; 4])?;
+            for (sources, target) in raw.chunks(stride * d).zip(targets) {
+                sums.fill([0; 4]);
+                let sources = sources.chunks_exact(stride);
+                let rows = sources.len();
+                for source in sources {
+                    convert(source, &mut line)?;
+                    for (sum, pixels) in sums.iter_mut().zip(line.chunks(d * 4)) {
+                        gather(sum, pixels);
+                    }
                 }
-                let decoded = std::array::from_fn::<_, 4, _>(|i| {
-                    let ratio = f64::from(sample[i]) / f64::from(self.max);
-                    let [low, high] = self.decode[i];
-                    low * (1. - ratio) + high * ratio
-                });
-                let clear = self.mask_key.is_some_and(|key| {
-                    (0..channels).all(|i| (key[i][0]..=key[i][1]).contains(&sample[i]))
-                });
-                let (rgb, alpha) = if matches!(kind, Kind::Stencil) {
-                    (paint.map(byte), byte(1. - decoded[0]))
-                } else {
-                    // 相鄰像素多半相同，且分色函式的換算較慢。
-                    let rgb = match last {
-                        Some((before, rgb)) if before == sample => rgb,
-                        _ => self.color.rgb(&decoded[..channels])?.map(byte),
-                    };
-                    last = Some((sample, rgb));
-                    (rgb, if clear { 0 } else { 255 })
-                };
-                let [red, green, blue] = if alpha == 0 { [0; 3] } else { rgb };
-                pixel.copy_from_slice(&[red, green, blue, alpha]);
+                for (column, (sum, pixel)) in
+                    sums.iter().zip(target.chunks_exact_mut(4)).enumerate()
+                {
+                    let columns = d.min(self.width - column * d);
+                    if rows > 0 {
+                        average(sum, rows * columns, pixel);
+                    }
+                }
             }
         }
         Ok(ImageAsset {
-            width: self.width,
-            height: self.height,
+            width,
+            height,
             mask_pixels: 0,
             opaque: matches!(kind, Kind::Color) && self.mask_key.is_none(),
             stencil: matches!(kind, Kind::Stencil),
@@ -514,6 +514,73 @@ impl ImageSpec {
             rgba,
         })
     }
+
+    /// 把一列樣本換算成 RGBA。`last` 是上一個換算過的樣本。
+    fn convert_row(
+        &self,
+        source: &[u8],
+        target: &mut [u8],
+        (kind, paint): (Kind, [f64; 3]),
+        last: &mut Option<([u16; 4], [u8; 3])>,
+    ) -> Result<()> {
+        let channels = self.color.count();
+        for (column, pixel) in target.chunks_exact_mut(4).enumerate() {
+            let mut sample = [0; 4];
+            for (channel, value) in sample.iter_mut().take(channels).enumerate() {
+                let offset = (column * channels + channel) * self.bpc;
+                *value = if self.bpc == 16 {
+                    u16::from_be_bytes([source[offset / 8], source[offset / 8 + 1]])
+                } else {
+                    u16::from(source[offset / 8] >> (8 - self.bpc - offset % 8)) & self.max
+                };
+            }
+            let decoded = std::array::from_fn::<_, 4, _>(|i| {
+                let ratio = f64::from(sample[i]) / f64::from(self.max);
+                let [low, high] = self.decode[i];
+                low * (1. - ratio) + high * ratio
+            });
+            let clear = self.mask_key.is_some_and(|key| {
+                (0..channels).all(|i| (key[i][0]..=key[i][1]).contains(&sample[i]))
+            });
+            let (rgb, alpha) = if matches!(kind, Kind::Stencil) {
+                (paint.map(byte), byte(1. - decoded[0]))
+            } else {
+                // 相鄰像素多半相同，且分色函式的換算較慢。
+                let rgb = match *last {
+                    Some((before, rgb)) if before == sample => rgb,
+                    _ => self.color.rgb(&decoded[..channels])?.map(byte),
+                };
+                *last = Some((sample, rgb));
+                (rgb, if clear { 0 } else { 255 })
+            };
+            let [red, green, blue] = if alpha == 0 { [0; 3] } else { rgb };
+            pixel.copy_from_slice(&[red, green, blue, alpha]);
+        }
+        Ok(())
+    }
+}
+
+/// 累計一格內的像素。色彩以不透明度加權。
+fn gather(sum: &mut [u32; 4], pixels: &[u8]) {
+    for pixel in pixels.chunks_exact(4) {
+        let alpha = u32::from(pixel[3]);
+        for (sum, &level) in sum.iter_mut().zip(&pixel[..3]) {
+            *sum += u32::from(level) * alpha;
+        }
+        sum[3] += alpha;
+    }
+}
+
+fn average(sum: &[u32; 4], count: usize, pixel: &mut [u8]) {
+    let level = |total: u32, count: u32| {
+        let level = (total + count / 2).checked_div(count).unwrap_or(0);
+        u8::try_from(level).unwrap_or(u8::MAX)
+    };
+    let alpha = sum[3];
+    for (level_out, &total) in pixel.iter_mut().zip(&sum[..3]) {
+        *level_out = level(total, alpha);
+    }
+    pixel[3] = level(alpha, u32::try_from(count).unwrap_or(u32::MAX));
 }
 
 fn byte(value: f64) -> u8 {
@@ -542,12 +609,12 @@ fn with_mask_value<T>(
 }
 
 /// 尺寸不得為零，也不得超過像素上限。
-fn check_size([width, height]: [usize; 2], longest: usize) -> Result<()> {
+fn check_size([width, height]: [usize; 2]) -> Result<()> {
     if width == 0 || height == 0 {
         return Err(Error::Malformed);
     }
     let area = width.checked_mul(height).ok_or(Error::Limit)?;
-    if area > MAX_SOURCE_PIXELS || width.max(height) > longest {
+    if area > MAX_SOURCE_PIXELS {
         return Err(Error::Limit);
     }
     Ok(())

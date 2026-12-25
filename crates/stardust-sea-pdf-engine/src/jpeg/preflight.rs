@@ -39,6 +39,19 @@ fn cancel_check(cancel: &AtomicBool) -> Result<(), Error> {
     Ok(())
 }
 
+/// 影響色彩換算的附加資料上限。一般檔案各只有一段，不到 20 個位元組。
+const MAX_METADATA: usize = 1 << 16;
+
+/// 解碼器是否需要這個區段。附加資料中只有 JFIF 與 Adobe 標記影響色彩換算。
+pub(super) fn is_needed(marker: u8, payload: &[u8]) -> bool {
+    match marker {
+        0xe0 => payload.starts_with(b"JFIF\0"),
+        0xee => payload.starts_with(b"Adobe"),
+        0xe1..=0xef | 0xfe => false,
+        _ => true,
+    }
+}
+
 struct Frame {
     width: usize,
     height: usize,
@@ -101,11 +114,9 @@ impl Frame {
         if source > 36_000_000 {
             return Err(Error::Limit);
         }
-        let d = [1, 2, 4, 8]
-            .into_iter()
-            .find(|&d| self.width.max(self.height).div_ceil(d) <= crate::image::MAX_EDGE)
-            .ok_or(Error::Limit)?;
-        let output = [self.width.div_ceil(d), self.height.div_ceil(d)];
+        let size = [self.width, self.height];
+        let d = crate::image::reduction(size).map_err(|_| Error::Limit)?;
+        let output = size.map(|edge| edge.div_ceil(d));
         let row = mul(
             self.width.div_ceil(8 * self.h),
             self.h * self.v + self.others,
@@ -113,7 +124,6 @@ impl Frame {
         let blocks = mul(row, self.height.div_ceil(8 * self.v))?;
         let area = mul(output[0], output[1])?;
         let channels = self.channels;
-        // Metadata copies may coexist with retained input-derived chunks.
         let plane_capacity = mul(blocks, (8 / d) * (8 / d))?;
         let output_bytes = mul(area, channels)?;
         let reserve = sum(&[
@@ -127,12 +137,7 @@ impl Frame {
             output_bytes,
             mul(output[0], channels * self.h)?,
             jpeg_decoder::container_bytes(channels),
-            if metadata == 0 {
-                0
-            } else {
-                jpeg_decoder::icc_descriptor_bytes()
-            },
-            mul(metadata, 2)?,
+            metadata,
         ])?;
         Ok(Plan {
             output,
@@ -304,9 +309,11 @@ pub(super) fn inspect(
                 context = MarkerContext::Entropy;
             }
             0xe0..=0xef | 0xfe => {
-                metadata = sum(&[metadata, payload.len()])?;
-                if metadata > 1024 * 1024 {
-                    return Err(Error::Limit);
+                if is_needed(marker, payload) {
+                    metadata = sum(&[metadata, payload.len()])?;
+                    if metadata > MAX_METADATA {
+                        return Err(Error::Limit);
+                    }
                 }
                 if marker == 0xe0 && payload.starts_with(b"AVI1\0") {
                     return Err(Error::Unsupported);

@@ -12,6 +12,7 @@ mod effects;
 mod images;
 mod installed;
 mod layers;
+mod limits;
 mod lines;
 mod producers;
 

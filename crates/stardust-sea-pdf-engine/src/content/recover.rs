@@ -141,7 +141,7 @@ impl Interpreter<'_, '_> {
             }
             // 標記只提供附加資訊，仍須與之後的 `EMC` 成對。
             b"BMC" | b"BDC" => {
-                crate::syntax::object::push(&mut frame.marked, Marked::Plain)?;
+                frame.marked.push(Marked::Plain)?;
                 return Ok(());
             }
             b"Tr" => {

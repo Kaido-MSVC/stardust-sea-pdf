@@ -244,6 +244,10 @@ impl<T> ManagedVec<T> {
         Ok(())
     }
 
+    pub(crate) fn pop(&mut self) -> Option<T> {
+        self.items.pop()
+    }
+
     pub(crate) fn truncate(&mut self, len: usize) {
         self.items.truncate(len);
     }

@@ -361,6 +361,12 @@ pub struct ClipPath {
     segments: crate::buffers::ManagedVec<PathSegment>,
 }
 
+impl PartialEq for ClipPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.fill_rule == other.fill_rule && self.segments() == other.segments()
+    }
+}
+
 impl ClipPath {
     /// 來源頁面座標中的精確路徑。
     pub fn segments(&self) -> &[PathSegment] {
@@ -689,6 +695,9 @@ fn intersect(clip: Option<[f64; 4]>, rect: [f64; 4]) -> [f64; 4] {
     }
 }
 
+/// 圖形狀態與標記內容各自的巢狀上限。漏寫結束運算子的頁面會持續累積。
+const MAX_NESTING: usize = 1 << 16;
+
 /// 尚未結束的標記內容。
 enum Marked {
     Plain,
@@ -703,13 +712,12 @@ enum Marked {
     },
 }
 
-#[derive(Default)]
 struct Frame {
     graphics: Graphics,
-    saved: Vec<Graphics>,
+    saved: ManagedVec<Graphics>,
     text: Option<TextObject>,
     path: PathBuilder,
-    marked: Vec<Marked>,
+    marked: ManagedVec<Marked>,
     /// 尚未結束的隱藏圖層數。
     hidden: usize,
     /// 尚未結束的 `BX` 數。其間的未知運算子可略過。
@@ -919,9 +927,15 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
     ) -> Result<()> {
         let mut meter = Meter::new(self.cancel, 64).retaining(&self.resolver.pool());
         let mut parser = Parser::new(data, 0, &mut meter).lenient();
+        let pool = self.resolver.pool();
         let mut frame = Frame {
             graphics,
-            ..Frame::default()
+            saved: ManagedVec::new(&pool),
+            text: None,
+            path: PathBuilder::default(),
+            marked: ManagedVec::new(&pool),
+            hidden: 0,
+            lenient: 0,
         };
         let mut args = Vec::new();
         let mut last_operand = None;
@@ -1049,10 +1063,10 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         match op {
             b"q" => {
                 empty(args)?;
-                if frame.saved.len() >= 256 {
-                    return Err(Error::Limit);
+                if frame.saved.len() >= MAX_NESTING {
+                    return Err(self.resolver.exceed("這一頁的圖形狀態超過 65,536 層"));
                 }
-                push(&mut frame.saved, frame.graphics.clone())
+                frame.saved.push(frame.graphics.clone())
             }
             b"Q" => {
                 empty(args)?;
@@ -2005,13 +2019,13 @@ impl Interpreter<'_, '_> {
         resources: &Dict,
         frame: &mut Frame,
     ) -> Result<()> {
-        if matches!(op, b"BMC" | b"BDC") && frame.marked.len() >= 256 {
-            return Err(Error::Limit);
+        if matches!(op, b"BMC" | b"BDC") && frame.marked.len() >= MAX_NESTING {
+            return Err(self.resolver.exceed("這一頁的標記內容超過 65,536 層"));
         }
         if let (b"BDC", [Value::Name(tag), layer]) = (op, args) {
             if tag == b"OC" {
                 let marked = self.layer(layer, resources, frame)?;
-                return push(&mut frame.marked, marked);
+                return frame.marked.push(marked);
             }
         }
         let replacement = match (op, args) {
@@ -2055,7 +2069,7 @@ impl Interpreter<'_, '_> {
         if matches!(op, b"BMC" | b"BDC") {
             let marked =
                 replacement.map_or(Marked::Plain, |(first, text)| Marked::Text(first, text));
-            push(&mut frame.marked, marked)?;
+            frame.marked.push(marked)?;
         }
         Ok(())
     }

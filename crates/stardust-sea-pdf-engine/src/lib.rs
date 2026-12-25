@@ -226,7 +226,7 @@ impl Default for Limits {
         Self {
             input: MAX_INPUT_BYTES,
             pages: 4096,
-            stream: 64 << 20,
+            stream: 128 << 20,
             expanded: 512 << 20,
             ops_per_page: 2_000_000,
             form_depth: 32,
@@ -342,7 +342,7 @@ impl Budget {
         let s = stream_used.checked_add(n).ok_or(Error::Limit)?;
         let d = self.used.checked_add(n).ok_or(Error::Limit)?;
         if s > self.limits.stream {
-            return Err(self.exceed("單一圖片或串流解壓縮後超過 64 MiB"));
+            return Err(self.exceed("單一圖片或串流解壓縮後超過 128 MiB"));
         }
         if d > self.limits.expanded {
             return Err(self.exceed("這一頁解壓縮後的資料超過 512 MiB"));

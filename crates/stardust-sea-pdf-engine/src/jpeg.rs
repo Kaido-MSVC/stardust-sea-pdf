@@ -25,11 +25,50 @@ pub(crate) struct Pixels {
 /// 補在中斷的影像資料之後。解碼器在標記之後的取樣視為零。
 const END: &[u8] = &[0xff, 0xd9];
 
+/// 解碼時略過描述檔、相片資訊與註解，避免解碼器保存這些資料。
 struct CheckedReader<'a> {
     remaining: &'a [u8],
+    /// `remaining` 開頭已確認可以交出的位元組數。
+    ready: usize,
     /// `remaining` 讀完後接著提供的內容。
     after: &'static [u8],
     cancel: &'a AtomicBool,
+}
+
+impl CheckedReader<'_> {
+    /// 找出下一段可以交出的資料。標記已由 `preflight` 檢查，無法解讀時原樣交出。
+    fn advance(&mut self) {
+        while self.ready == 0 && !self.remaining.is_empty() {
+            let whole = self.remaining.len();
+            let (length, is_needed) = segment(self.remaining).unwrap_or((whole, true));
+            if is_needed {
+                self.ready = length.min(whole);
+            } else {
+                self.remaining = self.remaining.get(length..).unwrap_or_default();
+            }
+        }
+    }
+}
+
+/// 開頭一個標記區段的長度，包含之後的影像資料，以及解碼器是否需要這一段。
+fn segment(bytes: &[u8]) -> Option<(usize, bool)> {
+    let fill = bytes.iter().take_while(|&&byte| byte == 0xff).count();
+    let marker = *bytes.get(fill).filter(|_| fill > 0)?;
+    let start = fill + 1;
+    if matches!(marker, 0x01 | 0xd0..=0xd9) {
+        return Some((start, true));
+    }
+    let length = bytes.get(start..start + 2)?.try_into().ok()?;
+    let end = start + usize::from(u16::from_be_bytes(length));
+    let payload = bytes.get(start + 2..end)?;
+    if marker != 0xda {
+        return Some((end, preflight::is_needed(marker, payload)));
+    }
+    let data = &bytes[end..];
+    let next = data
+        .windows(2)
+        .position(|pair| pair[0] == 0xff && !matches!(pair[1], 0 | 0xd0..=0xd7 | 0xff));
+    Some((end + next.unwrap_or(data.len()), true))
 }
 
 impl Read for CheckedReader<'_> {
@@ -37,11 +76,14 @@ impl Read for CheckedReader<'_> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::TimedOut.into());
         }
+        self.advance();
         if self.remaining.is_empty() {
             return self.after.read(output);
         }
-        let chunk = output.len().min(4096);
-        self.remaining.read(&mut output[..chunk])
+        let chunk = output.len().min(4096).min(self.ready);
+        let count = self.remaining.read(&mut output[..chunk])?;
+        self.ready -= count;
+        Ok(count)
     }
 }
 
@@ -137,6 +179,7 @@ pub(crate) fn decode(
         check_cancel(cancel)?;
         let mut decoder = jpeg_decoder::Decoder::new(CheckedReader {
             remaining: encoded,
+            ready: 0,
             after: if plan.is_open { END } else { &[] },
             cancel,
         });

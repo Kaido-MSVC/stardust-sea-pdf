@@ -193,7 +193,7 @@ impl<'a> Resolver<'a> {
         read: impl FnOnce(&mut Meter<'_>, &mut Budget, &Rc<BufferPool>) -> Result<Xref>,
     ) -> Result<Self> {
         let depth = limits.ref_depth.min(64);
-        limits.stream = limits.stream.min(64 << 20);
+        limits.stream = limits.stream.min(128 << 20);
         limits.expanded = limits.expanded.min(512 << 20);
         let mut meter = Meter::new(cancel, depth);
         let mut budget = Budget::for_input(limits, input.len());

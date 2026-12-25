@@ -22,6 +22,7 @@ const CASES: &[Case] = {
     &[
         ("normal", PLAIN, 0, &[]),
         ("content_missing_restore", PLAIN, 0, &[]),
+        ("content_many_missing_restore", PLAIN, 1, &[]),
         ("content_extra_restore", PLAIN, 0, &[]),
         (
             "content_missing_end_text",
@@ -285,11 +286,11 @@ fn single(filter: &str, data: &[u8]) -> Vec<u8> {
 fn limits_still_stop_the_file_and_are_named() {
     use std::io::Write as _;
     let mut bomb = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    bomb.write_all(&vec![b' '; (64 << 20) + 1]).expect("壓縮");
+    bomb.write_all(&vec![b' '; (128 << 20) + 1]).expect("壓縮");
     let bomb = single("/Filter /FlateDecode", &bomb.finish().expect("壓縮"));
     let busy = single("", &b"n ".repeat(2_000_001));
     for (pdf, expected) in [
-        (bomb, "單一圖片或串流解壓縮後超過 64 MiB"),
+        (bomb, "單一圖片或串流解壓縮後超過 128 MiB"),
         (busy, "這一頁的繪圖指令超過 2,000,000 個"),
     ] {
         let Err(Error::LimitExceeded(problem)) = prepare(&pdf) else {

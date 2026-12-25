@@ -997,9 +997,7 @@ fn mask_with<T>(
     let mut build = Build::new(map, target);
     build.drift = drift;
     let mut owned = ManagedVec::new(pool);
-    // 父狀態最多 256 層，預先以小型固定索引表記錄鏈結。
-    let mut chain = [0usize; 256];
-    let mut len = 0usize;
+    let mut chain = ManagedVec::new(pool);
     let mut index = clip.node;
     while let Some(id) = index {
         build.tick()?;
@@ -1007,18 +1005,18 @@ fn mask_with<T>(
         if node.parent.is_some_and(|parent| parent >= id) {
             return Err(Error::InvalidGeometry);
         }
-        *chain.get_mut(len).ok_or(Error::Limit)? = id;
-        len = len.checked_add(1).ok_or(Error::Limit)?;
+        chain.push(id)?;
         index = node.parent;
     }
-    let count = len
+    let count = chain
+        .len()
         .checked_add(usize::from(clip.rect.is_some()))
         .ok_or(Error::Limit)?;
     owned.reserve_total(count)?;
     if let Some(bounds) = clip.rect {
         owned.push(build.rect(bounds, source.map(|source| (source, scene)))?)?;
     }
-    for &id in chain[..len].iter().rev() {
+    for &id in chain.iter().rev() {
         build.tick()?;
         match &scene.clips[id].shape {
             ClipShape::Stroke(_) | ClipShape::Mask(_) => return Err(Error::Unsupported),
