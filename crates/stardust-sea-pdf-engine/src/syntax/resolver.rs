@@ -1,6 +1,6 @@
 //! 有效物件定位、間接長度及物件串流。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,6 +22,8 @@ use crate::{Budget, Error, Limits, Result, filters};
 const MAX_CACHED_STREAM_BYTES: usize = 64 << 20;
 /// 解開一個陣列內的間接元素時，最多複製的項目與字串位元組數。
 const MAX_SETTLED: usize = 1 << 20;
+/// 一份文件尋找 `endstream` 時，最多掃描的位元組數。
+const MAX_SEARCH: usize = 2 << 30;
 /// 一份文件復原串流時，試解壓縮的輸入與輸出合計上限。
 const MAX_REPAIR: usize = 256 << 20;
 
@@ -47,6 +49,8 @@ struct ObjectStream<'a> {
 #[derive(Debug)]
 pub(crate) struct Resolver<'a> {
     input: &'a [u8],
+    /// `input` 在原始檔案中的起點。標頭之前有多餘位元組時不為零。
+    pub(crate) base: usize,
     xref: Xref,
     meter: Meter<'a>,
     budget: Budget,
@@ -60,6 +64,8 @@ pub(crate) struct Resolver<'a> {
     depth: usize,
     /// 最近一次拒絕的功能名稱，供錯誤訊息使用。
     feature: RefCell<Option<String>>,
+    /// 有串流因資料損壞而只解出一部分。
+    partial: Cell<bool>,
     /// 未嵌入字型的替代來源。沒有啟用時為 `None`。
     installed: Option<Arc<InstalledFonts>>,
     font_files: installed::Files,
@@ -69,6 +75,10 @@ pub(crate) struct Resolver<'a> {
     rebuilt: Option<Rebuilt>,
     /// 索引指向的位置不是該物件。
     misplaced: bool,
+    /// 還能用於尋找 `endstream` 的位元組數。
+    search: usize,
+    /// 由此位置起已沒有 `endstream`。
+    endless: usize,
     /// 加密文件的金鑰。未加密時為 `None`。
     cipher: Option<Rc<Cipher>>,
 }
@@ -177,11 +187,12 @@ impl<'a> Resolver<'a> {
         limits.stream = limits.stream.min(64 << 20);
         limits.expanded = limits.expanded.min(512 << 20);
         let mut meter = Meter::new(cancel, depth);
-        let mut budget = Budget::new(limits);
+        let mut budget = Budget::for_input(limits, input.len());
         let pool = BufferPool::new(limits.buffers);
         let xref = read(&mut meter, &mut budget, &pool)?;
         Ok(Self {
             input,
+            base: 0,
             xref,
             meter: meter.retaining(&pool),
             budget,
@@ -194,11 +205,14 @@ impl<'a> Resolver<'a> {
             slots_left: MAX_ENTRIES,
             depth,
             feature: RefCell::default(),
+            partial: Cell::new(false),
             installed: None,
             font_files: HashMap::new(),
             layers: None,
             rebuilt: None,
             misplaced: false,
+            search: MAX_SEARCH,
+            endless: usize::MAX,
             cipher: None,
         })
     }
@@ -246,6 +260,16 @@ impl<'a> Resolver<'a> {
         self.unsupported(format!("{kind} {}", printable(name)))
     }
 
+    /// 上次取用後是否有解碼不完整的串流。
+    pub(crate) fn take_partial(&self) -> bool {
+        self.partial.take()
+    }
+
+    /// 記下有資料遺漏的串流。
+    pub(crate) fn note_partial(&self) {
+        self.partial.set(true);
+    }
+
     pub(crate) fn take_feature(&self) -> Option<String> {
         self.feature.take()
     }
@@ -263,7 +287,7 @@ impl<'a> Resolver<'a> {
             return Err(Error::Malformed);
         }
         if self.active.len() >= self.depth {
-            return Err(Error::Limit);
+            return Err(self.exceed("物件互相參照超過 64 層"));
         }
         push(&mut self.active, id)?;
         let object = self.load(id);
@@ -324,17 +348,31 @@ impl<'a> Resolver<'a> {
         stream_bytes(self.input, start, length, &mut self.meter)
     }
 
-    /// 重建索引的文件以 `endstream` 決定串流的終點。
-    fn delimited(&self, offset: usize, start: usize) -> Result<&'a [u8]> {
+    /// `Length` 無效時，以 `endstream` 決定串流的終點。
+    fn delimited(&mut self, offset: usize, start: usize) -> Result<&'a [u8]> {
         let ends = self.rebuilt.as_ref().map(|rebuilt| &rebuilt.ends);
-        let end = *ends
-            .and_then(|ends| ends.get(&offset))
-            .ok_or(Error::Malformed)?;
+        let end = match ends.and_then(|ends| ends.get(&offset)) {
+            Some(&end) => end,
+            None => self.search_end(start)?.ok_or(Error::Malformed)?,
+        };
         let bytes = self.input.get(start..end).ok_or(Error::Malformed)?;
         let line = [b"\r\n".as_slice(), b"\n", b"\r"]
             .into_iter()
             .find_map(|end| bytes.strip_suffix(end));
         Ok(line.unwrap_or(bytes))
+    }
+
+    fn search_end(&mut self, start: usize) -> Result<Option<usize>> {
+        if start >= self.endless {
+            return Ok(None);
+        }
+        let found = rebuild::find(self.input, start, b"endstream", self.meter.cancel)?;
+        let scanned = found.unwrap_or(self.input.len()).saturating_sub(start);
+        self.search = self.search.checked_sub(scanned).ok_or(Error::Limit)?;
+        if found.is_none() {
+            self.endless = start;
+        }
+        Ok(found)
     }
 
     fn compressed(&mut self, number: u32, stream: u32, index: usize) -> Result<Object<'a>> {
@@ -556,11 +594,24 @@ impl<'a> Resolver<'a> {
             cancel,
             expected,
         );
-        let (Err(Error::Malformed), Some(rebuilt)) = (&decoded, &mut self.rebuilt) else {
+        if !matches!(decoded, Err(Error::Malformed)) {
             return decoded;
+        }
+        let lost = match &mut self.rebuilt {
+            Some(rebuilt) => filters::lost_return(raw, &pipeline, &mut rebuilt.work, cancel)?,
+            None => None,
         };
-        let Some(at) = filters::lost_return(raw, &pipeline, &mut rebuilt.work, cancel)? else {
-            return decoded;
+        let Some(at) = lost else {
+            let (decoded, partial) = filters::salvage(
+                raw,
+                &pipeline,
+                &mut self.budget,
+                &self.pool,
+                cancel,
+                expected,
+            )?;
+            self.partial.set(self.partial.get() | partial);
+            return Ok(decoded);
         };
         let mut whole = ManagedVec::new(&self.pool);
         whole.reserve_total(raw.len() + 1)?;
@@ -591,11 +642,21 @@ impl<'a> Resolver<'a> {
         let pipeline = self.pipeline(object.value.dict()?)?;
         let cancel = self.meter.cancel;
         let (budget, pool) = (&mut self.budget, &self.pool);
-        match filters::decode_bounded(&data, &pipeline, budget, pool, cancel, expected)? {
-            Decoded::Owned(bytes) => Ok(Decoded::Owned(bytes)),
-            // 沒有濾鏡，解密後就是內容。
-            Decoded::Borrowed(_) => Ok(Decoded::Owned(data)),
+        let mut decoded = filters::decode_bounded(&data, &pipeline, budget, pool, cancel, expected);
+        if matches!(decoded, Err(Error::Malformed)) {
+            let (found, partial) =
+                filters::salvage(&data, &pipeline, budget, pool, cancel, expected)?;
+            self.partial.set(self.partial.get() | partial);
+            decoded = Ok(found);
         }
+        let kept = match decoded? {
+            Decoded::Owned(bytes) => return Ok(Decoded::Owned(bytes)),
+            Decoded::Borrowed(bytes) => bytes.len(),
+        };
+        // 沒有濾鏡，解密後就是內容。
+        let mut data = data;
+        data.truncate(kept);
+        Ok(Decoded::Owned(data))
     }
 
     pub(crate) fn decode_samples(
@@ -626,6 +687,23 @@ impl<'a> Resolver<'a> {
         )
     }
 
+    /// 開始處理下一頁，重新計算每頁的解碼用量。
+    pub(crate) fn next_page(&mut self) {
+        self.budget.next_page();
+        self.pool.next_page();
+    }
+
+    /// 記下超過的上限，並回傳對應的錯誤。
+    pub(crate) fn exceed(&self, what: &'static str) -> Error {
+        self.pool.exceed(what)
+    }
+
+    /// 最近一次超過的上限。
+    pub(crate) fn take_exceeded(&mut self) -> Option<String> {
+        let what = self.budget.take_exceeded();
+        what.or(self.pool.take_exceeded()).map(str::to_owned)
+    }
+
     pub(crate) fn stream_limit(&self) -> usize {
         self.budget.limits.stream
     }
@@ -647,14 +725,14 @@ impl<'a> Resolver<'a> {
         self.meter.cancel
     }
 
-    /// 取自輸入的片段在輸入中的範圍。
+    /// 取自輸入的片段在原始檔案中的範圍。
     pub(crate) fn position(&self, bytes: &[u8]) -> Option<std::ops::Range<usize>> {
         let start = bytes
             .as_ptr()
             .addr()
             .checked_sub(self.input.as_ptr().addr())?;
         let end = start.checked_add(bytes.len())?;
-        (end <= self.input.len()).then_some(start..end)
+        (end <= self.input.len()).then_some(start + self.base..end + self.base)
     }
 
     pub(crate) fn check_cancel(&self) -> Result<()> {

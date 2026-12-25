@@ -21,8 +21,8 @@ pub mod syntax;
 pub use buffers::{Buffer, BufferUsage, MAX_MANAGED_BYTES};
 pub use font::installed::{FontScan, FontSubstitution, InstalledFonts};
 
-/// 可接受的輸入檔案上限（128 MiB）。
-pub const MAX_INPUT_BYTES: usize = 128 << 20;
+/// 可接受的輸入檔案上限（512 MiB）。
+pub const MAX_INPUT_BYTES: usize = 512 << 20;
 
 /// 引擎的錯誤種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,26 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Request {
     Compatibility,
     Original,
+}
+
+impl Error {
+    /// 只影響發生的地方，可以略過該處並繼續。取消、資源上限、密碼與加密不可略過。
+    #[must_use]
+    pub fn is_recoverable(self) -> bool {
+        matches!(
+            self,
+            Self::Malformed | Self::Unsupported | Self::InvalidGeometry | Self::Render
+        )
+    }
+}
+
+/// 可略過的錯誤視為沒有值，其餘往外傳。
+pub(crate) fn tolerate<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(code) if code.is_recoverable() => Ok(None),
+        Err(code) => Err(code),
+    }
 }
 
 /// 順時針的頁面旋轉角度。
@@ -189,7 +209,7 @@ pub struct Limits {
     pub pages: usize,
     /// 單一串流解碼後的位元組數。
     pub stream: usize,
-    /// 整份文件解碼後的累計位元組數。
+    /// 處理一頁時解碼後的累計位元組數，開啟文件時另計一次。整份文件的總量另依輸入大小限制。
     pub expanded: usize,
     /// 每頁的內容運算子數。
     pub ops_per_page: usize,
@@ -215,12 +235,19 @@ impl Default for Limits {
     }
 }
 
-/// 整份文件的解碼用量。
+/// 處理一頁時讀取的編碼資料上限。
+const MAX_ENCODED: usize = 512 << 20;
+
+/// 解碼用量。處理完即釋放的資料只計入該頁，整份文件另有寬鬆的總量，用來擋下解壓縮炸彈。
 #[derive(Debug)]
 pub struct Budget {
     limits: Limits,
     used: usize,
     encoded: usize,
+    /// 整份文件還能讀取與解碼的位元組數。
+    left: u64,
+    /// 最近一次超過的上限，供錯誤訊息使用。
+    exceeded: Option<&'static str>,
 }
 impl Budget {
     /// 以指定上限建立尚未使用的預算。
@@ -229,22 +256,62 @@ impl Budget {
             limits,
             used: 0,
             encoded: 0,
+            left: u64::MAX,
+            exceeded: None,
         }
     }
+
+    /// 依輸入大小設定整份文件的總量。一般檔案遠低於此值。
+    pub(crate) fn for_input(limits: Limits, bytes: usize) -> Self {
+        const BASE: u64 = 4 << 30;
+        const RATIO: u64 = 1024;
+        const MOST: u64 = 128 << 30;
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        Self {
+            left: BASE.saturating_add(bytes.saturating_mul(RATIO)).min(MOST),
+            ..Self::new(limits)
+        }
+    }
+
+    /// 開始處理下一頁。
+    pub(crate) fn next_page(&mut self) {
+        self.used = 0;
+        self.encoded = 0;
+        self.exceeded = None;
+    }
+
+    fn exceed(&mut self, what: &'static str) -> Error {
+        self.exceeded = Some(what);
+        Error::Limit
+    }
+
+    pub(crate) fn take_exceeded(&mut self) -> Option<&'static str> {
+        self.exceeded.take()
+    }
+
+    /// 由整份文件的總量扣除 `bytes`。
+    fn left_after(&mut self, bytes: usize) -> Result<u64> {
+        let bytes = u64::try_from(bytes).map_err(|_| Error::Limit)?;
+        self.left
+            .checked_sub(bytes)
+            .ok_or_else(|| self.exceed("整份檔案解壓縮後的資料總量過大"))
+    }
+
     // 空輸出的濾鏡仍消耗 CPU，讀取同一編碼資料也要累計。
     pub(crate) fn charge_encoded(&mut self, bytes: usize, cancel: &AtomicBool) -> Result<()> {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
         let total = self.encoded.checked_add(bytes).ok_or(Error::Limit)?;
-        if total > 512 << 20 {
-            return Err(Error::Limit);
+        if total > MAX_ENCODED {
+            return Err(self.exceed("這一頁讀取的資料超過 512 MiB"));
         }
+        self.left = self.left_after(bytes)?;
         self.encoded = total;
         Ok(())
     }
 
-    /// 為串流與文件累計扣除解碼預算。巢狀串流各自使用獨立的串流計數。
+    /// 為串流、目前這一頁與整份文件扣除解碼預算。巢狀串流各自使用獨立的串流計數。
     ///
     /// # Errors
     ///
@@ -255,9 +322,13 @@ impl Budget {
         }
         let s = stream_used.checked_add(n).ok_or(Error::Limit)?;
         let d = self.used.checked_add(n).ok_or(Error::Limit)?;
-        if s > self.limits.stream || d > self.limits.expanded {
-            return Err(Error::Limit);
+        if s > self.limits.stream {
+            return Err(self.exceed("單一圖片或串流解壓縮後超過 64 MiB"));
         }
+        if d > self.limits.expanded {
+            return Err(self.exceed("這一頁解壓縮後的資料超過 512 MiB"));
+        }
+        self.left = self.left_after(n)?;
         *stream_used = s;
         self.used = d;
         Ok(())
@@ -401,6 +472,25 @@ mod tests {
         assert_eq!(b.charge(&mut c, 2, &flag), Ok(()));
         assert_eq!(b.charge(&mut c, 1, &flag), Err(Error::Limit));
         assert_eq!((a, c, b.used), (4, 2, 6));
+    }
+    #[test]
+    fn pages_reset_usage_but_not_the_document_total() {
+        let mut budget = Budget {
+            left: 10,
+            ..Budget::new(Limits {
+                expanded: 4,
+                ..Limits::default()
+            })
+        };
+        let flag = AtomicBool::new(false);
+        for _ in 0..2 {
+            assert_eq!(budget.charge(&mut 0, 4, &flag), Ok(()));
+            assert_eq!(budget.charge(&mut 0, 1, &flag), Err(Error::Limit));
+            budget.next_page();
+        }
+        assert_eq!(budget.charge(&mut 0, 3, &flag), Err(Error::Limit));
+        assert_eq!(budget.charge_encoded(3, &flag), Err(Error::Limit));
+        assert_eq!(budget.charge_encoded(2, &flag), Ok(()));
     }
     #[test]
     fn cancel_and_overflow() {

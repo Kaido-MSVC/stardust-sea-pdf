@@ -16,12 +16,14 @@ use crate::{Error, Result};
 /// 同時存活的受管緩衝區上限。涵蓋解碼、暫存及快取，不代表整個程序的記憶體上限。
 pub const MAX_MANAGED_BYTES: usize = 256 << 20;
 
-/// 單一文件可執行的字型指令量，以程式數乘以其點數計。
+/// 處理一頁時可執行的字型指令量，以程式數乘以其點數計。
 ///
 /// 上游將每個程式限制在 1,000,000 道指令，單一指令的成本至多與點數成正比。
 pub(crate) const MAX_INTERPRETED: usize = 1 << 22;
 /// 單一文件執行字型指令的累計時間。
-const MAX_INTERPRETING: Duration = Duration::from_secs(30);
+const MAX_INTERPRETING: Duration = Duration::from_secs(120);
+
+const MEMORY: &str = "處理時需要的記憶體超過 256 MiB";
 
 /// 受管緩衝區目前用量、峰值及上限，單位為位元組。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,9 +38,11 @@ pub(crate) struct BufferPool {
     limit: usize,
     live: Cell<usize>,
     peak: Cell<usize>,
-    /// 本文件還能執行的字型指令量。
+    /// 這一頁還能執行的字型指令量。
     interpreted: Cell<usize>,
     interpreting: Cell<Duration>,
+    /// 最近一次超過的上限，供錯誤訊息使用。
+    exceeded: Cell<Option<&'static str>>,
 }
 
 impl BufferPool {
@@ -49,18 +53,36 @@ impl BufferPool {
             peak: Cell::new(0),
             interpreted: Cell::new(MAX_INTERPRETED),
             interpreting: Cell::new(Duration::ZERO),
+            exceeded: Cell::new(None),
         })
     }
 
-    /// 扣除指令量後執行 `run`，並累計時間。跨字形、字型與頁面累計，不歸還。
+    /// 記下超過的上限，並回傳對應的錯誤。
+    pub(crate) fn exceed(&self, what: &'static str) -> Error {
+        self.exceeded.set(Some(what));
+        Error::Limit
+    }
+
+    pub(crate) fn take_exceeded(&self) -> Option<&'static str> {
+        self.exceeded.take()
+    }
+
+    /// 開始處理下一頁。
+    pub(crate) fn next_page(&self) {
+        self.interpreted.set(MAX_INTERPRETED);
+        self.exceeded.set(None);
+    }
+
+    /// 扣除指令量後執行 `run`，並累計時間。指令量每頁重新計算，時間由整份文件累計。
     ///
     /// 執行中無法中斷，因此逾時在下一次執行前才會拒絕。
     pub(crate) fn interpret<T>(&self, amount: usize, run: impl FnOnce() -> T) -> Result<T> {
         let left = self.interpreted.get().checked_sub(amount);
-        self.interpreted.set(left.ok_or(Error::Limit)?);
+        let left = left.ok_or_else(|| self.exceed("這一頁的字型指令過多"))?;
+        self.interpreted.set(left);
         let spent = self.interpreting.get();
         if spent >= MAX_INTERPRETING {
-            return Err(Error::Limit);
+            return Err(self.exceed("執行字型指令的時間合計超過 120 秒"));
         }
         let start = Instant::now();
         let output = run();
@@ -80,7 +102,7 @@ impl BufferPool {
     fn acquire(&self, bytes: usize) -> Result<()> {
         let total = self.live.get().checked_add(bytes).ok_or(Error::Limit)?;
         if total > self.limit {
-            return Err(Error::Limit);
+            return Err(self.exceed(MEMORY));
         }
         self.set_live(total);
         Ok(())
@@ -91,7 +113,7 @@ impl BufferPool {
         let total = self.live.get().saturating_add(bytes);
         self.set_live(total);
         if total > self.limit {
-            Err(Error::Limit)
+            Err(self.exceed(MEMORY))
         } else {
             Ok(())
         }
@@ -184,8 +206,10 @@ impl<T> ManagedVec<T> {
         if needed <= self.items.capacity() {
             return Ok(());
         }
-        self.reserve_total(preferred.max(needed))
-            .or_else(|_| self.reserve_total(needed))
+        self.reserve_total(preferred.max(needed)).or_else(|_| {
+            self.pool.exceeded.set(None);
+            self.reserve_total(needed)
+        })
     }
 
     /// 確保容量至少為 `capacity` 個元素。先扣預算再配置，配置失敗時歸還。

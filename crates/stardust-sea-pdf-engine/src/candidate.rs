@@ -1,6 +1,7 @@
 //! 頁面渲染的候選入口，供端到端驗收及效能比較。
 //!
-//! 含尚未支援的內容或超出資源上限時回報原因，不輸出殘缺畫面，也不改用其他核心。
+//! 超出資源上限，或缺少的字型可由已安裝字型補上時回報原因。其他無法繪製的內容只略過該處，
+//! 並列於 [`Image::warnings`]。不改用其他核心。
 //! 正式預設輸出尚未使用此入口。
 
 use std::fmt;
@@ -8,7 +9,7 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::BufferPool;
-use crate::content::{Scene, Warning};
+use crate::content::{Scene, Warning, WarningCause};
 use crate::document::{PdfDocument, ReadError};
 use crate::render::page;
 use crate::{Error, FontSubstitution, Geometry, Result, Rotation};
@@ -48,11 +49,11 @@ pub enum Failure {
     Size(Error),
     /// 指定解析度下的長邊超過上限。[`Page::read_to_fit`] 會自動降低解析度。
     Oversize { dpi: Dpi, longest: f64 },
-    /// 指定事件無法渲染。沒有事件時為整頁限制。
+    /// 指定事件無法渲染，且不可略過。沒有事件時為整頁限制。
     Render {
         code: Error,
         event: Option<usize>,
-        /// 未支援的功能，例如未嵌入字型的名稱。
+        /// 未支援的功能，例如未嵌入字型的名稱。超過資源上限時為超過的項目。
         feature: Option<String>,
         /// 缺少的字型可能可由已安裝字型補上，見 [`PdfDocument::use_installed_fonts`]。
         installable: bool,
@@ -75,7 +76,7 @@ impl Failure {
 fn reason(code: Error) -> &'static str {
     match code {
         Error::Unsupported => "尚未支援的內容",
-        Error::Limit => "超過資源上限",
+        Error::Limit => "內容過於複雜，超過處理上限",
         Error::InvalidGeometry => "座標或數值無效",
         Error::Cancelled => "已取消",
         _ => "內部錯誤",
@@ -146,7 +147,7 @@ impl PdfDocument<'_> {
     ///
     /// # Errors
     ///
-    /// 範圍為空或過大、含尚未支援的內容、超出資源上限，或取消。
+    /// 範圍為空或過大、需要啟用已安裝字型、超出資源上限，或取消。
     pub fn render_area(
         &self,
         scene: &Scene,
@@ -182,7 +183,7 @@ impl PdfDocument<'_> {
         };
         let pool = self.pool();
         let canvas = page::render_part(scene, view, &pool, self.cancel_flag())
-            .map_err(|failure| rejected(scene, failure))?;
+            .map_err(|failure| rejected(scene, &pool, failure))?;
         let image = Image {
             canvas,
             size,
@@ -204,14 +205,21 @@ fn whole(value: f64) -> usize {
     value as usize
 }
 
-fn rejected(scene: &Scene, page::Failure { code, event }: page::Failure) -> Failure {
-    let feature = event
-        .filter(|_| code == Error::Unsupported)
-        .and_then(|event| scene.missing_glyphs(event));
+fn rejected(
+    scene: &Scene,
+    pool: &BufferPool,
+    page::Failure { code, event }: page::Failure,
+) -> Failure {
+    let exceeded = pool.take_exceeded();
+    let feature = match code {
+        Error::Unsupported => event.and_then(|event| scene.missing_glyphs(event)),
+        Error::Limit => exceeded.map(str::to_owned),
+        _ => None,
+    };
     Failure::Render {
         code,
         event,
-        installable: feature.is_some() && scene.installable,
+        installable: code == Error::Unsupported && feature.is_some() && scene.installable,
         feature,
     }
 }
@@ -284,6 +292,20 @@ fn largest_dpi(geometry: Geometry, requested: u16) -> Option<u16> {
 }
 
 impl Page {
+    /// 無法讀取的頁面以空白頁代替，並附上警告。長邊超過上限時的處理與 [`Self::read_to_fit`] 相同。
+    ///
+    /// # Errors
+    ///
+    /// 頁碼無效，或 1 DPI 仍超過尺寸上限。
+    pub fn blank(
+        doc: &PdfDocument<'_>,
+        index: usize,
+        dpi: Dpi,
+    ) -> std::result::Result<Self, Failure> {
+        let scene = doc.blank_scene(index).map_err(Failure::Scene)?;
+        Self::fit(scene, dpi, doc.pool())
+    }
+
     /// 解析一頁並決定輸出尺寸。
     ///
     /// # Errors
@@ -317,7 +339,11 @@ impl Page {
         dpi: Dpi,
     ) -> std::result::Result<Self, Failure> {
         let pool = doc.pool();
-        let mut scene = doc.read_scene(index).map_err(Failure::Scene)?;
+        let scene = doc.read_scene(index).map_err(Failure::Scene)?;
+        Self::fit(scene, dpi, pool)
+    }
+
+    fn fit(mut scene: Scene, dpi: Dpi, pool: Rc<BufferPool>) -> std::result::Result<Self, Failure> {
         let mut reduced_dpi = None;
         let size = match dimensions(scene.geometry, dpi) {
             Err(error @ Failure::Oversize { .. }) => {
@@ -341,10 +367,10 @@ impl Page {
     ///
     /// # Errors
     ///
-    /// 含尚未支援的內容、超出資源上限，或取消。
+    /// 需要啟用已安裝字型、超出資源上限，或取消。
     pub fn render(&self, cancel: &AtomicBool) -> std::result::Result<Image, Failure> {
         let canvas = page::render(&self.scene, self.size, &self.pool, cancel)
-            .map_err(|failure| rejected(&self.scene, failure))?;
+            .map_err(|failure| rejected(&self.scene, &self.pool, failure))?;
         Ok(Image {
             canvas,
             size: self.size,
@@ -355,7 +381,7 @@ impl Page {
 }
 
 impl Page {
-    /// 沒有如實畫出的註解與表單欄位，以及降低的解析度。
+    /// 解析時遇到的瑕疵、沒有如實畫出的註解與表單欄位，以及降低的解析度。
     #[must_use]
     pub fn warnings(&self) -> &[Warning] {
         &self.scene.warnings
@@ -373,6 +399,28 @@ impl Image {
     #[must_use]
     pub fn size(&self) -> [usize; 2] {
         self.size
+    }
+
+    /// 略過而沒有畫出的內容數。
+    #[must_use]
+    pub fn skipped(&self) -> usize {
+        self.canvas.skipped + self.canvas.blank_glyphs
+    }
+
+    /// 繪製時略過的內容。
+    #[must_use]
+    pub fn warnings(&self) -> Vec<Warning> {
+        [
+            (WarningCause::MissingGlyphs, self.canvas.blank_glyphs),
+            (WarningCause::SkippedContent, self.canvas.skipped),
+        ]
+        .into_iter()
+        .filter(|&(_, count)| count > 0)
+        .map(|(cause, count)| Warning {
+            count,
+            ..Warning::of(cause)
+        })
+        .collect()
     }
 
     /// 因尺寸上限而降低後的 DPI。依指定解析度渲染時為 `None`。
