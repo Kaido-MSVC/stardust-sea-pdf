@@ -84,6 +84,70 @@ fn cancellation_and_missing_folders_write_nothing() {
     assert_eq!(error.to_string(), "輸出資料夾不存在");
 }
 
+/// 加密檔案的 JPG 與原始檔相同。禁止複製時警告，並拒絕輸出 DOCX 與 ODT。
+#[test]
+fn encrypted_files_follow_their_permissions() {
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_bytes!(concat!(
+                "../../crates/stardust-sea-pdf-engine/tests/fixtures/encrypted/",
+                $name,
+                ".pdf"
+            ))
+            .as_slice()
+        };
+    }
+    let folder = Folder::new("encrypted");
+    let cancel = AtomicBool::new(false);
+    let options = Options::default();
+    let jpg = |pdf: &[u8], stem: &str| {
+        export(pdf, &folder.0, stem.as_ref(), &options, &cancel, |_, _| {})
+            .map(|mut reports| reports.swap_remove(0))
+    };
+    let options = crate::convert::Options::default();
+    let prepare = |pdf: &[u8]| crate::convert::prepare(pdf, &options, &cancel, |_| {});
+    let original = jpg(TEXT, "original").expect("原始檔").result.expect("頁面");
+    let original = fs::read(original.path).expect("JPG");
+    let docx = |pdf: &[u8]| {
+        let mut output = Vec::new();
+        output::write_docx(&prepare(pdf).expect("版面"), &mut output, &cancel).expect("DOCX");
+        output
+    };
+
+    let report = jpg(fixture!("text"), "allowed").expect("允許複製");
+    assert_eq!(report.warnings, []);
+    assert!(fs::read(report.result.expect("頁面").path).expect("JPG") == original);
+    assert!(docx(fixture!("text")) == docx(TEXT));
+    // 解密後的 JPEG 沿用原始資料，不重新編碼。
+    assert!(docx(fixture!("aes-128")) == docx(fixture!("plain")));
+
+    for (stem, pdf) in [
+        ("a", fixture!("text-no-copy")),
+        ("b", fixture!("text-no-copy-40")),
+    ] {
+        let report = jpg(pdf, stem).expect("仍可輸出 JPG");
+        assert!(fs::read(report.result.expect("頁面").path).expect("JPG") == original);
+        let [warning] = report.warnings.as_slice() else {
+            panic!("{:?}", report.warnings);
+        };
+        assert_eq!(warning.cause, WarningCause::CopyingProhibited);
+        assert!(warning.cause.is_document_wide());
+        let error = prepare(pdf).expect_err("禁止複製");
+        assert!(matches!(error, Error::CopyingProhibited));
+        assert_eq!(
+            error.to_string(),
+            "檔案的權限設定禁止複製內容，不能轉成 DOCX 或 ODT"
+        );
+    }
+
+    let locked = fixture!("password-aes");
+    assert!(matches!(jpg(locked, "c"), Err(Error::PasswordRequired)));
+    assert!(matches!(prepare(locked), Err(Error::PasswordRequired)));
+    let newer = fixture!("aes-256");
+    assert!(matches!(jpg(newer, "d"), Err(Error::UnsupportedEncryption)));
+    assert!(matches!(prepare(newer), Err(Error::UnsupportedEncryption)));
+}
+
 /// 每頁 40×24 pt。`objects` 由物件 3 起編號，資源 `/X` 指向物件 3。
 fn document(contents: &[&str], objects: &[Vec<u8>]) -> Vec<u8> {
     let first = 3 + objects.len();

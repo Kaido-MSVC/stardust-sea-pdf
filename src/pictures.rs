@@ -322,15 +322,13 @@ impl Source<'_, '_> {
         let crop = view.crop(visible);
         let whole = crop == [0, 0, view.size[0], view.size[1]];
         if whole && view.upright && placement.alpha >= 1. {
-            if let Some(range) = asset.jpeg() {
-                if let Some(parts) = self.input.get(range).and_then(plain_jpeg) {
-                    let mut data = self.pdf.buffer();
-                    for part in parts {
-                        data.write_all(part)?;
-                    }
-                    let index = store.add(PictureFormat::Jpeg, data)?;
-                    return Ok(Some((index, view.bounds)));
+            if let Some(parts) = asset.jpeg_data(self.input).and_then(plain_jpeg) {
+                let mut data = self.pdf.buffer();
+                for part in parts {
+                    data.write_all(part)?;
                 }
+                let index = store.add(PictureFormat::Jpeg, data)?;
+                return Ok(Some((index, view.bounds)));
             }
         }
         let [left, top, right, bottom] = crop;

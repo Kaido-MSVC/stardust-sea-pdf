@@ -7,6 +7,7 @@ pub mod candidate;
 mod ccitt;
 mod color;
 pub mod content;
+mod crypto;
 pub mod document;
 mod filters;
 mod font;
@@ -26,8 +27,10 @@ pub const MAX_INPUT_BYTES: usize = 128 << 20;
 /// 引擎的錯誤種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// 文件已加密。
+    /// 文件需要密碼才能開啟。
     Password,
+    /// 加密方式尚未支援，例如 AES-256。
+    Encryption,
     /// 呼叫端要求取消。
     Cancelled,
     /// 無法配置記憶體，附上用途。

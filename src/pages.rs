@@ -28,9 +28,10 @@ pub struct PageReport {
     /// 沒有畫出或可能與預期不同的註解與表單欄位，以及 [`export`] 因頁面太大而降低的解析度。
     /// 頁面無法解析時為空。
     ///
-    /// 整份文件的警告（[`WarningCause::Rebuilt`]）列在第一頁。
+    /// 整份文件的警告列在第一頁，以 [`WarningCause::is_document_wide`] 分辨，
+    /// 例如檔案經過重建，或權限設定禁止複製內容。
     ///
-    /// [`WarningCause::Rebuilt`]: stardust_sea_pdf_engine::content::WarningCause::Rebuilt
+    /// [`WarningCause::is_document_wide`]: stardust_sea_pdf_engine::content::WarningCause::is_document_wide
     pub warnings: Vec<Warning>,
     /// 以已安裝字型替代的未嵌入字型。
     pub substitutions: Vec<FontSubstitution>,

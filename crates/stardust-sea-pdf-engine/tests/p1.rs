@@ -380,9 +380,9 @@ fn rejects_empty_visible_intersection_and_encrypted_pdf() {
     pdf.table(&entries, "/Size 4 /Root 1 0 R /Encrypt 9 0 R");
     assert_eq!(
         PdfDocument::open(&pdf.bytes, Limits::default(), &flag)
-            .expect_err("加密時先回報 Password")
+            .expect_err("加密字典不存在，也不重建")
             .code,
-        Error::Password
+        Error::Malformed
     );
 }
 

@@ -9,6 +9,7 @@ pub(crate) mod number;
 pub(crate) mod object;
 mod rebuild;
 pub(crate) mod resolver;
+mod security;
 pub(crate) mod xref;
 
 pub use object::ObjectRef;

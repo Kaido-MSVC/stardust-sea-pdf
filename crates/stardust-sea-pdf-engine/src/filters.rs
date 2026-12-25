@@ -21,8 +21,49 @@ pub(crate) enum Filter {
     Fax(ccitt::Params),
 }
 
+/// 串流可以指名的加密方式。解密由物件載入處理，管線略過 `Crypt`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Crypt {
+    /// 只接受不加密的 `Identity`。
+    Identity,
+    /// 已由加密字典處理。
+    Named,
+}
+
+/// 第一個濾鏡是 `Crypt` 時，回傳指定的名稱，預設為 `Identity`。
+pub(crate) fn crypt(
+    dict: &Dict,
+    mut resolve: impl FnMut(&Value) -> Result<Option<Rc<Value>>>,
+) -> Result<Option<Vec<u8>>> {
+    let mut first = |key: &[u8]| -> Result<Option<Value>> {
+        let Some(value) = field(dict, key) else {
+            return Ok(None);
+        };
+        let resolved = resolve(value)?;
+        let value = match resolved.as_deref().unwrap_or(value) {
+            Value::Array(items) => items.first(),
+            value => Some(value),
+        };
+        let Some(value) = value else { return Ok(None) };
+        let resolved = resolve(value)?;
+        // 只需要名稱與小型字典。
+        Ok(Some(resolved.as_deref().unwrap_or(value).clone()))
+    };
+    if !matches!(first(b"Filter")?, Some(Value::Name(name)) if name == b"Crypt") {
+        return Ok(None);
+    }
+    let name = match first(b"DecodeParms")? {
+        Some(Value::Dict(params)) => field(&params, b"Name")
+            .map(|name| Ok(name.name()?.to_vec()))
+            .transpose()?,
+        _ => None,
+    };
+    Ok(Some(name.unwrap_or_else(|| b"Identity".to_vec())))
+}
+
 pub(crate) fn pipeline(
     dict: &Dict,
+    allowed: Crypt,
     mut resolve: impl FnMut(&Value) -> Result<Option<Rc<Value>>>,
 ) -> Result<Vec<Filter>> {
     if field(dict, b"F").is_some() {
@@ -86,6 +127,14 @@ pub(crate) fn pipeline(
             b"ASCII85Decode" => Filter::Ascii85,
             b"RunLengthDecode" => Filter::RunLength,
             b"CCITTFaxDecode" => Filter::Fax(fax(dict, &mut resolve)?),
+            b"Crypt" if index == 0 => {
+                let name = dict.and_then(|dict| field(dict, b"Name"));
+                let name = name.map(Value::name).transpose()?;
+                if allowed == Crypt::Identity && name.is_some_and(|name| name != b"Identity") {
+                    return Err(Error::Unsupported);
+                }
+                continue;
+            }
             _ => return Err(Error::Unsupported),
         };
         push(&mut pipeline, filter)?;
@@ -669,7 +718,7 @@ mod tests {
         let flag = AtomicBool::new(false);
         let mut meter = Meter::new(&flag, limits.ref_depth);
         let value = Parser::new(syntax, 0, &mut meter).value()?;
-        let pipeline = pipeline(value.dict()?, |_| Ok(None))?;
+        let pipeline = pipeline(value.dict()?, Crypt::Identity, |_| Ok(None))?;
         let pool = BufferPool::new(limits.buffers);
         let decoded =
             decode(bytes, &pipeline, &mut Budget::new(limits), &pool, &flag).map(|d| d.to_vec());

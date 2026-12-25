@@ -48,7 +48,8 @@ impl fmt::Display for ReadError {
             return write!(f, "{header}");
         }
         let reason = match self.code {
-            Error::Password => "PDF 已加密",
+            Error::Password => "PDF 需要密碼才能開啟",
+            Error::Encryption => "尚不支援此加密方式",
             Error::Cancelled => "已取消",
             Error::Malformed => "PDF 結構或串流無效",
             Error::Unsupported => "PDF 使用未支援的功能",
@@ -145,11 +146,13 @@ struct SharedContent<'a> {
 impl<'a> PdfDocument<'a> {
     /// 讀取有效的物件索引與頁樹，保留頁面順序、繼承資料及內容串流參照。
     ///
-    /// 交叉引用損壞時，由檔案內的物件重建一次，並列於 [`Self::warnings`]。
+    /// 交叉引用損壞時，由檔案內的物件重建一次，並列於 [`Self::warnings`]。加密的檔案不重建。
+    ///
+    /// 不需密碼的 RC4 與 AES-128 檔案自動解密，權限見 [`Self::allows_copying`]。
     ///
     /// # Errors
     ///
-    /// 格式無效、加密、超限、已取消或遇到必要且未支援的格式。
+    /// 格式無效、需要密碼、加密方式未支援、超限、已取消或遇到必要且未支援的格式。
     pub fn open(
         input: &'a [u8],
         limits: Limits,
@@ -205,6 +208,11 @@ impl<'a> PdfDocument<'a> {
         // 重建後仍無效時，回報原本的錯誤。
         rebuilt.map_err(|error| match error.code {
             Error::Malformed => failure,
+            // 加密的檔案不重建。此時不知道是否需要密碼。
+            Error::Password => ReadError {
+                feature: Some("檔案已加密，無法重建".into()),
+                ..xref(Error::Malformed, structure.startxref)
+            },
             _ => error,
         })
     }
@@ -226,7 +234,9 @@ impl<'a> PdfDocument<'a> {
             let misplaced = error.code == Error::Malformed && tree.resolver.is_misplaced();
             (Box::new(error), misplaced)
         })?;
-        let rebuilt = tree.resolver.is_rebuilt();
+        let rebuilt = tree.resolver.is_rebuilt().then(Warning::rebuilt);
+        let prohibited = !tree.resolver.allows_copying();
+        let prohibited = prohibited.then(Warning::copying_prohibited);
         Ok(Self {
             structure,
             resolver: tree.resolver,
@@ -234,13 +244,21 @@ impl<'a> PdfDocument<'a> {
             shared_contents,
             cached_content_bytes: 0,
             limits,
-            warnings: rebuilt.then(Warning::rebuilt).into_iter().collect(),
+            warnings: rebuilt.into_iter().chain(prohibited).collect(),
         })
     }
 
     /// 與特定頁面無關的警告。
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
+    }
+
+    /// 權限允許複製文字與圖形。未加密的檔案一律允許。
+    ///
+    /// 為 `false` 時，請不要輸出可編輯或可擷取的內容。
+    #[must_use]
+    pub fn allows_copying(&self) -> bool {
+        self.resolver.allows_copying()
     }
 
     /// 檔案版本與 `startxref` 位移。

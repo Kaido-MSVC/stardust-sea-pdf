@@ -18,8 +18,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// 呼叫端要求取消。
     Cancelled,
-    /// PDF 已加密。目前不支援解密，因此不需密碼即可檢視的加密檔案也會回報此錯誤。
+    /// PDF 需要密碼才能開啟。不需密碼的加密檔案會直接處理。
     PasswordRequired,
+    /// 尚不支援此加密方式，例如 AES-256。無法得知是否需要密碼。
+    UnsupportedEncryption,
+    /// 檔案的權限設定禁止複製內容，因此不輸出 DOCX 與 ODT。
+    CopyingProhibited,
     /// PDF 損壞或不符合規格。
     Damaged(Problem),
     /// 內容有效，但使用尚未支援的功能。
@@ -84,6 +88,7 @@ impl Error {
         match code {
             engine::Error::Cancelled => Self::Cancelled,
             engine::Error::Password => Self::PasswordRequired,
+            engine::Error::Encryption => Self::UnsupportedEncryption,
             engine::Error::Limit | engine::Error::Allocation(_) => Self::LimitExceeded(problem),
             engine::Error::Unsupported | engine::Error::Render => Self::Unsupported(problem),
             engine::Error::Malformed
@@ -156,7 +161,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => f.write_str("已取消"),
-            Self::PasswordRequired => f.write_str("PDF 已加密，目前無法開啟"),
+            Self::PasswordRequired => f.write_str("PDF 需要密碼才能開啟"),
+            Self::UnsupportedEncryption => f.write_str("尚不支援此加密方式"),
+            Self::CopyingProhibited => {
+                f.write_str("檔案的權限設定禁止複製內容，不能轉成 DOCX 或 ODT")
+            }
             Self::Damaged(problem) | Self::Unsupported(problem) | Self::LimitExceeded(problem) => {
                 problem.fmt(f)
             }

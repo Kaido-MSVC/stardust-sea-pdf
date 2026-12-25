@@ -149,6 +149,16 @@ pub enum WarningCause {
     Rebuilt,
     /// 頁面長邊超過上限，改用較低的解析度輸出。屬於整頁，沒有註解類型與數量。
     ReducedDpi { requested: u16, actual: u16 },
+    /// 檔案的權限設定禁止複製內容。屬於整份文件，沒有註解類型與數量。
+    CopyingProhibited,
+}
+
+impl WarningCause {
+    /// 屬於整份文件，不是特定頁面。
+    #[must_use]
+    pub fn is_document_wide(self) -> bool {
+        matches!(self, Self::Rebuilt | Self::CopyingProhibited)
+    }
 }
 
 /// 同一頁內原因、類型與功能名稱都相同的註解彙總，或整份文件的問題。不含欄位值。
@@ -163,6 +173,13 @@ pub struct Warning {
 }
 
 impl Warning {
+    pub(crate) fn copying_prohibited() -> Self {
+        Self {
+            cause: WarningCause::CopyingProhibited,
+            ..Self::rebuilt()
+        }
+    }
+
     pub(crate) fn reduced(requested: u16, actual: u16) -> Self {
         Self {
             cause: WarningCause::ReducedDpi { requested, actual },
@@ -182,20 +199,22 @@ impl Warning {
 
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const REBUILT: &str = "檔案結構損壞，已重建，請核對內容";
-        if self.cause == WarningCause::Rebuilt {
-            return f.write_str(REBUILT);
-        }
-        if let WarningCause::ReducedDpi { requested, actual } = self.cause {
-            return write!(f, "頁面太大，解析度由 {requested} DPI 降為 {actual} DPI");
-        }
-        write!(f, "{} 個{}", self.count, self.kind)?;
-        f.write_str(match self.cause {
+        let reason = match self.cause {
+            WarningCause::Rebuilt => {
+                return f.write_str("檔案結構損壞，已重建，請核對內容");
+            }
+            WarningCause::CopyingProhibited => {
+                return f.write_str("檔案的權限設定禁止複製內容，使用輸出的圖片前請確認已獲授權");
+            }
+            WarningCause::ReducedDpi { requested, actual } => {
+                return write!(f, "頁面太大，解析度由 {requested} DPI 降為 {actual} DPI");
+            }
             WarningCause::MissingAppearance => "有可見內容但檔案沒有提供外觀，未畫出",
             WarningCause::StaleAppearance => "的現有外觀與欄位值不同，畫出的是現有外觀",
             WarningCause::BrokenAppearance => "的外觀無法解譯，未畫出",
-            WarningCause::Rebuilt | WarningCause::ReducedDpi { .. } => REBUILT,
-        })?;
+        };
+        write!(f, "{} 個{}", self.count, self.kind)?;
+        f.write_str(reason)?;
         if let Some(feature) = &self.feature {
             write!(f, "：{feature}")?;
         }

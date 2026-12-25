@@ -23,6 +23,8 @@ pub(super) enum Entry {
 pub(super) struct Xref {
     pub(super) entries: HashMap<u32, Entry>,
     pub(super) root: ObjectRef,
+    /// 最新修訂的加密字典或其參照，以及檔案識別碼的第一個字串。
+    pub(super) encryption: Option<(Value, Vec<u8>)>,
 }
 
 #[derive(Debug)]
@@ -41,6 +43,8 @@ impl Xref {
     ) -> Result<Self> {
         let mut entries = HashMap::new();
         let mut root = None;
+        let mut encryption = None;
+        let mut id = None;
         let mut visited = HashSet::new();
         let mut next = Some(start);
         let mut remaining = MAX_ENTRIES;
@@ -55,9 +59,13 @@ impl Xref {
                 stream(data, offset, meter, budget, pool, &mut remaining, None)?
             };
             let trailer = section.trailer.dict()?;
-            check_file_id(trailer)?;
-            if field(trailer, b"Encrypt").is_some() {
-                return Err(Error::Password);
+            if id.is_none() {
+                id = file_id(trailer)?.map(<[u8]>::to_vec);
+            } else {
+                file_id(trailer)?;
+            }
+            if encryption.is_none() {
+                encryption = field(trailer, b"Encrypt").cloned();
             }
             if root.is_none() {
                 root = field(trailer, b"Root").map(Value::reference).transpose()?;
@@ -76,8 +84,8 @@ impl Xref {
                     Some(size(trailer)?),
                 )?;
                 // ISO 32000-1 §7.5.8.4：同一修訂先查補充串流，沿主表 Prev。
-                if field(supplement.trailer.dict()?, b"Encrypt").is_some() {
-                    return Err(Error::Password);
+                if encryption.is_none() {
+                    encryption = field(supplement.trailer.dict()?, b"Encrypt").cloned();
                 }
                 section
                     .entries
@@ -95,6 +103,8 @@ impl Xref {
         Ok(Self {
             entries,
             root: root.ok_or(Error::Malformed)?,
+            // 規格要求加密的檔案提供識別碼。缺少時以空字串推導，不符即視為需要密碼。
+            encryption: encryption.map(|value| (value, id.unwrap_or_default())),
         })
     }
 }
@@ -158,7 +168,7 @@ fn stream(
 ) -> Result<Section> {
     let (id, trailer, start) = Parser::new(data, offset, meter).indirect()?;
     let dict = trailer.dict()?;
-    check_file_id(dict)?;
+    file_id(dict)?;
     if required(dict, b"Type")?.name()? != b"XRef" || field(dict, b"XRefStm").is_some() {
         return Err(Error::Malformed);
     }
@@ -167,9 +177,6 @@ fn stream(
         || main_size.is_some_and(|main| size > main)
     {
         return Err(Error::Malformed);
-    }
-    if field(dict, b"Encrypt").is_some() {
-        return Err(Error::Password);
     }
     let [a, b, c] = required(dict, b"W")?.array()? else {
         return Err(Error::Malformed);
@@ -191,7 +198,7 @@ fn stream(
     let count = index_rows(index, size, remaining)?;
     let length = required(dict, b"Length")?.unsigned()?;
     let raw = stream_bytes(data, start.ok_or(Error::Malformed)?, length, meter)?;
-    let pipeline = filters::pipeline(dict, |value| {
+    let pipeline = filters::pipeline(dict, filters::Crypt::Identity, |value| {
         if matches!(value, Value::Ref(_)) {
             Err(Error::Malformed)
         } else {
@@ -252,15 +259,16 @@ fn range_end(start: usize, count: usize, remaining: &mut usize) -> Result<usize>
     start.checked_add(count).ok_or(Error::Malformed)
 }
 
-fn check_file_id(dict: &Dict) -> Result<()> {
-    if let Some(id) = field(dict, b"ID") {
-        let [original, latest] = id.array()? else {
-            return Err(Error::Malformed);
-        };
-        original.bytes()?;
-        latest.bytes()?;
-    }
-    Ok(())
+/// 檔案識別碼的第一個字串。
+fn file_id(dict: &Dict) -> Result<Option<&[u8]>> {
+    let Some(id) = field(dict, b"ID") else {
+        return Ok(None);
+    };
+    let [original, latest] = id.array()? else {
+        return Err(Error::Malformed);
+    };
+    latest.bytes()?;
+    original.bytes().map(Some)
 }
 
 fn size(dict: &Dict) -> Result<u64> {

@@ -173,7 +173,12 @@ fn rebuilding_does_not_bypass_encryption() {
         &[&body, handler, END],
         &[&body, &xref, END],
     ] {
-        assert_eq!(paths(&file(parts)), Err(Error::Password));
+        let pdf = file(parts);
+        assert_eq!(paths(&pdf), Err(Error::Malformed));
+        let cancel = AtomicBool::new(false);
+        let error = PdfDocument::open(&pdf, Limits::default(), &cancel);
+        let message = error.expect_err("已加密").to_string();
+        assert!(message.contains("檔案已加密，無法重建"), "{message}");
     }
 }
 

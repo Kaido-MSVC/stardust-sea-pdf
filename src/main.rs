@@ -15,7 +15,6 @@ use stardust_sea_pdf::jpg::Quality;
 use stardust_sea_pdf::pages::{self, PageReport};
 use stardust_sea_pdf::{Result, convert, output};
 use stardust_sea_pdf_engine::candidate::Dpi;
-use stardust_sea_pdf_engine::content::WarningCause;
 use stardust_sea_pdf_engine::document::{PdfDocument, ReadError};
 use stardust_sea_pdf_engine::{InstalledFonts, Limits, MAX_INPUT_BYTES};
 
@@ -91,7 +90,7 @@ fn print_page(mut out: impl Write, page: &PageReport) -> io::Result<()> {
         writeln!(out, "第 {number} 頁替代字型：{requested} → {installed}")?;
     }
     for warning in &page.warnings {
-        if warning.cause == WarningCause::Rebuilt {
+        if warning.cause.is_document_wide() {
             writeln!(out, "警告：{warning}")?;
         } else {
             writeln!(out, "第 {number} 頁警告：{warning}")?;

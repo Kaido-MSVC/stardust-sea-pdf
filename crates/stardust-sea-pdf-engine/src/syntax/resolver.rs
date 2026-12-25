@@ -11,6 +11,7 @@ use super::object::{
     Dict, Meter, ObjectRef, Parser, Value, cancelled, digits, field, push, required, stream_bytes,
 };
 use super::rebuild::{self, Found};
+use super::security::{Cipher, Method};
 use super::xref::{Entry, MAX_ENTRIES, Xref};
 use crate::buffers::{BufferPool, BufferUsage, ManagedVec};
 use crate::content::Layers;
@@ -31,11 +32,7 @@ pub(crate) struct Object<'a> {
     raw: Option<&'a [u8]>,
 }
 
-impl<'a> Object<'a> {
-    pub(crate) fn bytes(&self) -> Result<&'a [u8]> {
-        self.raw.ok_or(Error::Malformed)
-    }
-
+impl Object<'_> {
     pub(crate) fn has_stream(&self) -> bool {
         self.raw.is_some()
     }
@@ -72,6 +69,8 @@ pub(crate) struct Resolver<'a> {
     rebuilt: Option<Rebuilt>,
     /// 索引指向的位置不是該物件。
     misplaced: bool,
+    /// 加密文件的金鑰。未加密時為 `None`。
+    cipher: Option<Rc<Cipher>>,
 }
 
 /// 重建索引的文件才需要的資料。
@@ -90,9 +89,24 @@ impl<'a> Resolver<'a> {
         limits: Limits,
         cancel: &'a AtomicBool,
     ) -> Result<Self> {
-        Self::with(input, limits, cancel, |meter, budget, pool| {
+        let mut resolver = Self::with(input, limits, cancel, |meter, budget, pool| {
             Xref::read(input, start, meter, budget, pool)
-        })
+        })?;
+        if let Some((value, id)) = resolver.xref.encryption.take() {
+            // 此時還沒有金鑰，因此加密字典本身的字串保持原樣。
+            let object = resolver.direct_value(&value)?;
+            let dict = object.as_deref().unwrap_or(&value).dict()?;
+            let cipher = Cipher::open(dict, &id, |value| resolver.direct_value(value))?;
+            resolver.cipher = Some(Rc::new(cipher));
+        }
+        Ok(resolver)
+    }
+
+    /// 權限允許複製內容。未加密的文件一律允許。
+    pub(crate) fn allows_copying(&self) -> bool {
+        self.cipher
+            .as_ref()
+            .is_none_or(|cipher| cipher.allows_copying())
     }
 
     /// 不使用交叉引用，由檔案內的物件標頭建立索引。
@@ -103,6 +117,7 @@ impl<'a> Resolver<'a> {
             Ok(Xref {
                 entries: std::mem::take(&mut found.entries),
                 root: *found.roots.last().ok_or(Error::Malformed)?,
+                encryption: None,
             })
         })?;
         resolver.rebuilt = Some(Rebuilt {
@@ -184,6 +199,7 @@ impl<'a> Resolver<'a> {
             layers: None,
             rebuilt: None,
             misplaced: false,
+            cipher: None,
         })
     }
 
@@ -289,6 +305,10 @@ impl<'a> Resolver<'a> {
                 bytes => bytes,
             })
             .transpose()?;
+        let value = match &self.cipher {
+            Some(cipher) => cipher.strings(id, value)?,
+            None => value,
+        };
         Ok(Object {
             id,
             value: Rc::new(value),
@@ -471,8 +491,30 @@ impl<'a> Resolver<'a> {
         Ok(output)
     }
 
+    /// 串流的原始資料，已解密但尚未套用濾鏡。未加密時借用輸入。
+    pub(crate) fn data(&mut self, object: &Object<'a>) -> Result<Decoded<'a>> {
+        let raw = object.raw.ok_or(Error::Malformed)?;
+        let Some(cipher) = self.cipher.clone() else {
+            return Ok(Decoded::Borrowed(raw));
+        };
+        let dict = object.value.dict()?;
+        let crypt = filters::crypt(dict, |value| self.direct_value(value))?;
+        let method = cipher.method(dict, crypt.as_deref())?;
+        if method == Method::Identity {
+            return Ok(Decoded::Borrowed(raw));
+        }
+        let cancel = self.meter.cancel;
+        self.budget.charge_encoded(raw.len(), cancel)?;
+        let data = cipher.stream(object.id, method, raw, &self.pool, cancel)?;
+        Ok(Decoded::Owned(data))
+    }
+
     fn pipeline(&mut self, dict: &Dict) -> Result<Vec<filters::Filter>> {
-        let pipeline = filters::pipeline(dict, |value| self.direct_value(value));
+        let allowed = match self.cipher {
+            Some(_) => filters::Crypt::Named,
+            None => filters::Crypt::Identity,
+        };
+        let pipeline = filters::pipeline(dict, allowed, |value| self.direct_value(value));
         if pipeline.as_ref().err() == Some(&Error::Unsupported) {
             if field(dict, b"F").is_some() {
                 return Err(self.unsupported("存放在外部檔案的串流"));
@@ -500,7 +542,10 @@ impl<'a> Resolver<'a> {
         object: &Object<'a>,
         expected: Option<(usize, usize)>,
     ) -> Result<Decoded<'a>> {
-        let raw = object.raw.ok_or(Error::Malformed)?;
+        let raw = match self.data(object)? {
+            Decoded::Borrowed(raw) => raw,
+            Decoded::Owned(data) => return self.decrypted(object, data, expected),
+        };
         let pipeline = self.pipeline(object.value.dict()?)?;
         let cancel = self.meter.cancel;
         let decoded = filters::decode_bounded(
@@ -533,6 +578,23 @@ impl<'a> Resolver<'a> {
         match decoded {
             Decoded::Owned(bytes) => Ok(Decoded::Owned(bytes)),
             Decoded::Borrowed(_) => Err(Error::Malformed),
+        }
+    }
+
+    /// 對已解密的資料套用濾鏡。
+    fn decrypted(
+        &mut self,
+        object: &Object<'a>,
+        data: ManagedVec<u8>,
+        expected: Option<(usize, usize)>,
+    ) -> Result<Decoded<'a>> {
+        let pipeline = self.pipeline(object.value.dict()?)?;
+        let cancel = self.meter.cancel;
+        let (budget, pool) = (&mut self.budget, &self.pool);
+        match filters::decode_bounded(&data, &pipeline, budget, pool, cancel, expected)? {
+            Decoded::Owned(bytes) => Ok(Decoded::Owned(bytes)),
+            // 沒有濾鏡，解密後就是內容。
+            Decoded::Borrowed(_) => Ok(Decoded::Owned(data)),
         }
     }
 

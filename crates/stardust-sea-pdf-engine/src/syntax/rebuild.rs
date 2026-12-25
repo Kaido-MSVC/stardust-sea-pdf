@@ -1,6 +1,6 @@
 //! 交叉引用損壞時，依物件標頭 `n g obj` 重建索引。
 //!
-//! 只在正常解析失敗後使用一次。加密的檔案一律回報 [`Error::Password`]。
+//! 只在正常解析失敗後使用一次。加密的檔案一律拒絕，以 [`Error::Password`] 通知呼叫端。
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;

@@ -121,7 +121,8 @@ impl fmt::Display for Warning {
 ///
 /// # Errors
 ///
-/// 解析失敗、頁面無法讀取、超過資源上限或取消。
+/// 解析失敗、頁面無法讀取、超過資源上限或取消。檔案的權限設定禁止複製內容時為
+/// [`Error::CopyingProhibited`]。
 pub fn prepare(
     bytes: &[u8],
     options: &Options,
@@ -129,6 +130,9 @@ pub fn prepare(
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Prepared> {
     let mut pdf = PdfDocument::open(bytes, Limits::default(), cancel)?;
+    if !pdf.allows_copying() {
+        return Err(Error::CopyingProhibited);
+    }
     if let Some(fonts) = &options.installed_fonts {
         pdf.use_installed_fonts(Arc::clone(fonts));
     }

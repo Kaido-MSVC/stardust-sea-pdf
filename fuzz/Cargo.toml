@@ -24,6 +24,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "open_encrypted"
+path = "fuzz_targets/open_encrypted.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "decode_stream"
 path = "fuzz_targets/decode_stream.rs"
 test = false

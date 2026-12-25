@@ -5,6 +5,7 @@ use std::rc::Rc;
 use crate::buffers::ManagedVec;
 use crate::color::{ColorSpace, Space, is_device, quantize};
 use crate::content::{BlendMode, Matrix};
+use crate::filters::Decoded;
 use crate::font::{lookup, name};
 use crate::syntax::object::{Dict, ObjectRef, Value, field, required};
 use crate::syntax::resolver::{Object, Resolver};
@@ -30,6 +31,8 @@ pub struct ImageAsset {
     pub(crate) stencil: bool,
     /// 輸入檔案中可直接取用的 JPEG 位置。
     encoded: Option<Range<usize>>,
+    /// 解密後的 JPEG。與 `encoded` 至多提供一項。
+    decrypted: Option<ManagedVec<u8>>,
     rgba: ManagedVec<u8>,
     pub(crate) external: Option<ExternalMask>,
 }
@@ -59,10 +62,22 @@ impl ImageAsset {
     /// 完整的 JPEG 檔在輸入中的位元組範圍。
     ///
     /// 只在直接解碼就得到相同色彩時提供：灰階或 RGB，沒有遮罩、色鍵與 `Decode`。
-    /// 像素尺寸可能大於 [`Self::width`] 與 [`Self::height`]。
+    /// 像素尺寸可能大於 [`Self::width`] 與 [`Self::height`]。加密的檔案為 `None`。
     #[must_use]
     pub fn jpeg(&self) -> Option<Range<usize>> {
         self.encoded.clone()
+    }
+
+    /// 完整的 JPEG 檔。`input` 是開啟文件時的輸入，條件與 [`Self::jpeg`] 相同。
+    ///
+    /// 加密的檔案沒有可直接取用的範圍，因此只有這個函式提供解密後的資料。
+    #[must_use]
+    pub fn jpeg_data<'b>(&'b self, input: &'b [u8]) -> Option<&'b [u8]> {
+        match (&self.decrypted, &self.encoded) {
+            (Some(data), _) => Some(data),
+            (None, Some(range)) => input.get(range.clone()),
+            (None, None) => None,
+        }
     }
 }
 
@@ -338,10 +353,14 @@ impl ImageSpec {
                     | ColorSpace::Profile(Space::Gray | Space::Rgb)
             ) && self.unit_decode
                 && self.mask_key.is_none();
-            let bytes = object.bytes()?;
+            let data = resolver.data(object)?;
             let (mut asset, _) =
-                self.unpack_jpeg(resolver, bytes, crate::jpeg::Boundary::Exact, available)?;
-            asset.encoded = resolver.position(bytes).filter(|_| direct);
+                self.unpack_jpeg(resolver, &data, crate::jpeg::Boundary::Exact, available)?;
+            match data {
+                _ if !direct => {}
+                Decoded::Borrowed(bytes) => asset.encoded = resolver.position(bytes),
+                Decoded::Owned(bytes) => asset.decrypted = Some(bytes),
+            }
             return Ok(asset);
         }
         let raw = resolver.decode_samples(object, self.stride() * self.height, self.height)?;
@@ -435,6 +454,7 @@ impl ImageSpec {
             stencil: matches!(kind, Kind::Stencil),
             external: None,
             encoded: None,
+            decrypted: None,
             rgba,
         })
     }
@@ -600,6 +620,7 @@ pub(crate) fn load<'a>(
         let mask = mask_spec.decode_object(resolver, &mask, mask_kind, [1.; 3], remaining)?;
         asset.opaque = false;
         asset.encoded = None;
+        asset.decrypted = None;
         asset.mask_pixels = mask.width.checked_mul(mask.height).ok_or(Error::Limit)?;
         let channel = if matches!(mask_kind, Kind::Stencil) {
             3
