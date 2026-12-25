@@ -203,17 +203,29 @@ impl Replay<'_> {
             }
             self.current = next;
             let event = scene.events.get(next).ok_or(Error::InvalidGeometry)?;
-            next = match event {
-                Event::Hidden(after) => (*after).max(next + 1),
+            let index = next;
+            let drawn = match event {
+                Event::Hidden(after) => {
+                    next = (*after).max(next + 1);
+                    continue;
+                }
                 Event::Group(group) if !group.direct => {
-                    self.group(next, group)?;
-                    group.end.max(next + 1)
+                    next = group.end.max(next + 1);
+                    self.group(index, group)
                 }
                 _ => {
-                    self.event(next, event)?;
-                    next + 1
+                    next += 1;
+                    self.event(index, event)
                 }
             };
+            match drawn {
+                // 啟用已安裝字型就可能畫出，由使用者決定。
+                Err(code) if code.is_recoverable() && !scene.installable => {
+                    self.current = index;
+                    self.skipped += 1;
+                }
+                drawn => drawn?,
+            }
         }
         Ok(())
     }
@@ -481,9 +493,12 @@ impl Replay<'_> {
         let (layer, window) = self.blank(window)?;
         let current = self.current;
         let applied = self.applied.take();
-        let layer = self.layered(layer, window, |replay| replay.tiles(tile, window))?;
+        let map = self.map;
+        let layer = self.layered(layer, window, |replay| replay.tiles(tile, window));
         self.current = current;
         self.applied = applied;
+        self.map = map;
+        let layer = layer?;
         // 重放圖樣磚時覆寫了區間，須重算。
         self.cover_clip(clip)?;
         for run in self.runs.iter() {
@@ -544,7 +559,6 @@ impl Replay<'_> {
                 self.span(start, end)?;
             }
         }
-        self.map = map;
         self.masks = kept;
         Ok(())
     }

@@ -21,12 +21,14 @@ fn page(config: &str, property: &str, content: &str, extra: &[Vec<u8>]) -> Vec<u
     page_with(&draw, 16., "", [&catalog, ""], &objects)
 }
 
-/// 左下角起算的像素，或解譯失敗的說明。
+/// 左下角起算的像素，或警告的說明。
 fn pixels(pdf: &[u8]) -> std::result::Result<Output, String> {
     let cancel = AtomicBool::new(false);
     let mut doc = PdfDocument::open(pdf, Parsing::default(), &cancel).expect("PDF");
-    if let Err(error) = doc.read_scene(0) {
-        return Err(error.to_string());
+    let warnings = doc.read_scene(0).expect("頁面").warnings;
+    if !warnings.is_empty() {
+        let warnings: Vec<_> = warnings.iter().map(ToString::to_string).collect();
+        return Err(warnings.join("；"));
     }
     Ok(opened(pdf, 16, PRODUCT, &cancel, |_| {}))
 }

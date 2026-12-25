@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::buffers::{BufferPool, ManagedVec};
-use crate::content::{Interpreter, Scene, Warning};
+use crate::content::{Interpreter, Scene, Warning, WarningCause};
 use crate::filters::Decoded;
 use crate::font::installed::InstalledFonts;
 use crate::font::name;
@@ -18,7 +18,7 @@ use crate::syntax::object::{Dict, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
 use crate::syntax::xref::MAX_ENTRIES;
 use crate::syntax::{self, FileStructure, ObjectRef, StructureError};
-use crate::{Buffer, BufferUsage, Error, Geometry, Limits, Result, Rotation};
+use crate::{Buffer, BufferUsage, Error, Geometry, Limits, Result, Rotation, tolerate};
 
 /// 讀取失敗時所在的階段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +53,7 @@ impl fmt::Display for ReadError {
             Error::Cancelled => "已取消",
             Error::Malformed => "PDF 結構或串流無效",
             Error::Unsupported => "PDF 使用未支援的功能",
-            Error::Limit => "超出解析資源上限",
+            Error::Limit => "檔案過大或過於複雜，超過處理上限",
             Error::Render => "無法繪製頁面",
             Error::InvalidGeometry => "PDF 頁框或座標無效",
             Error::Allocation(_) => "JPEG 配置失敗",
@@ -94,6 +94,19 @@ impl Resources {
     }
 }
 
+/// 交叉引用的錯誤，不屬於特定頁面。
+fn read_error(code: Error, offset: usize) -> ReadError {
+    ReadError {
+        stage: Stage::Xref,
+        code,
+        page_index: None,
+        object: None,
+        offset: Some(offset),
+        feature: None,
+        header: None,
+    }
+}
+
 /// 一頁的頁框、資源與內容串流。
 #[derive(Debug)]
 pub struct PageSpec {
@@ -106,6 +119,10 @@ pub struct PageSpec {
     contents_visited: bool,
     /// 可見框四邊的十進位來源，順序同 `geometry.visible`。
     visible: Option<[Decimal; 4]>,
+    /// 頁面本身的瑕疵。
+    warnings: Vec<Warning>,
+    /// 頁面物件或內容參照無法讀取，沒有可用的內容。
+    failure: Option<Error>,
 }
 
 impl PageSpec {
@@ -141,6 +158,16 @@ type SharedContents<'a> = HashMap<ObjectRef, SharedContent<'a>>;
 struct SharedContent<'a> {
     remaining: usize,
     decoded: Option<(ObjectRef, Decoded<'a>)>,
+    /// 解碼的資料不完整。
+    partial: bool,
+}
+
+/// 依索引讀取失敗的原因，以及由物件重建後能否改善。
+struct Failed<'a> {
+    error: Box<ReadError>,
+    structure: Option<FileStructure>,
+    /// 部分頁面仍可讀取，重建不成功時使用。
+    usable: Option<Box<PdfDocument<'a>>>,
 }
 
 impl<'a> PdfDocument<'a> {
@@ -158,94 +185,130 @@ impl<'a> PdfDocument<'a> {
         limits: Limits,
         cancel: &'a AtomicBool,
     ) -> std::result::Result<Self, ReadError> {
-        let header = |header| ReadError {
-            stage: Stage::Header,
-            code: match header {
-                StructureError::Cancelled => Error::Cancelled,
-                StructureError::InputLimit { .. } => Error::Limit,
-                _ => Error::Malformed,
-            },
-            page_index: None,
-            object: None,
-            offset: None,
-            feature: None,
-            header: Some(header),
+        // 標頭之前有多餘位元組時，位移可能由標頭或檔案開頭起算。
+        let lead = syntax::header(input).map_or(0, |(lead, _)| lead);
+        let first = Self::attempt(input, lead, limits, cancel);
+        let mut failed = match first {
+            Ok(document) => return Ok(document),
+            Err(failed) => failed,
         };
-        let xref = |code, offset| ReadError {
-            stage: Stage::Xref,
-            code,
-            page_index: None,
-            object: None,
-            offset: Some(offset),
-            feature: None,
-            header: None,
-        };
-        let (structure, failure) = match syntax::inspect(input, limits, cancel) {
-            Ok(structure) => {
-                let start = structure.startxref;
-                let opened = match Resolver::new(input, start, limits, cancel) {
-                    Ok(resolver) => Self::index(structure, resolver, limits),
-                    Err(code) => Err((Box::new(xref(code, start)), code == Error::Malformed)),
-                };
-                match opened {
-                    Ok(document) => return Ok(document),
-                    Err((failure, false)) => return Err(*failure),
-                    Err((failure, true)) => (structure, *failure),
-                }
+        if lead > 0 && failed.usable.is_none() && failed.error.code == Error::Malformed {
+            match Self::attempt(input, 0, limits, cancel) {
+                Ok(document) => return Ok(document),
+                Err(other) if other.usable.is_some() => failed = other,
+                Err(_) => {}
             }
-            Err(error) => {
-                let Some(structure) = syntax::rebuildable(input, error) else {
-                    return Err(header(error));
-                };
-                (structure, header(error))
-            }
+        }
+        let Some(structure) = failed.structure else {
+            return Err(*failed.error);
         };
-        let rebuilt = Resolver::rebuild(input, limits, cancel)
-            .map_err(|code| xref(code, structure.startxref))
-            .and_then(|resolver| {
-                Self::index(structure, resolver, limits).map_err(|(failure, _)| *failure)
+        let rebuilt = Resolver::rebuild(&input[lead..], limits, cancel)
+            .map_err(|code| read_error(code, structure.startxref))
+            .and_then(|mut resolver| {
+                resolver.base = lead;
+                Self::index(structure, resolver, limits)
             });
+        let error = match (rebuilt, failed.usable) {
+            (Ok(rebuilt), Some(usable)) if rebuilt.lost() >= usable.lost() => return Ok(*usable),
+            (Ok(rebuilt), _) => return Ok(rebuilt),
+            (Err(error), Some(usable)) if error.code != Error::Cancelled => return Ok(*usable),
+            (Err(error), _) => error,
+        };
         // 重建後仍無效時，回報原本的錯誤。
-        rebuilt.map_err(|error| match error.code {
-            Error::Malformed => failure,
+        Err(match error.code {
+            Error::Malformed => *failed.error,
             // 加密的檔案不重建。此時不知道是否需要密碼。
             Error::Password => ReadError {
                 feature: Some("檔案已加密，無法重建".into()),
-                ..xref(Error::Malformed, structure.startxref)
+                ..read_error(Error::Malformed, structure.startxref)
             },
             _ => error,
         })
     }
 
-    /// 走訪頁樹。失敗時另外回報是否因索引的位移錯誤。
+    /// 依檔案的索引讀取。`base` 之前的位元組不計入位移。
+    fn attempt(
+        input: &'a [u8],
+        base: usize,
+        limits: Limits,
+        cancel: &'a AtomicBool,
+    ) -> std::result::Result<Self, Failed<'a>> {
+        let failed = |error, structure| Failed {
+            error: Box::new(error),
+            structure,
+            usable: None,
+        };
+        let structure = syntax::inspect(input, limits, cancel).map_err(|header| {
+            let error = ReadError {
+                stage: Stage::Header,
+                offset: None,
+                header: Some(header),
+                ..read_error(
+                    match header {
+                        StructureError::Cancelled => Error::Cancelled,
+                        StructureError::InputLimit { .. } => Error::Limit,
+                        _ => Error::Malformed,
+                    },
+                    0,
+                )
+            };
+            failed(error, syntax::rebuildable(input, header))
+        })?;
+        let start = structure.startxref;
+        let mut resolver =
+            Resolver::new(&input[base..], start, limits, cancel).map_err(|code| {
+                let again = (code == Error::Malformed).then_some(structure);
+                failed(read_error(code, start), again)
+            })?;
+        resolver.base = base;
+        let mut tree = PageTree::new(resolver, limits);
+        match tree.read() {
+            Err(error) => {
+                let misplaced = error.code == Error::Malformed && tree.resolver.is_misplaced();
+                Err(failed(error, misplaced.then_some(structure)))
+            }
+            Ok(shared) => {
+                let misplaced = tree.resolver.is_misplaced();
+                let document = tree.finish(structure, shared);
+                match document
+                    .pages
+                    .iter()
+                    .find_map(|page| page.failure.map(|code| (page, code)))
+                {
+                    // 索引的位移錯誤，重建後可能取回更多頁面。
+                    Some((page, code)) if misplaced => {
+                        let error = ReadError {
+                            stage: Stage::PageTree,
+                            object: Some(page.object),
+                            ..read_error(code, start)
+                        };
+                        Err(Failed {
+                            usable: Some(Box::new(document)),
+                            ..failed(error, Some(structure))
+                        })
+                    }
+                    _ => Ok(document),
+                }
+            }
+        }
+    }
+
     fn index(
         structure: FileStructure,
         resolver: Resolver<'a>,
         limits: Limits,
-    ) -> std::result::Result<Self, (Box<ReadError>, bool)> {
-        let mut tree = PageTree {
-            resolver,
-            pages: Vec::new(),
-            content_refs_left: MAX_ENTRIES,
-            visited: HashSet::new(),
-            limits,
-        };
-        let shared_contents = tree.read().map_err(|error| {
-            let misplaced = error.code == Error::Malformed && tree.resolver.is_misplaced();
-            (Box::new(error), misplaced)
-        })?;
-        let rebuilt = tree.resolver.is_rebuilt().then(Warning::rebuilt);
-        let prohibited = !tree.resolver.allows_copying();
-        let prohibited = prohibited.then(Warning::copying_prohibited);
-        Ok(Self {
-            structure,
-            resolver: tree.resolver,
-            pages: tree.pages,
-            shared_contents,
-            cached_content_bytes: 0,
-            limits,
-            warnings: rebuilt.into_iter().chain(prohibited).collect(),
-        })
+    ) -> std::result::Result<Self, ReadError> {
+        let mut tree = PageTree::new(resolver, limits);
+        let shared = tree.read()?;
+        Ok(tree.finish(structure, shared))
+    }
+
+    /// 無法讀取的頁數。
+    fn lost(&self) -> usize {
+        self.pages
+            .iter()
+            .filter(|page| page.failure.is_some())
+            .count()
     }
 
     /// 與特定頁面無關的警告。
@@ -298,9 +361,32 @@ impl<'a> PdfDocument<'a> {
     ///
     /// # Errors
     ///
-    /// 取消、內容錯誤、不支援、資源超限或頁面索引錯誤。
+    /// 取消、資源超限、頁面索引錯誤，或整頁都無法讀取。只有部分內容損壞時，
+    /// 保留已取得的內容並列於 [`Scene::warnings`]。
     pub fn read_scene(&mut self, index: usize) -> std::result::Result<Scene, ReadError> {
-        self.read_scene_inner(index, None)
+        self.read_scene_inner(index, None).map_err(|mut error| {
+            if error.code == Error::Limit {
+                error.feature = self.resolver.take_exceeded();
+            }
+            error
+        })
+    }
+
+    /// 無法讀取的頁面以空白頁代替，保留頁面尺寸並附上警告。
+    ///
+    /// # Errors
+    ///
+    /// 頁碼無效。
+    pub fn blank_scene(&self, index: usize) -> std::result::Result<Scene, ReadError> {
+        let page = self.pages.get(index).ok_or_else(|| ReadError {
+            stage: Stage::Contents,
+            offset: None,
+            page_index: Some(index),
+            ..read_error(Error::PageIndex, 0)
+        })?;
+        let mut warnings = page.warnings.clone();
+        warnings.push(Warning::of(WarningCause::PartialPage));
+        Ok(Scene::blank(page.geometry, warnings))
     }
 
     pub(crate) fn read_scene_inner(
@@ -319,16 +405,39 @@ impl<'a> PdfDocument<'a> {
         };
         let mut data = ManagedVec::new(&self.resolver.pool());
         let mut spans = ManagedVec::new(&self.resolver.pool());
-        self.try_visit_page_contents(index, |object, _, bytes| {
-            if !bytes.is_empty() {
-                spans.push((data.len(), object))?;
-                let needed = data.len().checked_add(bytes.len()).ok_or(Error::Limit)?;
-                data.grow_to(needed, data.capacity().saturating_mul(2))?;
-                data.extend_from_slice(bytes)?;
-            }
-            Ok(())
+        let mut first = None;
+        let (mut read, mut lost) = (0_usize, 0_usize);
+        self.resolver.next_page();
+        self.resolver.take_partial();
+        let partial = self.visit_contents(index, |result| {
+            let (object, bytes) = match result {
+                Ok((object, _, bytes)) => (object, bytes),
+                Err(failure) if failure.code.is_recoverable() => {
+                    lost += 1;
+                    first.get_or_insert(failure);
+                    return Ok(());
+                }
+                Err(failure) => return Err(failure),
+            };
+            read += 1;
+            let mut append = || {
+                if !bytes.is_empty() {
+                    spans.push((data.len(), object))?;
+                    let needed = data.len().checked_add(bytes.len()).ok_or(Error::Limit)?;
+                    data.grow_to(needed, data.capacity().saturating_mul(2))?;
+                    data.extend_from_slice(bytes)?;
+                }
+                Ok(())
+            };
+            append().map_err(|code| error(code, Some(object), None))
         })?;
+        if let Some(failure) = first.filter(|_| read == 0) {
+            return Err(failure);
+        }
         let page = &self.pages[index];
+        let mut warnings = page.warnings.clone();
+        warnings.extend(partial.then(|| Warning::of(WarningCause::PartialContent)));
+        warnings.extend((lost > 0).then(|| Warning::of(WarningCause::PartialPage)));
         let empty = Dict::new();
         let resources = page
             .resources
@@ -343,7 +452,7 @@ impl<'a> PdfDocument<'a> {
         if source.is_some() {
             interpreter.trace = Trace::new(data.pool(), page.visible);
         }
-        let scene = interpreter
+        let mut scene = interpreter
             .read(page.object, &data, &spans, resources, page.geometry)
             .map_err(|code| {
                 let (object, offset) = interpreter
@@ -361,6 +470,10 @@ impl<'a> PdfDocument<'a> {
             *slot = interpreter
                 .trace
                 .finish(scene.events.len(), scene.clips.len());
+        }
+        if !warnings.is_empty() {
+            warnings.append(&mut scene.warnings);
+            scene.warnings = warnings;
         }
         Ok(scene)
     }
@@ -396,6 +509,27 @@ impl<'a> PdfDocument<'a> {
         index: usize,
         mut visit: impl FnMut(ObjectRef, Option<usize>, &[u8]) -> Result<()>,
     ) -> std::result::Result<(), ReadError> {
+        self.visit_contents(index, |result| {
+            let (object, offset, bytes) = result?;
+            visit(object, offset, bytes).map_err(|code| ReadError {
+                stage: Stage::Contents,
+                page_index: Some(index),
+                object: Some(object),
+                offset,
+                ..read_error(code, 0)
+            })
+        })
+        .map(drop)
+    }
+
+    /// 依序交付各內容串流或其錯誤。`visit` 回傳錯誤時停止，回傳值為是否有解碼不完整的串流。
+    fn visit_contents(
+        &mut self,
+        index: usize,
+        mut visit: impl FnMut(
+            std::result::Result<(ObjectRef, Option<usize>, &[u8]), ReadError>,
+        ) -> std::result::Result<(), ReadError>,
+    ) -> std::result::Result<bool, ReadError> {
         let error = |code, object, offset| ReadError {
             stage: Stage::Contents,
             code,
@@ -412,40 +546,52 @@ impl<'a> PdfDocument<'a> {
         self.resolver
             .check_cancel()
             .map_err(|code| error(code, Some(page.object), None))?;
+        if let Some(code) = page.failure {
+            visit(Err(ReadError {
+                stage: Stage::PageTree,
+                ..error(code, Some(page.object), None)
+            }))?;
+            return Ok(false);
+        }
+        let mut partial = false;
         for &id in &page.contents {
             let failure = |code, object, offset| error(code, Some(object), offset);
-            self.resolver
-                .check_cancel()
-                .map_err(|code| failure(code, id, self.resolver.offset(id)))?;
             let shared = self.shared_contents.get_mut(&id);
             if let Some((object, bytes)) =
                 shared.as_ref().and_then(|stream| stream.decoded.as_ref())
             {
-                let offset = self.resolver.offset(*object);
-                visit(*object, offset, bytes).map_err(|code| failure(code, *object, offset))?;
+                partial |= shared.as_ref().is_some_and(|stream| stream.partial);
+                visit(Ok((*object, self.resolver.offset(*object), bytes)))?;
                 continue;
             }
-            let object = self
-                .resolver
-                .dereference(id)
-                .map_err(|code| failure(code, id, self.resolver.offset(id)))?;
+            let object = match self.resolver.dereference(id) {
+                Ok(object) => object,
+                Err(code) => {
+                    visit(Err(failure(code, id, self.resolver.offset(id))))?;
+                    continue;
+                }
+            };
             let offset = self.resolver.offset(object.id);
-            let bytes = self
-                .resolver
-                .decode(&object)
-                .map_err(|code| failure(code, object.id, offset))?;
+            let bytes = match self.resolver.decode(&object) {
+                Ok(bytes) => bytes,
+                Err(code) => {
+                    visit(Err(failure(code, object.id, offset)))?;
+                    continue;
+                }
+            };
+            let damaged = self.resolver.take_partial();
+            partial |= damaged;
             let charged = bytes.charged();
             let cache_limit = self.resolver.buffer_usage().limit / 4;
             if let Some(stream) =
                 shared.filter(|_| charged <= cache_limit.saturating_sub(self.cached_content_bytes))
             {
                 self.cached_content_bytes += charged;
+                stream.partial = damaged;
                 let entry = stream.decoded.insert((object.id, bytes));
-                visit(object.id, offset, &entry.1)
-                    .map_err(|code| failure(code, object.id, offset))?;
+                visit(Ok((object.id, offset, &entry.1)))?;
             } else {
-                visit(object.id, offset, &bytes)
-                    .map_err(|code| failure(code, object.id, offset))?;
+                visit(Ok((object.id, offset, &bytes)))?;
             }
         }
         if !page.contents_visited {
@@ -462,7 +608,7 @@ impl<'a> PdfDocument<'a> {
             }
             page.contents_visited = true;
         }
-        Ok(())
+        Ok(partial)
     }
 }
 
@@ -484,6 +630,8 @@ struct Inherited {
     media: Option<PageBox>,
     crop: Option<PageBox>,
     rotate: Option<Rotation>,
+    /// 角度不是 90 的倍數，視為不旋轉。
+    odd_rotation: bool,
     resources: Option<Resources>,
 }
 
@@ -496,36 +644,74 @@ struct PageTree<'a> {
 }
 
 impl<'a> PageTree<'a> {
+    fn new(resolver: Resolver<'a>, limits: Limits) -> Self {
+        Self {
+            resolver,
+            pages: Vec::new(),
+            content_refs_left: MAX_ENTRIES,
+            visited: HashSet::new(),
+            limits,
+        }
+    }
+
+    fn finish(
+        self,
+        structure: FileStructure,
+        shared_contents: SharedContents<'a>,
+    ) -> PdfDocument<'a> {
+        let rebuilt = self.resolver.is_rebuilt().then(Warning::rebuilt);
+        let prohibited = !self.resolver.allows_copying();
+        let prohibited = prohibited.then(Warning::copying_prohibited);
+        PdfDocument {
+            structure,
+            resolver: self.resolver,
+            pages: self.pages,
+            shared_contents,
+            cached_content_bytes: 0,
+            limits: self.limits,
+            warnings: rebuilt.into_iter().chain(prohibited).collect(),
+        }
+    }
+
     /// 列出所有頁面，並找出多頁共用的內容串流。
     fn read(&mut self) -> std::result::Result<SharedContents<'a>, ReadError> {
         let root = self.resolver.root();
         let pages = self.catalog(root).map_err(|code| self.error(root, code))?;
-        self.walk(pages, None, &Inherited::default(), 0)?;
+        self.walk(pages, &Inherited::default(), 0)?;
         if self.pages.is_empty() {
             return Err(self.error(pages, Error::Malformed));
         }
+        // 所有頁面都無法讀取時才算整份失敗。
+        if self.pages.iter().all(|page| page.failure.is_some()) {
+            let page = &self.pages[0];
+            let mut error = self.error(page.object, page.failure.unwrap_or(Error::Malformed));
+            error.page_index = Some(0);
+            return Err(error);
+        }
         let mut shared = SharedContents::new();
         for &id in self.pages.iter().flat_map(|page| &page.contents) {
-            shared
-                .try_reserve(1)
-                .map_err(|_| self.error(id, Error::Limit))?;
+            if shared.try_reserve(1).is_err() {
+                return Err(self.error(id, Error::Limit));
+            }
             shared.entry(id).or_default().remaining += 1;
         }
         shared.retain(|_, stream| stream.remaining > 1);
         Ok(shared)
     }
 
-    fn error(&self, id: ObjectRef, code: Error) -> ReadError {
+    fn error(&mut self, id: ObjectRef, code: Error) -> ReadError {
+        let feature = self.resolver.take_feature();
         ReadError {
             stage: Stage::PageTree,
             code,
             page_index: None,
             object: Some(id),
             offset: self.resolver.offset(id),
-            feature: self
-                .resolver
-                .take_feature()
-                .filter(|_| code == Error::Unsupported),
+            feature: match code {
+                Error::Unsupported => feature,
+                Error::Limit => self.resolver.take_exceeded(),
+                _ => None,
+            },
             header: None,
         }
     }
@@ -533,8 +719,7 @@ impl<'a> PageTree<'a> {
     fn catalog(&mut self, id: ObjectRef) -> Result<ObjectRef> {
         let catalog = self.resolver.dereference(id)?;
         let dict = catalog.value.dict()?;
-        let kind = name(&mut self.resolver, dict, b"Type")?;
-        if catalog.has_stream() || kind.as_deref() != Some(b"Catalog") {
+        if catalog.has_stream() {
             return Err(Error::Malformed);
         }
         required(dict, b"Pages")?.reference()
@@ -543,30 +728,35 @@ impl<'a> PageTree<'a> {
     fn walk(
         &mut self,
         id: ObjectRef,
-        parent: Option<ObjectRef>,
         inherited: &Inherited,
         depth: usize,
     ) -> std::result::Result<(), ReadError> {
         let (owner, fields) = self
-            .node(id, parent, inherited, depth)
+            .node(id, inherited, depth)
             .map_err(|code| self.error(id, code))?;
         let dict = owner.dict().map_err(|code| self.error(id, code))?;
-        let kind = name(&mut self.resolver, dict, b"Type");
-        match kind.as_ref().map(Option::as_deref) {
-            Ok(Some(b"Pages")) => self.branch(id, dict, &fields, depth),
-            Ok(Some(b"Page")) if parent.is_some() => self.leaf(id, dict, fields).map_err(|code| {
-                let mut error = self.error(id, code);
-                error.page_index = Some(self.pages.len());
-                error
-            }),
-            _ => Err(self.error(id, Error::Malformed)),
+        let kind = tolerate(name(&mut self.resolver, dict, b"Type"))
+            .map_err(|code| self.error(id, code))?
+            .flatten();
+        // 類型缺少或錯誤時，由是否有 `Kids` 判斷。
+        let is_branch = match kind.as_deref() {
+            Some(b"Pages") => true,
+            Some(b"Page") => false,
+            _ => field(dict, b"Kids").is_some(),
+        };
+        if is_branch {
+            return self.branch(id, dict, &fields, depth);
         }
+        self.leaf(id, dict, fields).map_err(|code| {
+            let mut error = self.error(id, code);
+            error.page_index = Some(self.pages.len());
+            error
+        })
     }
 
     fn node(
         &mut self,
         id: ObjectRef,
-        parent: Option<ObjectRef>,
         inherited: &Inherited,
         depth: usize,
     ) -> Result<(Rc<Value>, Inherited)> {
@@ -581,8 +771,7 @@ impl<'a> PageTree<'a> {
         self.visited.insert(id);
         let node = self.resolver.resolve(id)?;
         let dict = node.value.dict()?;
-        if node.has_stream() || field(dict, b"Parent").map(Value::reference).transpose()? != parent
-        {
+        if node.has_stream() {
             return Err(Error::Malformed);
         }
         let fields = self.inherit(&node.value, dict, inherited)?;
@@ -599,39 +788,94 @@ impl<'a> PageTree<'a> {
         let (count, kids) = self
             .branch_values(dict)
             .map_err(|code| self.error(id, code))?;
+        // 數量只用來提早發現過大的檔案，以實際走訪的頁面為準。
         if count > self.limits.pages.min(4096) {
-            return Err(self.error(id, Error::Limit));
+            let code = self.resolver.exceed("頁數超過 4,096 頁");
+            return Err(self.error(id, code));
         }
         let kids = kids
             .as_deref()
             .or_else(|| dict.get(b"Kids".as_slice()))
             .ok_or_else(|| self.error(id, Error::Malformed))?;
-        let start = self.pages.len();
         for child in kids.array().map_err(|code| self.error(id, code))? {
-            let child = child.reference().map_err(|code| self.error(id, code))?;
-            self.walk(child, Some(id), fields, depth + 1)?;
-        }
-        if self.pages.len() - start != count {
-            return Err(self.error(id, Error::Malformed));
+            let (child, walked) = match child.reference() {
+                Ok(child) => (child, self.walk(child, fields, depth + 1)),
+                Err(code) => (id, Err(self.error(id, code))),
+            };
+            match walked {
+                // 以空白頁保留位置，其他頁的頁碼才不會改變。
+                Err(error) if error.code.is_recoverable() => {
+                    self.lose(child, error.code, fields)
+                        .map_err(|code| self.error(child, code))?;
+                }
+                walked => walked?,
+            }
         }
         Ok(())
     }
 
+    /// 加入一個無法讀取的頁面。
+    fn lose(&mut self, id: ObjectRef, code: Error, fields: &Inherited) -> Result<()> {
+        self.page(id, fields.clone(), 1., Err(code))
+    }
+
     fn branch_values(&mut self, dict: &Dict) -> Result<(usize, Option<Rc<Value>>)> {
-        let count = self
-            .field_with(dict, b"Count", Value::unsigned)?
-            .ok_or(Error::Malformed)?;
+        let count = tolerate(self.field_with(dict, b"Count", Value::unsigned))?;
+        let count = count.flatten().unwrap_or(0);
         let kids = self.resolver.direct_value(required(dict, b"Kids")?)?;
         Ok((count, kids))
     }
 
     fn leaf(&mut self, id: ObjectRef, dict: &Dict, fields: Inherited) -> Result<()> {
+        let unit = tolerate(self.field_with(dict, b"UserUnit", Value::number))?;
+        let contents = self.contents(dict);
+        let unit = unit.flatten().filter(|unit| unit.is_finite() && *unit > 0.);
+        self.page(id, fields, unit.unwrap_or(1.), contents)
+    }
+
+    /// 加入一頁。頁框無效時改用預設尺寸，`contents` 無法讀取時只保留頁面的位置。
+    fn page(
+        &mut self,
+        id: ObjectRef,
+        fields: Inherited,
+        unit: f64,
+        contents: Result<(Vec<ObjectRef>, bool)>,
+    ) -> Result<()> {
         if self.pages.len() >= self.limits.pages.min(4096) {
-            return Err(Error::Limit);
+            return Err(self.resolver.exceed("頁數超過 4,096 頁"));
         }
-        let media = fields.media.ok_or(Error::Malformed)?;
-        let crop = fields.crop.unwrap_or(media);
-        let (media_box, crop_box) = (media.value, crop.value);
+        let (contents, complete, failure) = match contents {
+            Ok((contents, complete)) => (contents, complete, None),
+            Err(code) if code.is_recoverable() => (Vec::new(), true, Some(code)),
+            Err(code) => return Err(code),
+        };
+        let mut warnings = Vec::new();
+        let rotation = fields.rotate.unwrap_or(Rotation::R0);
+        let boxes = fields.media.and_then(|media| {
+            let crop = fields.crop.unwrap_or(media);
+            // 裁切框無效或與媒體框沒有交集時不裁切。
+            [(media, crop), (media, media)]
+                .into_iter()
+                .find_map(|(media, crop)| {
+                    let geometry = geometry(media.value, crop.value, unit, rotation)?;
+                    Some((media, crop, geometry))
+                })
+        });
+        let (media, crop, geometry) = if let Some(found) = boxes {
+            found
+        } else {
+            warnings.push(Warning::of(WarningCause::DefaultPageSize));
+            let value = [0., 0., 612., 792.];
+            let letter = PageBox { value, exact: None };
+            let geometry = geometry(value, value, 1., rotation).ok_or(Error::Malformed)?;
+            (letter, letter, geometry)
+        };
+        if fields.odd_rotation {
+            warnings.push(Warning::of(WarningCause::IgnoredRotation));
+        }
+        if !complete {
+            warnings.push(Warning::of(WarningCause::PartialPage));
+        }
         let visible = media.exact.zip(crop.exact).and_then(|(m, c)| {
             Some([
                 pick(m[0], c[0], Ordering::Greater)?,
@@ -640,46 +884,36 @@ impl<'a> PageTree<'a> {
                 pick(m[3], c[3], Ordering::Less)?,
             ])
         });
-        let geometry = Geometry {
-            visible: [
-                media_box[0].max(crop_box[0]),
-                media_box[1].max(crop_box[1]),
-                media_box[2].min(crop_box[2]),
-                media_box[3].min(crop_box[3]),
-            ],
-            unit: self
-                .field_with(dict, b"UserUnit", Value::number)?
-                .unwrap_or(1.0),
-            rotation: fields.rotate.unwrap_or(Rotation::R0),
-        };
-        geometry.display([geometry.visible[0], geometry.visible[1]])?;
-        let contents = self.contents(dict)?;
         push(
             &mut self.pages,
             PageSpec {
                 object: id,
-                media_box,
-                crop_box,
+                media_box: media.value,
+                crop_box: crop.value,
                 geometry,
                 resources: fields.resources,
                 contents,
                 contents_visited: false,
                 visible,
+                warnings,
+                failure,
             },
         )
     }
 
-    fn contents(&mut self, dict: &Dict) -> Result<Vec<ObjectRef>> {
+    /// 內容串流的參照，以及是否全部有效。
+    fn contents(&mut self, dict: &Dict) -> Result<(Vec<ObjectRef>, bool)> {
         let mut contents = Vec::new();
+        let mut complete = true;
         let Some(value) = field(dict, b"Contents") else {
-            return Ok(contents);
+            return Ok((contents, true));
         };
         let resolved = if let Value::Ref(id) = value {
             let object = self.resolver.dereference(*id)?;
             if object.has_stream() {
                 self.charge_content_refs(1)?;
                 push(&mut contents, *id)?;
-                return Ok(contents);
+                return Ok((contents, true));
             }
             Some(object.value)
         } else {
@@ -691,11 +925,14 @@ impl<'a> PageTree<'a> {
                 let array = array.array()?;
                 self.charge_content_refs(array.len())?;
                 for value in array {
-                    push(&mut contents, value.reference()?)?;
+                    match value.reference() {
+                        Ok(id) => push(&mut contents, id)?,
+                        Err(_) => complete &= matches!(value, Value::Null),
+                    }
                 }
             }
         }
-        Ok(contents)
+        Ok((contents, complete))
     }
 
     fn charge_content_refs(&mut self, count: usize) -> Result<()> {
@@ -712,26 +949,32 @@ impl<'a> PageTree<'a> {
         dict: &Dict,
         previous: &Inherited,
     ) -> Result<Inherited> {
-        let media = self.field_box(dict, b"MediaBox")?.or(previous.media);
-        let crop = self.field_box(dict, b"CropBox")?.or(previous.crop);
-        let rotate = self
-            .field_with(dict, b"Rotate", rotation)?
-            .or(previous.rotate);
+        let media = tolerate(self.field_box(dict, b"MediaBox"))?.flatten();
+        let crop = tolerate(self.field_box(dict, b"CropBox"))?.flatten();
+        let (rotate, odd_rotation) = match self.field_with(dict, b"Rotate", rotation) {
+            Ok(None) => (previous.rotate, previous.odd_rotation),
+            Ok(rotate) => (rotate, false),
+            Err(code) if code.is_recoverable() => (Some(Rotation::R0), true),
+            Err(code) => return Err(code),
+        };
         let resources = match field(dict, b"Resources") {
+            // 無法讀取時視為沒有資源，引用到的內容各自回報。
             Some(value) => {
-                let resources = match self.resolver.direct_value(value)? {
-                    Some(value) => Resources::Indirect(value),
-                    None => Resources::Direct(Rc::clone(owner)),
-                };
-                resources.dict()?;
-                Some(resources)
+                let direct = tolerate(self.resolver.direct_value(value))?;
+                direct
+                    .map(|direct| match direct {
+                        Some(value) => Resources::Indirect(value),
+                        None => Resources::Direct(Rc::clone(owner)),
+                    })
+                    .filter(|resources| resources.dict().is_ok())
             }
             None => previous.resources.clone(),
         };
         Ok(Inherited {
-            media,
-            crop,
+            media: media.or(previous.media),
+            crop: crop.or(previous.crop),
             rotate,
+            odd_rotation,
             resources,
         })
     }
@@ -778,6 +1021,22 @@ impl<'a> PageTree<'a> {
             })
             .transpose()
     }
+}
+
+/// 頁面的可見範圍。沒有面積或數值無效時為 `None`。
+fn geometry(media: [f64; 4], crop: [f64; 4], unit: f64, rotation: Rotation) -> Option<Geometry> {
+    let geometry = Geometry {
+        visible: [
+            media[0].max(crop[0]),
+            media[1].max(crop[1]),
+            media[2].min(crop[2]),
+            media[3].min(crop[3]),
+        ],
+        unit,
+        rotation,
+    };
+    let [left, bottom, ..] = geometry.visible;
+    geometry.display([left, bottom]).is_ok().then_some(geometry)
 }
 
 fn rotation(value: &Value) -> Result<Rotation> {
@@ -1403,10 +1662,9 @@ mod replay_tests {
             &embedded,
         );
         let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
-        assert_eq!(
-            doc.read_scene(0).expect_err("越界字形不是空白").code,
-            Error::Malformed
-        );
+        // 不存在的字形保留文字，但不當成空白。
+        let scene = doc.read_scene(0).expect("保留文字事件");
+        assert_eq!(scene.missing, ["缺少字形的字型 Synthetic"]);
     }
 
     const SPACE_ENCODING: &str = "/Encoding /WinAnsiEncoding";
@@ -1532,10 +1790,9 @@ mod replay_tests {
         );
         let cancel = AtomicBool::new(false);
         let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
-        assert_eq!(
-            doc.read_scene(0).expect_err("空字型程式").code,
-            Error::Malformed
-        );
+        let scene = doc.read_scene(0).expect("保留文字事件");
+        assert_eq!(scene.blank_substitutions().total, 0);
+        assert_eq!(scene.missing, ["缺少字形的字型 External"]);
     }
 
     #[test]
@@ -1694,7 +1951,7 @@ mod replay_tests {
     }
 
     #[test]
-    fn substituted_space_cannot_supply_a_text_clip() {
+    fn substituted_space_does_not_clip() {
         let font = external_font(SPACE_ENCODING, SPACE_WIDTHS, SPACE_DESCRIPTOR);
         for mode in 4..=7 {
             let bytes = pdf_with_resources(
@@ -1705,13 +1962,14 @@ mod replay_tests {
             );
             let cancel = AtomicBool::new(false);
             let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
-            let error = doc.read_scene(0).expect_err("裁切仍需要原始輪廓");
-            assert_eq!(error.code, Error::Unsupported);
+            let scene = doc.read_scene(0).expect("保留文字事件");
+            assert_eq!(scene.warnings, []);
+            assert!(scene.clips.is_empty(), "空白沒有裁切範圍");
         }
     }
 
     #[test]
-    fn text_clip_rejects_unresolved_outline_even_for_byte_twenty_hex() {
+    fn unresolved_text_clip_is_reported_even_for_byte_twenty_hex() {
         let bytes = pdf_with_resources(
             "BT /F 10 Tf 7 Tr <20> Tj ET 1 1 2 2 re f",
             0,
@@ -1720,8 +1978,9 @@ mod replay_tests {
         );
         let cancel = AtomicBool::new(false);
         let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
-        let error = doc.read_scene(0).expect_err("必要的裁切輪廓缺失");
-        assert_eq!(error.code, Error::Unsupported);
+        let scene = doc.read_scene(0).expect("保留文字與圖形");
+        let causes: Vec<_> = scene.warnings.iter().map(|warning| warning.cause).collect();
+        assert_eq!(causes, [crate::content::WarningCause::MissingGlyphs]);
     }
 
     #[test]

@@ -20,7 +20,9 @@ use crate::{Cluster, Error, Geometry, Limits, Mapping, Result, Source};
 mod annotation;
 mod layers;
 mod pattern;
+mod recover;
 
+use annotation::recoverable;
 pub use annotation::{Annotation, AnnotationKind, Link, Warning, WarningCause};
 pub(crate) use layers::Layers;
 pub use pattern::{Gradient, Group, Outline, Shade, Shading, SoftMask, StrokeClip, Tile};
@@ -728,6 +730,10 @@ pub(crate) struct Interpreter<'r, 'pdf> {
     substitutions: Vec<FontSubstitution>,
     drawn: Vec<Annotation>,
     warnings: Vec<Warning>,
+    /// 尚未結束的隱藏圖層數。其中的瑕疵不必警告。
+    muted: usize,
+    /// 替代無法使用的字型。
+    fallback: Option<Rc<Font>>,
     links: Vec<Link>,
     fonts: HashMap<ObjectRef, Rc<Font>>,
     images: HashMap<crate::image::CacheKey, Rc<crate::image::ImageAsset>>,
@@ -764,6 +770,24 @@ enum StreamKind {
     CharProc,
 }
 
+impl Scene {
+    /// 沒有內容的頁面。
+    pub(crate) fn blank(geometry: Geometry, warnings: Vec<Warning>) -> Self {
+        Self {
+            geometry,
+            events: Vec::new(),
+            clips: Vec::new(),
+            masks: Vec::new(),
+            missing: Vec::new(),
+            installable: false,
+            substitutions: Vec::new(),
+            annotations: Vec::new(),
+            warnings,
+            links: Vec::new(),
+        }
+    }
+}
+
 impl<'r, 'pdf> Interpreter<'r, 'pdf> {
     pub(crate) fn new(resolver: &'r mut Resolver<'pdf>, limits: Limits, page: u32) -> Self {
         let cancel = resolver.cancel_flag();
@@ -782,6 +806,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             substitutions: Vec::new(),
             drawn: Vec::new(),
             warnings: Vec::new(),
+            muted: 0,
+            fallback: None,
             links: Vec::new(),
             fonts: HashMap::new(),
             images: HashMap::new(),
@@ -827,8 +853,13 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         )
     }
 
-    fn note_missing(&mut self, font: &Font) -> Result<()> {
-        self.installable |= *font.absence() == Absence::Missing(true);
+    fn note_missing(&mut self, font: &Rc<Font>) -> Result<()> {
+        // 替代用的字型不是檔案要求的字型，不能只因它未安裝就拒絕整頁。
+        let requested = !self
+            .fallback
+            .as_ref()
+            .is_some_and(|fallback| Rc::ptr_eq(fallback, font));
+        self.installable |= requested && *font.absence() == Absence::Missing(true);
         if self.missing.len() < MAX_MISSING {
             let text = missing(font);
             if !self.missing.contains(&text) {
@@ -855,8 +886,13 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             },
             ..Graphics::default()
         };
-        self.stream(data, spans, resources, graphics, 0, StreamKind::Content)?;
-        self.annotations(page, resources, geometry)?;
+        // 各運算子的錯誤已就地處理，這裡只剩無法繼續解讀的情況。
+        if let Err(code) = self.stream(data, spans, resources, graphics, 0, StreamKind::Content) {
+            self.excuse(code, WarningCause::PartialPage, "內容中斷")?;
+        }
+        if let Err(code) = self.annotations(page, resources, geometry) {
+            self.excuse(code, WarningCause::PartialPage, "註解")?;
+        }
         Ok(Scene {
             geometry,
             events: std::mem::take(&mut self.events),
@@ -871,6 +907,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         })
     }
 
+    #[expect(clippy::too_many_lines, reason = "依序讀取運算元並執行運算子")]
     fn stream(
         &mut self,
         data: &[u8],
@@ -881,7 +918,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         kind: StreamKind,
     ) -> Result<()> {
         let mut meter = Meter::new(self.cancel, 64).retaining(&self.resolver.pool());
-        let mut parser = Parser::new(data, 0, &mut meter).without_references();
+        let mut parser = Parser::new(data, 0, &mut meter).lenient();
         let mut frame = Frame {
             graphics,
             ..Frame::default()
@@ -907,19 +944,28 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 byte,
                 b'/' | b'(' | b'<' | b'[' | b'+' | b'-' | b'.' | b'0'..=b'9'
             ) {
-                if args.len() >= 64 {
-                    return Err(Error::Limit);
+                match parser.value() {
+                    Ok(value) => operand(&mut args, value)?,
+                    Err(code) => {
+                        self.excuse(code, WarningCause::SkippedContent, "無效的運算元")?;
+                        if parser.pos == position {
+                            parser.advance(1)?;
+                        }
+                    }
                 }
-                push(&mut args, parser.value()?)?;
                 last_operand = Some((object, position - start));
                 continue;
             }
-            let op = parser.word()?;
-            if matches!(op, b"true" | b"false" | b"null") {
-                if args.len() >= 64 {
-                    return Err(Error::Limit);
+            let op = match parser.word() {
+                Err(Error::Malformed) => {
+                    // 單獨的括號不屬於任何運算元。
+                    parser.advance(1)?;
+                    continue;
                 }
-                push(
+                op => op?,
+            };
+            if matches!(op, b"true" | b"false" | b"null") {
+                operand(
                     &mut args,
                     match op {
                         b"true" => Value::True,
@@ -933,13 +979,13 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             if usize::try_from(self.ops).map_err(|_| Error::Limit)?
                 > self.limits.ops_per_page.min(2_000_000)
             {
-                return Err(Error::Limit);
+                return Err(self.resolver.exceed("這一頁的繪圖指令超過 2,000,000 個"));
             }
             if self.ops % 1024 == 0 {
                 cancelled(self.cancel)?;
             }
             let (source_object, source_offset) = if matches!(op, b"Tj" | b"TJ" | b"'" | b"\"") {
-                last_operand.ok_or(Error::Malformed)?
+                last_operand.unwrap_or((object, position - start))
             } else {
                 (object, position - start)
             };
@@ -951,32 +997,41 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 op: self.ops,
                 offset: u32::try_from(source_offset).map_err(|_| Error::Limit)?,
             };
-            if expect_metrics {
-                frame.graphics.uncolored = uncolored(op, &args)?;
-                expect_metrics = false;
+            let metrics = std::mem::take(&mut expect_metrics)
+                .then(|| uncolored(op, &args).ok())
+                .flatten();
+            if let Some(uncolored) = metrics {
+                frame.graphics.uncolored = uncolored;
             } else if op == b"BI" {
-                empty(&args)?;
                 self.inline_image(&mut parser, data, resources, &frame.graphics, source)?;
             } else {
-                self.apply(op, &args, resources, &mut frame, source)?;
+                let before = self.checkpoint(&frame);
+                if let Err(code) = self.apply(op, &args, resources, &mut frame, source) {
+                    let failed = (op, args.as_slice());
+                    self.recover(code, failed, resources, &mut frame, source, &before)?;
+                }
             }
             args.clear();
             last_operand = None;
         }
-        if expect_metrics
-            || !args.is_empty()
-            || frame.text.is_some()
-            || !frame.saved.is_empty()
-            || !frame.marked.is_empty()
-        {
-            return Err(Error::Malformed);
+        if frame.text.is_some() || !frame.marked.is_empty() {
+            let (object, offset) = self.current.ok_or(Error::Malformed)?;
+            let source = Source {
+                page: self.page,
+                object: object.number,
+                generation: object.generation,
+                invocation,
+                op: self.ops,
+                offset: u32::try_from(offset).map_err(|_| Error::Limit)?,
+            };
+            self.close(resources, &mut frame, source)?;
         }
         cancelled(self.cancel)
     }
 
     fn event(&mut self, event: Event, state: State, data: &[Id]) -> Result<()> {
         if self.events.len() + self.clips.len() >= 500_000 {
-            return Err(Error::Limit);
+            return Err(self.resolver.exceed("這一頁的圖形與文字超過 500,000 個"));
         }
         self.tally(&event);
         self.trace.record(state, data);
@@ -1056,7 +1111,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
 
     fn save_clip(&mut self, parent: Option<usize>, shape: ClipShape, data: &[Id]) -> Result<usize> {
         if self.events.len() + self.clips.len() >= 500_000 {
-            return Err(Error::Limit);
+            return Err(self.resolver.exceed("這一頁的圖形與文字超過 500,000 個"));
         }
         let id = self.clips.len();
         push(&mut self.clips, ClipNode { parent, shape })?;
@@ -1103,6 +1158,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         }
         // 繪製使用裁切生效前的狀態。
         if let Some(g) = old {
+            let mark = self.mark();
             let stroke =
                 matches!(op, b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*").then_some(g.stroke);
             let fill = (!matches!(op, b"S" | b"s")).then_some((
@@ -1136,7 +1192,15 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
                 stroke_alpha: g.stroke_alpha,
             };
             if patterned {
-                self.patterned_path(event, &g)?;
+                let tally = self.painting.tally;
+                if let Err(code) = self.patterned_path(event, &g) {
+                    // 本次的裁切已生效，只移除沒有畫完的圖樣。
+                    if recoverable(code) {
+                        self.rollback(&mark);
+                        self.painting.tally = tally;
+                    }
+                    self.excuse(code, WarningCause::SkippedContent, "圖樣")?;
+                }
             } else {
                 self.event(Event::Path(event), g.exact, &path.exact)?;
             }
@@ -1180,21 +1244,19 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         if let Some(value) = field(dict, b"Matrix") {
             let direct = self.resolver.settled(value)?;
             let value = direct.as_deref().unwrap_or(value);
-            graphics.transform = graphics
-                .transform
-                .compose(Matrix(numbers(value.array()?)?))?;
-            let local = self.trace.values(value.array()?);
+            let local = recover::usable(value.array().and_then(numbers).map(Matrix))?;
+            graphics.transform = graphics.transform.compose(local)?;
+            let local = self.trace.values(value.array().unwrap_or_default());
             graphics.exact.ctm = self.trace.compose(graphics.exact.ctm, local);
         }
-        let bbox = required(dict, b"BBox")?;
-        let direct = self.resolver.settled(bbox)?;
-        let bbox = direct.as_deref().unwrap_or(bbox).array()?;
-        let [l, b, r, t] = numbers(bbox)?;
-        let corners = self.trace.values(bbox);
-        let exact = self.trace.corners(graphics.exact.ctm, corners);
-        let mut rectangle = PathBuilder::default();
-        rectangle.rectangle(graphics.transform, [l, b, r - l, t - b], exact)?;
-        self.path_clip(&mut graphics, &rectangle, FillRule::NonZero)?;
+        if let Some(bbox) = self.form_box(dict)? {
+            let [l, b, r, t] = numbers(&bbox)?;
+            let corners = self.trace.values(&bbox);
+            let exact = self.trace.corners(graphics.exact.ctm, corners);
+            let mut rectangle = PathBuilder::default();
+            rectangle.rectangle(graphics.transform, [l, b, r - l, t - b], exact)?;
+            self.path_clip(&mut graphics, &rectangle, FillRule::NonZero)?;
+        }
         graphics.base = graphics.transform;
         match dict.get(b"Group".as_slice()) {
             Some(group) => self.group(group, object, resources, graphics),
@@ -1215,7 +1277,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             return Err(Error::Malformed);
         }
         if self.active_forms.len() >= self.limits.form_depth.min(32) {
-            return Err(Error::Limit);
+            return Err(self.resolver.exceed("圖形互相引用超過 32 層"));
         }
         let empty = Dict::new();
         let value = object.value.dict()?.get(b"Resources".as_slice());
@@ -1230,7 +1292,9 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             .transpose()?
             .or(fallback)
             .unwrap_or(&empty);
+        self.resolver.take_partial();
         let data = self.resolver.decode(object)?;
+        self.note_partial(WarningCause::PartialContent)?;
         self.invocations = self.invocations.checked_add(1).ok_or(Error::Limit)?;
         push(&mut self.active_forms, id)?;
         let done = self.stream(&data, &[(0, id)], local, graphics, self.invocations, kind);
@@ -1254,17 +1318,22 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             object,
             source.invocation,
             graphics.fill,
-        )?;
+        );
+        let key = match key {
+            Ok(key) => key,
+            Err(code) => return self.blank_image(code, graphics, source),
+        };
         let asset = if let Some(asset) = self.images.get(&key) {
             Rc::clone(asset)
         } else {
-            let asset = Rc::new(crate::image::load(
-                self.resolver,
-                object,
-                resources,
-                graphics.fill,
-                remaining,
-            )?);
+            self.resolver.take_partial();
+            let loaded =
+                crate::image::load(self.resolver, object, resources, graphics.fill, remaining);
+            let asset = match loaded {
+                Ok(asset) => Rc::new(asset),
+                Err(code) => return self.blank_image(code, graphics, source),
+            };
+            self.note_partial(WarningCause::PartialImage)?;
             self.images.try_reserve(1).map_err(|_| Error::Limit)?;
             self.images.insert(key, Rc::clone(&asset));
             asset
@@ -1274,6 +1343,24 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
     }
 
     fn inline_image(
+        &mut self,
+        parser: &mut Parser<'_, '_, '_>,
+        stream: &[u8],
+        resources: &Dict,
+        graphics: &Graphics,
+        source: Source,
+    ) -> Result<()> {
+        let start = parser.pos;
+        self.resolver.take_partial();
+        let drawn = self.read_inline_image(parser, stream, resources, graphics, source);
+        let Err(code) = drawn else {
+            return self.note_partial(WarningCause::PartialImage);
+        };
+        self.blank_image(code, graphics, source)?;
+        Self::skip_inline_image(parser, stream, start)
+    }
+
+    fn read_inline_image(
         &mut self,
         parser: &mut Parser<'_, '_, '_>,
         stream: &[u8],
@@ -1306,8 +1393,12 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             remaining,
         )?;
         parser.advance(consumed)?;
-        if !parser.peek().is_some_and(crate::syntax::is_pdf_whitespace) || parser.word()? != b"EI" {
-            return Err(Error::Malformed);
+        let end = parser.pos;
+        if !parser.peek().is_some_and(crate::syntax::is_pdf_whitespace)
+            || !matches!(parser.word(), Ok(b"EI"))
+        {
+            // 圖片已完整取得，只是資料之後還有多餘的內容。
+            Self::skip_inline_image(parser, stream, end)?;
         }
         let interpolate = crate::image::interpolate(self.resolver, &dict)?;
         self.commit_image(Rc::new(asset), graphics, source, interpolate)
@@ -1362,6 +1453,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         let trace = &mut self.trace;
         // 遮罩內容的解譯需要整個直譯器，先取出字典。
         let mut mask = None;
+        let mut ignored = None;
         resource(
             self.resolver,
             resources,
@@ -1370,52 +1462,64 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             |resolver, value| {
                 with_value(resolver, value, |resolver, value| {
                     for (key, val) in value.dict()? {
-                        let direct = match key.as_slice() {
-                            b"ca" | b"CA" | b"LW" | b"LC" | b"LJ" | b"ML" | b"D" => {
-                                resolver.settled(val)?
+                        let applied = (|| {
+                            let direct = match key.as_slice() {
+                                b"ca" | b"CA" | b"LW" | b"LC" | b"LJ" | b"ML" | b"D" => {
+                                    resolver.settled(val)?
+                                }
+                                _ => None,
+                            };
+                            let val = direct.as_deref().unwrap_or(val);
+                            match key.as_slice() {
+                                b"ca" => graphics.fill_alpha = opacity(val.number()?)?,
+                                b"CA" => graphics.stroke_alpha = opacity(val.number()?)?,
+                                b"BM" => {
+                                    graphics.blend_mode =
+                                        with_value(resolver, val, |resolver, value| {
+                                            blend_mode(resolver, value)
+                                        })?;
+                                }
+                                b"SMask" => {
+                                    mask = Some(with_value(resolver, val, |resolver, value| {
+                                        if matches!(value.name(), Ok(b"None")) {
+                                            Ok(None)
+                                        } else {
+                                            MaskRequest::parse(resolver, value.dict()?).map(Some)
+                                        }
+                                    })?);
+                                }
+                                // 疊印、半色調與裝置校正不影響螢幕輸出的意義，Name 只是識別名稱。
+                                b"Type" | b"Name" | b"SA" | b"AIS" | b"TK" | b"OP" | b"op"
+                                | b"OPM" | b"SM" | b"FL" | b"RI" | b"HT" | b"BG" | b"BG2"
+                                | b"UCR" | b"UCR2" => {}
+                                b"TR" | b"TR2"
+                                    if matches!(val.name(), Ok(b"Identity" | b"Default")) => {}
+                                b"TR" | b"TR2" => ignored = Some("轉換函式 TR".to_owned()),
+                                b"LW" => {
+                                    graphics.width = nonnegative(val.number()?)?;
+                                    graphics.exact.width = trace.value(val);
+                                }
+                                b"LC" => graphics.cap = enum_int(val, 2)?,
+                                b"LJ" => graphics.join = enum_int(val, 2)?,
+                                b"ML" => {
+                                    graphics.miter = nonnegative(val.number()?)?;
+                                    graphics.exact.miter = trace.value(val);
+                                }
+                                b"D" => set_dash(val.array()?, graphics, &resolver.pool(), trace)?,
+                                key => {
+                                    ignored = Some(format!("圖形狀態參數 {}", printable(key)));
+                                }
                             }
-                            _ => None,
-                        };
-                        let val = direct.as_deref().unwrap_or(val);
-                        match key.as_slice() {
-                            b"ca" => graphics.fill_alpha = opacity(val.number()?)?,
-                            b"CA" => graphics.stroke_alpha = opacity(val.number()?)?,
-                            b"BM" => {
-                                graphics.blend_mode =
-                                    with_value(resolver, val, |resolver, value| {
-                                        blend_mode(resolver, value)
-                                    })?;
+                            Ok(())
+                        })();
+                        // 其他參數仍須生效。
+                        match applied {
+                            Err(code) if recoverable(code) => {
+                                ignored = resolver
+                                    .take_feature()
+                                    .or_else(|| Some(format!("圖形狀態參數 {}", printable(key))));
                             }
-                            b"SMask" => {
-                                mask = Some(with_value(resolver, val, |resolver, value| {
-                                    if matches!(value.name(), Ok(b"None")) {
-                                        Ok(None)
-                                    } else {
-                                        MaskRequest::parse(resolver, value.dict()?).map(Some)
-                                    }
-                                })?);
-                            }
-                            // 疊印、半色調與裝置校正不影響螢幕輸出的意義，Name 只是識別名稱。
-                            b"Type" | b"Name" | b"SA" | b"AIS" | b"TK" | b"OP" | b"op" | b"OPM"
-                            | b"SM" | b"FL" | b"RI" | b"HT" | b"BG" | b"BG2" | b"UCR" | b"UCR2" => {
-                            }
-                            b"TR" | b"TR2"
-                                if matches!(val.name(), Ok(b"Identity" | b"Default")) => {}
-                            b"TR" | b"TR2" => return Err(resolver.unsupported("轉換函式 TR")),
-                            b"LW" => {
-                                graphics.width = nonnegative(val.number()?)?;
-                                graphics.exact.width = trace.value(val);
-                            }
-                            b"LC" => graphics.cap = enum_int(val, 2)?,
-                            b"LJ" => graphics.join = enum_int(val, 2)?,
-                            b"ML" => {
-                                graphics.miter = nonnegative(val.number()?)?;
-                                graphics.exact.miter = trace.value(val);
-                            }
-                            b"D" => set_dash(val.array()?, graphics, &resolver.pool(), trace)?,
-                            key => {
-                                return Err(resolver.unsupported_name("圖形狀態參數", key));
-                            }
+                            applied => applied?,
                         }
                     }
                     Ok(())
@@ -1423,9 +1527,24 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             },
         )?;
         match mask {
-            Some(Some(request)) => graphics.mask = Some(self.soft_mask(request, graphics)?),
+            Some(Some(request)) => {
+                let start = self.mark();
+                let before = self.painting.tally;
+                match self.soft_mask(request, graphics) {
+                    Err(code) if recoverable(code) => {
+                        self.rollback(&start);
+                        self.painting.tally = before;
+                        graphics.mask = None;
+                        ignored = self.resolver.take_feature().or(Some("軟遮罩".to_owned()));
+                    }
+                    mask => graphics.mask = Some(mask?),
+                }
+            }
             Some(None) => graphics.mask = None,
             None => {}
+        }
+        if ignored.is_some() {
+            self.lose(WarningCause::ApproximatedContent, ignored)?;
         }
         Ok(())
     }
@@ -1565,6 +1684,14 @@ fn resource<T>(
     with_value(resolver, required(resources, group)?, |resolver, value| {
         apply(resolver, required(value.dict()?, name)?)
     })
+}
+
+/// 加入運算元。過多時只保留最後 64 個，由運算子判斷是否可用。
+fn operand(args: &mut Vec<Value>, value: Value) -> Result<()> {
+    if args.len() >= 64 {
+        args.remove(0);
+    }
+    push(args, value)
 }
 
 fn empty(args: &[Value]) -> Result<()> {
@@ -1885,6 +2012,7 @@ impl Interpreter<'_, '_> {
                     Marked::Text(first, replacement) => self.replace_text(first, replacement)?,
                     Marked::Hidden { index, mark, tally } => {
                         frame.hidden -= 1;
+                        self.muted -= 1;
                         self.events[index] = Event::Hidden(self.events.len());
                         self.painting.tally = tally;
                         self.forget_fonts(&mark);
@@ -1946,6 +2074,7 @@ impl Interpreter<'_, '_> {
         };
         self.event(Event::Hidden(0), frame.graphics.exact, &[])?;
         frame.hidden += 1;
+        self.muted += 1;
         Ok(marked)
     }
 
@@ -2167,15 +2296,10 @@ impl Interpreter<'_, '_> {
                         )?;
                     }
                     b"'" => {
+                        let string = only(args)?.bytes()?;
                         let offset = [Id::ZERO, self.trace.scaled(exact.leading, -1, 0)];
                         text.shift([0., -style.leading], offset, &mut self.trace)?;
-                        self.show(
-                            only(args)?.bytes()?,
-                            &frame.graphics,
-                            text,
-                            source,
-                            resources,
-                        )?;
+                        self.show(string, &frame.graphics, text, source, resources)?;
                     }
                     b"\"" => {
                         let [word, character, string] = args else {
@@ -2213,7 +2337,11 @@ impl Interpreter<'_, '_> {
                     .ok_or(Error::Limit)?;
             } else {
                 let font = graphics.text.font.as_ref().ok_or(Error::Malformed)?;
-                let spacing = -value.number()? / 1000. * graphics.text.size;
+                // 不是數字的元素不影響位置，前後的文字仍須保留。
+                let Ok(adjustment) = value.number() else {
+                    continue;
+                };
+                let spacing = -adjustment / 1000. * graphics.text.size;
                 let offset = if font.is_vertical() {
                     Matrix::translate(0., spacing)
                 } else {
@@ -2249,7 +2377,7 @@ impl Interpreter<'_, '_> {
             *bytes = bytes
                 .checked_add(font.size())
                 .filter(|&size| size <= 32 << 20)
-                .ok_or(Error::Limit)?;
+                .ok_or_else(|| resolver.exceed("這一頁的字型資料超過 32 MiB"))?;
             fonts.try_reserve(1).map_err(|_| Error::Limit)?;
             fonts.insert(*id, Rc::clone(&font));
             Ok(font)
@@ -2258,10 +2386,7 @@ impl Interpreter<'_, '_> {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "依同一字碼順序更新繪製事件及文字矩陣"
-    )]
+    /// 依序顯示字串的字碼。無法顯示時保留前面的字，略過其餘部分。
     fn show(
         &mut self,
         bytes: &[u8],
@@ -2271,204 +2396,234 @@ impl Interpreter<'_, '_> {
         resources: &Dict,
     ) -> Result<()> {
         let mut remaining = bytes;
-        let style = &graphics.text;
-        let font = style.font.as_ref().ok_or(Error::Malformed)?;
+        if graphics.text.font.is_none() {
+            return Err(Error::Malformed);
+        }
         while !remaining.is_empty() {
-            let (length, raw) = font.read_code(remaining)?;
-            let scale = style.size / 1000.;
-            let advance = font.advance(raw);
-            let width = advance.value();
-            let word = if length == 1 && raw == 32 {
-                style.word_space
-            } else {
-                0.
-            };
-            let spacing = style.char_space + word;
-            let (step, glyph_offset) = if let Some(type3) = &font.type3 {
-                let [a, b, ..] = type3.matrix.0;
-                (
-                    [
-                        (width * a * style.size + spacing) * style.horizontal,
-                        width * b * style.size,
-                    ],
-                    [0., 0.],
-                )
-            } else if let Some(([advance_y, origin_y], origin_x)) = font.vertical_position(raw) {
-                let [advance_y, origin_y] = [advance_y.value(), origin_y.value()];
-                let origin_x = origin_x.map_or(width / 2., Number::value);
-                (
-                    [0., advance_y * scale + spacing],
-                    [-origin_x * scale * style.horizontal, -origin_y * scale],
-                )
-            } else {
-                ([(width * scale + spacing) * style.horizontal, 0.], [0., 0.])
-            };
-            let exact = self.trace.advance(
-                &graphics.exact,
-                font.type3.as_ref().map(|type3| &type3.source),
-                advance,
-                font.vertical_position(raw),
-                if length == 1 && raw == 32 {
-                    graphics.exact.word_space
-                } else {
-                    Id::ZERO
-                },
-            );
-            let baseline = graphics
-                .transform
-                .compose(text.matrix)?
-                .compose(Matrix::translate(0., style.rise))?;
-            let transform =
-                baseline.compose(Matrix::translate(glyph_offset[0], glyph_offset[1]))?;
-            let origin = transform.point([0., 0.])?;
-            let end = transform.point(step)?;
-            let width = width * scale * style.horizontal;
-            let y0 = font.descent * style.size / 1000.;
-            let y1 = font.ascent * style.size / 1000.;
-            let bounds = if y1 > y0 {
-                Some(bounds(transform, [0., y0, width, y1])?)
-            } else {
-                None
-            };
-            let (mapped, mapping) = font.lookup(length, raw);
-            self.scalar_count = self
-                .scalar_count
-                .checked_add(mapped.chars().count())
-                .ok_or(Error::Limit)?;
-            if self.scalar_count > 1_000_000 {
-                return Err(Error::Limit);
-            }
-            let cluster = Cluster {
-                source: Some(source),
-                code: remaining[..length].to_vec(),
-                cid: font.cid(raw),
-                text: mapped,
-                mapping,
-                advance_pt: (end[0] - origin[0]).hypot(end[1] - origin[1]),
-            };
-            if !cluster.advance_pt.is_finite() {
-                return Err(Error::InvalidGeometry);
-            }
-            let top = transform.point([0., style.size])?;
-            let outline = match font.outline(raw, &self.resolver.pool(), self.cancel) {
-                Err(Error::Malformed) if matches!(font.absence(), Absence::Substituted(_)) => {
-                    let name = font_name(font);
-                    return Err(self
-                        .resolver
-                        .unsupported(format!("已安裝字型的內容無效，用於替代 {name}")));
+            let mark = self.mark();
+            let tally = self.painting.tally;
+            let clipped = text.clip_glyphs.len();
+            let length = match self.glyph(remaining, graphics, text, source, resources) {
+                Err(code) if recoverable(code) => {
+                    self.rollback(&mark);
+                    self.painting.tally = tally;
+                    text.clip_glyphs.truncate(clipped);
+                    return self.excuse(code, WarningCause::SkippedContent, "文字");
                 }
-                outline => outline?,
+                length => length?,
             };
-            let units = outline
-                .as_ref()
-                .map_or(1000., |outline| outline.units_per_em);
-            let glyph_scale = if font.type3.is_some() {
-                style.size
-            } else {
-                style.size / units
-            };
-            let mut glyph_transform = transform.compose(Matrix([
-                glyph_scale * style.horizontal,
-                0.,
-                0.,
-                glyph_scale,
-                0.,
-                0.,
-            ]))?;
-            let bounds = if let Some(type3) = &font.type3 {
-                glyph_transform = glyph_transform.compose(type3.matrix)?;
-                Some(self::bounds(glyph_transform, type3.bbox)?)
-            } else {
-                bounds
-            };
-            let mode = if font.type3.is_some() && style.rendering != 3 {
-                0
-            } else {
-                style.rendering
-            };
-            if mode >= 4 {
-                if let Some(glyph) = &outline {
-                    if !glyph.segments().is_empty() {
-                        text.clip_glyphs.push(self.events.len())?;
-                    }
-                } else {
-                    // 0x20 可由編碼指定為可見字形。只有已取得的空輪廓
-                    // 能證明此字碼未增加文字裁切的子路徑。
-                    return Err(self.resolver.unsupported(missing(font)));
-                }
-            }
-            if outline.is_some() && !font.is_embedded() {
-                self.note_substitution(font)?;
-            }
-            let synthetic_blank = outline
-                .is_none()
-                .then(|| font.synthetic_blank(raw))
-                .flatten();
-            if outline.is_none() && synthetic_blank.is_none() && font.type3.is_none() {
-                self.note_missing(font)?;
-            }
-            let event = Text {
-                char_proc: font.type3.is_some(),
-                glyph_events: 0,
-                stroke_style: graphics.text_stroke(),
-                blend_mode: graphics.blend_mode,
-                cluster,
-                synthetic_blank,
-                style: font.style,
-                family: font.family.clone(),
-                outline,
-                glyph_transform,
-                font: Rc::clone(&style.font_name),
-                transform,
-                font_size: (top[0] - origin[0]).hypot(top[1] - origin[1]),
-                bounds,
-                origin,
-                mode,
-                fill: graphics.fill,
-                stroke: graphics.stroke,
-                clip: graphics.clip,
-                clip_id: self.masked_clip(graphics)?,
-                fill_alpha: graphics.fill_alpha,
-                stroke_alpha: graphics.stroke_alpha,
-            };
-            let data = crate::render::numeric::text_data(text.exact_matrix, &graphics.exact, exact);
-            let index = self.events.len();
-            // Type 3 的顏色由字形內容使用。
-            if font.type3.is_none()
-                && (graphics.fill_pattern.is_some() || graphics.stroke_pattern.is_some())
-            {
-                self.patterned_text(event, graphics, &data)?;
-            } else {
-                self.event(Event::Text(event), graphics.exact, &data)?;
-            }
-            if font.type3.is_some() && mode != 3 {
-                let mut local = graphics.clone();
-                local.transform = glyph_transform;
-                local.base = glyph_transform;
-                local.glyph_path = true;
-                if let Some(type3) = &font.type3 {
-                    local.exact.ctm =
-                        self.trace
-                            .glyph(&graphics.exact, text.exact_matrix, &type3.source);
-                }
-                self.char_proc(font, raw, resources, local)?;
-                let count = self.events.len().saturating_sub(index + 1);
-                if let Some(Event::Text(text)) = self.events.get_mut(index) {
-                    text.glyph_events = count;
-                }
-            }
             source.offset = source
                 .offset
                 .checked_add(u32::try_from(length).map_err(|_| Error::Limit)?)
                 .ok_or(Error::Limit)?;
             remaining = &remaining[length..];
-            text.matrix = text.matrix.compose(Matrix::translate(step[0], step[1]))?;
-            text.exact_matrix = self.trace.translate(text.exact_matrix, exact.step);
             if self.events.len() % 1024 == 0 {
                 cancelled(self.cancel)?;
             }
         }
         Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "依同一字碼順序更新繪製事件及文字矩陣"
+    )]
+    /// 顯示 `remaining` 的第一個字碼，回傳其位元組數。
+    fn glyph(
+        &mut self,
+        remaining: &[u8],
+        graphics: &Graphics,
+        text: &mut TextObject,
+        source: Source,
+        resources: &Dict,
+    ) -> Result<usize> {
+        let style = &graphics.text;
+        let font = style.font.as_ref().ok_or(Error::Malformed)?;
+        let (length, raw) = font.read_code(remaining)?;
+        let scale = style.size / 1000.;
+        let advance = font.advance(raw);
+        let width = advance.value();
+        let word = if length == 1 && raw == 32 {
+            style.word_space
+        } else {
+            0.
+        };
+        let spacing = style.char_space + word;
+        let (step, glyph_offset) = if let Some(type3) = &font.type3 {
+            let [a, b, ..] = type3.matrix.0;
+            (
+                [
+                    (width * a * style.size + spacing) * style.horizontal,
+                    width * b * style.size,
+                ],
+                [0., 0.],
+            )
+        } else if let Some(([advance_y, origin_y], origin_x)) = font.vertical_position(raw) {
+            let [advance_y, origin_y] = [advance_y.value(), origin_y.value()];
+            let origin_x = origin_x.map_or(width / 2., Number::value);
+            (
+                [0., advance_y * scale + spacing],
+                [-origin_x * scale * style.horizontal, -origin_y * scale],
+            )
+        } else {
+            ([(width * scale + spacing) * style.horizontal, 0.], [0., 0.])
+        };
+        let exact = self.trace.advance(
+            &graphics.exact,
+            font.type3.as_ref().map(|type3| &type3.source),
+            advance,
+            font.vertical_position(raw),
+            if length == 1 && raw == 32 {
+                graphics.exact.word_space
+            } else {
+                Id::ZERO
+            },
+        );
+        let baseline = graphics
+            .transform
+            .compose(text.matrix)?
+            .compose(Matrix::translate(0., style.rise))?;
+        let transform = baseline.compose(Matrix::translate(glyph_offset[0], glyph_offset[1]))?;
+        let origin = transform.point([0., 0.])?;
+        let end = transform.point(step)?;
+        let width = width * scale * style.horizontal;
+        let y0 = font.descent * style.size / 1000.;
+        let y1 = font.ascent * style.size / 1000.;
+        let bounds = if y1 > y0 {
+            Some(bounds(transform, [0., y0, width, y1])?)
+        } else {
+            None
+        };
+        let (mapped, mapping) = font.lookup(length, raw);
+        self.scalar_count = self
+            .scalar_count
+            .checked_add(mapped.chars().count())
+            .ok_or(Error::Limit)?;
+        if self.scalar_count > 1_000_000 {
+            return Err(self.resolver.exceed("這一頁的文字超過 1,000,000 字"));
+        }
+        let cluster = Cluster {
+            source: Some(source),
+            code: remaining[..length].to_vec(),
+            cid: font.cid(raw),
+            text: mapped,
+            mapping,
+            advance_pt: (end[0] - origin[0]).hypot(end[1] - origin[1]),
+        };
+        if !cluster.advance_pt.is_finite() {
+            return Err(Error::InvalidGeometry);
+        }
+        let top = transform.point([0., style.size])?;
+        let outline = match font.outline(raw, &self.resolver.pool(), self.cancel) {
+            // 字形無法解讀時仍保留文字。
+            Err(code) if recoverable(code) => None,
+            outline => outline?,
+        };
+        let units = outline
+            .as_ref()
+            .map_or(1000., |outline| outline.units_per_em);
+        let glyph_scale = if font.type3.is_some() {
+            style.size
+        } else {
+            style.size / units
+        };
+        let mut glyph_transform = transform.compose(Matrix([
+            glyph_scale * style.horizontal,
+            0.,
+            0.,
+            glyph_scale,
+            0.,
+            0.,
+        ]))?;
+        let bounds = if let Some(type3) = &font.type3 {
+            glyph_transform = glyph_transform.compose(type3.matrix)?;
+            Some(self::bounds(glyph_transform, type3.bbox)?)
+        } else {
+            bounds
+        };
+        let mode = if font.type3.is_some() && style.rendering != 3 {
+            0
+        } else {
+            style.rendering
+        };
+        let synthetic_blank = outline
+            .is_none()
+            .then(|| font.synthetic_blank(raw))
+            .flatten();
+        if mode >= 4 {
+            if let Some(glyph) = &outline {
+                if !glyph.segments().is_empty() {
+                    text.clip_glyphs.push(self.events.len())?;
+                }
+            } else if synthetic_blank.is_none() {
+                // 0x20 可由編碼指定為可見字形，確定是空白時才沒有裁切範圍。
+                self.lose(WarningCause::MissingGlyphs, Some(missing(font)))?;
+            }
+        }
+        if outline.is_some() && !font.is_embedded() {
+            self.note_substitution(font)?;
+        }
+        if outline.is_none() && synthetic_blank.is_none() && font.type3.is_none() {
+            self.note_missing(font)?;
+        }
+        let event = Text {
+            char_proc: font.type3.is_some(),
+            glyph_events: 0,
+            stroke_style: graphics.text_stroke(),
+            blend_mode: graphics.blend_mode,
+            cluster,
+            synthetic_blank,
+            style: font.style,
+            family: font.family.clone(),
+            outline,
+            glyph_transform,
+            font: Rc::clone(&style.font_name),
+            transform,
+            font_size: (top[0] - origin[0]).hypot(top[1] - origin[1]),
+            bounds,
+            origin,
+            mode,
+            fill: graphics.fill,
+            stroke: graphics.stroke,
+            clip: graphics.clip,
+            clip_id: self.masked_clip(graphics)?,
+            fill_alpha: graphics.fill_alpha,
+            stroke_alpha: graphics.stroke_alpha,
+        };
+        let data = crate::render::numeric::text_data(text.exact_matrix, &graphics.exact, exact);
+        let index = self.events.len();
+        // Type 3 的顏色由字形內容使用。
+        if font.type3.is_none()
+            && [&graphics.fill_pattern, &graphics.stroke_pattern]
+                .into_iter()
+                .flatten()
+                .any(|pattern| !pattern.is_missing())
+        {
+            self.patterned_text(event, graphics, &data)?;
+        } else {
+            self.event(Event::Text(event), graphics.exact, &data)?;
+        }
+        if font.type3.is_some() && mode != 3 {
+            let mut local = graphics.clone();
+            local.transform = glyph_transform;
+            local.base = glyph_transform;
+            local.glyph_path = true;
+            if let Some(type3) = &font.type3 {
+                local.exact.ctm =
+                    self.trace
+                        .glyph(&graphics.exact, text.exact_matrix, &type3.source);
+            }
+            if let Err(code) = self.char_proc(font, raw, resources, local) {
+                self.excuse(code, WarningCause::MissingGlyphs, "Type 3 字型的字形")?;
+            }
+            let count = self.events.len().saturating_sub(index + 1);
+            if let Some(Event::Text(text)) = self.events.get_mut(index) {
+                text.glyph_events = count;
+            }
+        }
+        text.matrix = text.matrix.compose(Matrix::translate(step[0], step[1]))?;
+        text.exact_matrix = self.trace.translate(text.exact_matrix, exact.step);
+        Ok(length)
     }
 
     fn char_proc(

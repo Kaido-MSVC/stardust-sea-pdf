@@ -269,9 +269,9 @@ fn field_values_are_compared_with_the_drawn_text() {
     );
 }
 
-/// 損壞的外觀不影響頁面與其他註解，已送出的部分一併撤回。
+/// 損壞的外觀不影響頁面與其他註解。外觀內的瑕疵只略過該處，完全無法讀取時才不畫。
 #[test]
-fn broken_appearances_are_withdrawn_and_reported() {
+fn broken_appearances_are_reported() {
     let broken = |entries: &str, content: &[u8]| {
         stream(
             &format!("/Subtype /Form /BBox [0 0 1 1] {entries}"),
@@ -300,7 +300,7 @@ fn broken_appearances_are_withdrawn_and_reported() {
     };
     let annots = [(0, 9), (4, 10), (0, 11), (0, 12), (8, 8)].map(|(x, id)| stamp(x, id));
     let (page, warnings) = show(&annots.join(" "), "", "", &objects);
-    assert_eq!(extent(&page), [8, 12, 12, 16]);
+    assert_eq!(extent(&page), [0, 12, 12, 16]);
     assert_eq!(at(&page, 9, 13), RED);
     let broken = WarningCause::BrokenAppearance;
     let causes: Vec<_> = warnings
@@ -310,8 +310,8 @@ fn broken_appearances_are_withdrawn_and_reported() {
     assert_eq!(
         causes,
         [
-            (broken, None, 2),
-            (broken, Some("運算子 magic"), 1),
+            (WarningCause::SkippedContent, Some("運算子 Do"), 1),
+            (WarningCause::SkippedContent, Some("不認得的運算子"), 1),
             (broken, Some("串流濾鏡 JBIG2Decode"), 1),
         ]
     );

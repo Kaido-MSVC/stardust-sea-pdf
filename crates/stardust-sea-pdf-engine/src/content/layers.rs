@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::Interpreter;
+use super::annotation::WarningCause;
 use crate::font::{lookup, name as name_field, with_value};
 use crate::syntax::object::{Dict, ObjectRef, Value, field};
 use crate::syntax::resolver::Resolver;
@@ -108,8 +109,15 @@ impl Interpreter<'_, '_> {
         field(dict, b"OC").map_or(Ok(true), |value| self.is_layer_shown(value))
     }
 
-    /// `value` 是圖層（OCG）或圖層的組合（OCMD）。
+    /// `value` 是圖層（OCG）或圖層的組合（OCMD）。無法判斷時顯示內容並警告。
     pub(super) fn is_layer_shown(&mut self, value: &Value) -> Result<bool> {
+        self.layer_state(value).or_else(|code| {
+            let cause = WarningCause::ApproximatedContent;
+            self.excuse(code, cause, "圖層的顯示狀態").map(|()| true)
+        })
+    }
+
+    fn layer_state(&mut self, value: &Value) -> Result<bool> {
         let layers = if let Some(layers) = &self.resolver.layers {
             Rc::clone(layers)
         } else {

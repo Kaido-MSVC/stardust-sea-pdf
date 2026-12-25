@@ -16,6 +16,11 @@ fn refused(content: &str, extra: &str, objects: &[Vec<u8>]) -> Error {
     doc.read_scene(0).expect_err("應拒絕").code
 }
 
+/// 照常輸出時附上的警告。
+fn damaged(content: &str, extra: &str, objects: &[Vec<u8>]) -> String {
+    warned(&resourced(content, 16., extra, objects))
+}
+
 fn near(actual: [u8; 4], expected: [u8; 4], what: &str) {
     let close = actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1);
     assert!(close, "{what}: {actual:?} 不是 {expected:?}");
@@ -250,7 +255,7 @@ fn groups_composite_as_one_object() {
 }
 
 #[test]
-fn knockout_is_refused_only_when_it_matters() {
+fn knockout_is_approximated_only_when_it_matters() {
     let group = "/Group << /S /Transparency /K true >> /Resources << /ExtGState << /H << /ca .5 \
                  >> >> >>";
     let opaque = [form(group, "0 0 16 16 re f 1 0 0 rg 0 0 8 16 re f")];
@@ -262,7 +267,8 @@ fn knockout_is_refused_only_when_it_matters() {
         "單一物件",
     );
     let soft = [form(group, "0 0 16 16 re f /H gs 1 0 0 rg 0 0 8 16 re f")];
-    assert_eq!(refused("/X0 Do", "", &soft), Error::Unsupported);
+    assert!(damaged("/X0 Do", "", &soft).contains("近似方式表示：含半透明重疊的 knockout"));
+    assert_eq!(damaged("/X0 Do", "", &opaque), "");
 }
 
 #[test]
@@ -325,17 +331,17 @@ fn soft_masks_scale_the_following_objects() {
     for (entries, expected) in [
         (
             "/S /Luminosity /G 8 0 R /TR << /FunctionType 2 /Domain [0 1] /N 2 >>",
-            Error::Unsupported,
+            "軟遮罩的轉換函式 TR",
         ),
-        ("/S /Other /G 8 0 R", Error::Unsupported),
-        ("/S /Luminosity", Error::Malformed),
-        ("/S /Luminosity /G 8 0 R /BC [1 1]", Error::Malformed),
+        ("/S /Other /G 8 0 R", "軟遮罩類型 Other"),
+        ("/S /Luminosity", "近似方式表示"),
+        ("/S /Luminosity /G 8 0 R /BC [1 1]", "近似方式表示"),
     ] {
-        assert_eq!(
-            refused("/S gs", &mask(entries), &gray),
-            expected,
-            "{entries}"
-        );
+        // 無法解讀的遮罩不套用，內容仍完整顯示。
+        let warning = damaged("/S gs", &mask(entries), &gray);
+        assert!(warning.contains(expected), "{entries}：{warning}");
+        let page = show("/S gs 0 0 16 16 re f", &mask(entries), &gray);
+        assert_eq!(at(&page, 12, 12), [0, 0, 0, 255], "{entries}");
     }
 }
 
@@ -385,7 +391,7 @@ fn every_blend_mode_matches_the_specification() {
 }
 
 #[test]
-fn recursive_content_is_refused() {
+fn recursive_content_stops_at_the_repeat() {
     let pattern = "/Pattern << /P 8 0 R >> /ColorSpace << /C /Pattern >>";
     let own = tiling(
         "/PaintType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4",
@@ -394,21 +400,15 @@ fn recursive_content_is_refused() {
     let text = String::from_utf8(own).expect("ASCII");
     let own = text.replace("/Resources << >>", &format!("/Resources << {pattern} >>"));
     let fill = "/C cs /P scn 0 0 16 16 re f";
-    assert_eq!(
-        refused(fill, pattern, &[own.into_bytes()]),
-        Error::Malformed
-    );
+    assert_ne!(damaged(fill, pattern, &[own.into_bytes()]), "");
     let group = "/Group << /S /Transparency >> /Resources << /XObject << /X0 8 0 R >> >>";
-    assert_eq!(
-        refused("/X0 Do", "", &[form(group, "/X0 Do")]),
-        Error::Malformed
-    );
+    assert_ne!(damaged("/X0 Do", "", &[form(group, "/X0 Do")]), "");
     let mask = "/ExtGState << /S << /SMask << /S /Alpha /G 8 0 R >> >> >>";
     let own = form(
         &format!("/Group << /S /Transparency >> /Resources << {mask} >>"),
         "/S gs",
     );
-    assert_eq!(refused("/S gs", mask, &[own]), Error::Malformed);
+    assert_ne!(damaged("/S gs", mask, &[own]), "");
 }
 
 #[test]
@@ -434,7 +434,10 @@ fn abusive_patterns_and_groups_hit_their_limits() {
         "/XStep 4 /YStep 4 /PaintType 3",
     ] {
         let bad = tiling(&format!("/BBox [0 0 4 4] {bad}"), "");
-        assert_eq!(refused(fill, extra, &[bad]), Error::Malformed);
+        // 無法解讀的圖樣不塗色，以免蓋住其他內容。
+        let bad = [bad];
+        assert_ne!(damaged(fill, extra, &bad), "");
+        assert_eq!(at(&show(fill, extra, &bad), 8, 8), [0; 4]);
     }
     // 沒有面積的矩陣沒有可見內容。
     let flat = tiling(
@@ -468,31 +471,28 @@ fn abusive_patterns_and_groups_hit_their_limits() {
 }
 
 #[test]
-fn unsupported_shadings_and_patterns_are_refused() {
+fn unsupported_shadings_and_patterns_are_skipped() {
     let shading = |entries: &str| format!("/Shading << /S << {entries} >> >>");
     for (entries, expected) in [
         (
             "/ShadingType 4 /ColorSpace /DeviceRGB".to_owned(),
-            Error::Unsupported,
+            "漸層類型 4",
         ),
         (
             format!("/ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 1 0] {RAMP}"),
-            Error::Malformed,
+            "運算子 sh",
         ),
         (
             format!("/ShadingType 2 /ColorSpace /Pattern /Coords [0 0 1 0] {RAMP}"),
-            Error::Malformed,
+            "運算子 sh",
         ),
         (
             format!("/ShadingType 3 /ColorSpace /DeviceRGB /Coords [0 0 -1 0 0 1] {RAMP}"),
-            Error::Malformed,
+            "運算子 sh",
         ),
     ] {
-        assert_eq!(
-            refused("/S sh", &shading(&entries), &[]),
-            expected,
-            "{entries}"
-        );
+        let warning = damaged("/S sh", &shading(&entries), &[]);
+        assert!(warning.contains(expected), "{entries}：{warning}");
     }
     let extra = "/Pattern << /P 8 0 R >> /ColorSpace << /C /Pattern >>";
     let pattern = tiling(
@@ -504,35 +504,25 @@ fn unsupported_shadings_and_patterns_are_refused() {
         &[0],
     );
     let objects = [pattern, stencil];
-    assert_eq!(
-        refused("/C cs /P scn /X1 Do", extra, &objects),
-        Error::Unsupported
-    );
+    assert_ne!(damaged("/C cs /P scn /X1 Do", extra, &objects), "");
     for operators in ["/P scn", "/C cs 1 /P scn", "/C cs /Q scn", "/C cs 1 scn"] {
-        assert_eq!(
-            refused(operators, extra, &objects),
-            Error::Malformed,
-            "{operators}"
-        );
+        assert_ne!(damaged(operators, extra, &objects), "", "{operators}");
     }
 }
 
-/// 錯誤訊息指出實際的功能，不只是「未支援」。
+/// 警告指出實際的功能，不只是「未支援」。
 #[test]
 fn unsupported_features_are_named() {
     let named = |content: &str, extra: &str, objects: &[Vec<u8>]| {
-        let bytes = resourced(content, 16., extra, objects);
-        let cancel = AtomicBool::new(false);
-        let mut doc = PdfDocument::open(&bytes, Parsing::default(), &cancel).expect("PDF");
-        let error = doc.read_scene(0).expect_err("應拒絕");
-        assert_eq!(error.code, Error::Unsupported);
-        error.feature.expect("功能名稱")
+        let warning = damaged(content, extra, objects);
+        let (_, feature) = warning.split_once('：').expect("功能名稱");
+        feature.to_owned()
     };
     let mesh = "/Shading << /S << /ShadingType 4 /ColorSpace /DeviceRGB >> >>";
     assert_eq!(named("/S sh", mesh, &[]), "漸層類型 4");
     let state = "/ExtGState << /B << /BM /Future >> >>";
     assert_eq!(named("/B gs", state, &[]), "混合模式 Future");
-    assert_eq!(named("1 2 foo", "", &[]), "運算子 foo");
+    assert_eq!(named("1 2 foo", "", &[]), "不認得的運算子");
     let picture = |entries: &str, data: &[u8]| {
         let head = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8";
         [stream(

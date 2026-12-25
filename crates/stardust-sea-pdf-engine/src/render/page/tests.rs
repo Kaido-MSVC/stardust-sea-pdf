@@ -143,6 +143,15 @@ fn opened(
     result
 }
 
+/// 第一頁照常讀取時附上的警告，以「；」相連。
+fn warned(bytes: &[u8]) -> String {
+    let cancel = AtomicBool::new(false);
+    let mut doc = PdfDocument::open(bytes, Parsing::default(), &cancel).expect("PDF");
+    let scene = doc.read_scene(0).expect("瑕疵只影響該處");
+    let texts: Vec<_> = scene.warnings.iter().map(ToString::to_string).collect();
+    texts.join("；")
+}
+
 /// 每點一像素。
 fn draw(content: &str) -> Output {
     drawn(content, 16, PRODUCT, &AtomicBool::new(false), |_| {})
@@ -190,7 +199,7 @@ fn strokes_cover_lines_and_frames() {
     let round = draw("2 w 1 j 3 3 10 10 re S");
     // 單位圓的四分之一是 0.7854。
     assert_eq!(at(&round, 2, 2)[3], 200);
-    // 前一個事件已畫出，整頁仍須捨棄並指出失敗的事件。
+    // 無法繪製的事件只略過該處。
     let page = drawn(
         "0 0 4 4 re f 2 8 m 14 8 l S",
         16,
@@ -202,7 +211,7 @@ fn strokes_cover_lines_and_frames() {
             }
         },
     );
-    assert_eq!(page, Err((Error::Unsupported, Some(1))));
+    assert_eq!(page, draw("0 0 4 4 re f"));
 }
 
 #[test]
@@ -307,7 +316,8 @@ fn cancellation_limits_and_bad_numbers() {
                 }
             })
         };
-        let refused = Err((Error::InvalidGeometry, Some(1)));
+        // 數值無效的事件略過，前一個事件照常畫出。
+        let refused = draw("0 0 16 16 re f");
         assert_eq!(page(&|p| p.line_width = bad), refused, "線寬 {bad}");
         assert_eq!(page(&|p| p.stroke_ctm.0[0] = bad), refused, "矩陣 {bad}");
         assert_eq!(page(&|p| p.stroke_alpha = bad), refused, "透明度 {bad}");

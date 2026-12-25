@@ -135,7 +135,7 @@ impl fmt::Display for AnnotationKind {
     }
 }
 
-/// 註解沒有如實畫出，或輸出與要求不同的原因。
+/// 內容沒有如實畫出，或輸出與要求不同的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum WarningCause {
@@ -151,9 +151,38 @@ pub enum WarningCause {
     ReducedDpi { requested: u16, actual: u16 },
     /// 檔案的權限設定禁止複製內容。屬於整份文件，沒有註解類型與數量。
     CopyingProhibited,
+    /// 內容無法解讀，該處已略過。
+    SkippedContent,
+    /// 內容使用未支援的效果，以近似方式表示。
+    ApproximatedContent,
+    /// 引用的字型、圖片或其他資源不存在。
+    MissingResource,
+    /// 圖片無法解碼，只保留空白的位置。
+    BlankImage,
+    /// 圖片資料不完整，缺少的部分留白。
+    PartialImage,
+    /// 內容串流的資料不完整，只有前面的部分。
+    PartialContent,
+    /// 頁面無法完整解讀，只有已取得的內容。屬於整頁。
+    PartialPage,
+    /// 頁面沒有有效的尺寸，採用 Letter。屬於整頁。
+    DefaultPageSize,
+    /// 旋轉角度不是 90 的倍數，視為不旋轉。屬於整頁。
+    IgnoredRotation,
+    /// 字型缺少字形，該字沒有畫出。
+    MissingGlyphs,
 }
 
 impl WarningCause {
+    /// 與註解或表單欄位有關。
+    #[must_use]
+    pub fn is_annotation(self) -> bool {
+        matches!(
+            self,
+            Self::MissingAppearance | Self::StaleAppearance | Self::BrokenAppearance
+        )
+    }
+
     /// 屬於整份文件，不是特定頁面。
     #[must_use]
     pub fn is_document_wide(self) -> bool {
@@ -161,35 +190,33 @@ impl WarningCause {
     }
 }
 
-/// 同一頁內原因、類型與功能名稱都相同的註解彙總，或整份文件的問題。不含欄位值。
+/// 同一頁內原因、類型與功能名稱都相同的彙總，或整份文件的問題。不含欄位值。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Warning {
     pub cause: WarningCause,
     pub kind: AnnotationKind,
-    /// 未支援的功能名稱。
+    /// 未支援的功能、不存在的資源或無法執行的運算子。
     pub feature: Option<String>,
     pub count: usize,
 }
 
 impl Warning {
     pub(crate) fn copying_prohibited() -> Self {
-        Self {
-            cause: WarningCause::CopyingProhibited,
-            ..Self::rebuilt()
-        }
+        Self::of(WarningCause::CopyingProhibited)
     }
 
     pub(crate) fn reduced(requested: u16, actual: u16) -> Self {
-        Self {
-            cause: WarningCause::ReducedDpi { requested, actual },
-            ..Self::rebuilt()
-        }
+        Self::of(WarningCause::ReducedDpi { requested, actual })
     }
 
     pub(crate) fn rebuilt() -> Self {
+        Self::of(WarningCause::Rebuilt)
+    }
+
+    pub(crate) fn of(cause: WarningCause) -> Self {
         Self {
-            cause: WarningCause::Rebuilt,
+            cause,
             kind: AnnotationKind::Other,
             feature: None,
             count: 1,
@@ -199,6 +226,7 @@ impl Warning {
 
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.count;
         let reason = match self.cause {
             WarningCause::Rebuilt => {
                 return f.write_str("檔案結構損壞，已重建，請核對內容");
@@ -209,12 +237,54 @@ impl fmt::Display for Warning {
             WarningCause::ReducedDpi { requested, actual } => {
                 return write!(f, "頁面太大，解析度由 {requested} DPI 降為 {actual} DPI");
             }
+            WarningCause::PartialContent => {
+                return f.write_str("頁面的內容資料不完整，只有前面的部分");
+            }
+            WarningCause::PartialPage => {
+                f.write_str("頁面無法完整解讀，只保留已取得的內容")?;
+                return self.write_feature(f);
+            }
+            WarningCause::DefaultPageSize => {
+                return f.write_str("頁面沒有有效的尺寸，採用 Letter（612×792 點）");
+            }
+            WarningCause::IgnoredRotation => {
+                return f.write_str("頁面的旋轉角度不是 90 的倍數，視為不旋轉");
+            }
+            WarningCause::SkippedContent => {
+                write!(f, "{count} 處內容無法解讀，已略過")?;
+                return self.write_feature(f);
+            }
+            WarningCause::ApproximatedContent => {
+                write!(f, "{count} 處內容以近似方式表示")?;
+                return self.write_feature(f);
+            }
+            WarningCause::MissingResource => {
+                write!(f, "{count} 處引用了檔案中不存在的資源")?;
+                return self.write_feature(f);
+            }
+            WarningCause::BlankImage => {
+                write!(f, "{count} 張圖片無法解碼，只保留空白的位置")?;
+                return self.write_feature(f);
+            }
+            WarningCause::PartialImage => {
+                return write!(f, "{count} 張圖片的資料不完整，缺少的部分留白");
+            }
+            WarningCause::MissingGlyphs => {
+                write!(f, "{count} 個字沒有字形，未畫出")?;
+                return self.write_feature(f);
+            }
             WarningCause::MissingAppearance => "有可見內容但檔案沒有提供外觀，未畫出",
             WarningCause::StaleAppearance => "的現有外觀與欄位值不同，畫出的是現有外觀",
             WarningCause::BrokenAppearance => "的外觀無法解譯，未畫出",
         };
-        write!(f, "{} 個{}", self.count, self.kind)?;
+        write!(f, "{count} 個{}", self.kind)?;
         f.write_str(reason)?;
+        self.write_feature(f)
+    }
+}
+
+impl Warning {
+    fn write_feature(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(feature) = &self.feature {
             write!(f, "：{feature}")?;
         }
@@ -285,12 +355,9 @@ pub(super) struct Mark {
     substitutions: usize,
 }
 
-/// 只影響單一註解的錯誤。取消與資源上限會停止整頁。
-fn recoverable(code: Error) -> bool {
-    matches!(
-        code,
-        Error::Malformed | Error::Unsupported | Error::InvalidGeometry | Error::Render
-    )
+/// 只影響單一註解或單一運算子的錯誤。取消與資源上限會停止整頁。
+pub(super) fn recoverable(code: Error) -> bool {
+    code.is_recoverable()
 }
 
 /// 解讀文字字串。`PDFDocEncoding` 只接受與 Latin-1 相同的部分。
@@ -386,6 +453,7 @@ impl<'pdf> Interpreter<'_, 'pdf> {
                 Ok(Some(cause)) => self.warn(cause, kind, None)?,
                 Err(code) if recoverable(code) => {
                     self.rollback(&mark);
+                    self.current = None;
                     let feature = self.resolver.take_feature();
                     self.warn(
                         WarningCause::BrokenAppearance,
@@ -404,7 +472,7 @@ impl<'pdf> Interpreter<'_, 'pdf> {
         matches!(value, Value::Ref(id) if self.resolver.offset(*id).is_none())
     }
 
-    fn warn(
+    pub(super) fn warn(
         &mut self,
         cause: WarningCause,
         kind: AnnotationKind,
@@ -427,7 +495,9 @@ impl<'pdf> Interpreter<'_, 'pdf> {
             )?;
         } else if let Some(last) = self.warnings.last_mut() {
             last.kind = AnnotationKind::Other;
-            last.cause = WarningCause::BrokenAppearance;
+            if last.cause != cause {
+                last.cause = WarningCause::SkippedContent;
+            }
             last.feature = None;
             last.count += 1;
         }
@@ -445,14 +515,13 @@ impl<'pdf> Interpreter<'_, 'pdf> {
         }
     }
 
-    /// 移除失敗註解已送出的事件，以及指向它們的快取。
-    fn rollback(&mut self, mark: &Mark) {
+    /// 移除失敗的註解或運算子已送出的事件，以及指向它們的快取。
+    pub(super) fn rollback(&mut self, mark: &Mark) {
         self.events.truncate(mark.events);
         self.clips.truncate(mark.clips);
         self.masks.truncate(mark.masks);
         self.forget_fonts(mark);
         self.painting.forget(mark.events, mark.clips, mark.masks);
-        self.current = None;
     }
 
     /// 移除只用於未顯示內容的字型紀錄。

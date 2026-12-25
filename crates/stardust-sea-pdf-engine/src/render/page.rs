@@ -64,6 +64,10 @@ pub(crate) struct Canvas {
     width: usize,
     /// 以無墨色替代、沒有原始輪廓的文字事件數。
     pub(crate) substitutions: usize,
+    /// 缺少輪廓而沒有畫出的字數。
+    pub(crate) blank_glyphs: usize,
+    /// 無法繪製而略過的其他事件數。
+    pub(crate) skipped: usize,
     /// 這一頁用去的工作量。
     pub(crate) work: usize,
 }
@@ -186,6 +190,8 @@ struct Replay<'a> {
     /// 正在處理的事件，供失敗時回報。
     current: usize,
     substitutions: usize,
+    blank_glyphs: usize,
+    skipped: usize,
 }
 
 /// 路徑與文字共用的描邊參數。
@@ -346,6 +352,8 @@ fn render_view(
         row: ManagedVec::new(pool),
         current: 0,
         substitutions: 0,
+        blank_glyphs: 0,
+        skipped: 0,
     };
     if let Err(code) = replay.span(0, scene.events.len()) {
         return Err(Failure {
@@ -357,6 +365,8 @@ fn render_view(
     Ok(Canvas {
         width: size[0],
         substitutions: replay.substitutions,
+        blank_glyphs: replay.blank_glyphs,
+        skipped: replay.skipped,
         work: limits.page - replay.raster.meter.left(),
         pixels: replay.layer.pixels,
     })
@@ -422,6 +432,18 @@ impl Replay<'_> {
         })
     }
 
+    /// 字形的輪廓。啟用已安裝字型就可能取得時回報錯誤，由使用者決定，否則略過該字。
+    fn outline<'t>(&mut self, text: &'t Text) -> Result<Option<&'t [PathSegment]>> {
+        if let Some(outline) = &text.outline {
+            return Ok(Some(outline.segments()));
+        }
+        if self.scene.installable {
+            return Err(Error::Unsupported);
+        }
+        self.blank_glyphs += 1;
+        Ok(None)
+    }
+
     fn text(&mut self, text: &Text) -> Result<()> {
         if text.char_proc || matches!(text.mode, 3 | 7) {
             return Ok(());
@@ -432,10 +454,9 @@ impl Replay<'_> {
             return Ok(());
         }
         // 缺少輪廓不能推定為空白。已取得且零段的輪廓才沒有墨色。
-        let outline = text.outline.as_ref().ok_or(Error::Unsupported)?.segments();
-        if outline.is_empty() {
+        let Some(outline) = self.outline(text)?.filter(|outline| !outline.is_empty()) else {
             return Ok(());
-        }
+        };
         let clip = Clip {
             rect: text.clip,
             node: text.clip_id,
@@ -667,8 +688,8 @@ impl Replay<'_> {
                             let Some(Event::Text(text)) = scene.events.get(*index) else {
                                 return Err(Error::InvalidGeometry);
                             };
-                            let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
-                            (Some(text.glyph_transform), outline.segments())
+                            let outline = self.outline(text)?.unwrap_or_default();
+                            (Some(text.glyph_transform), outline)
                         }
                     };
                     let (pen, dash) = Style::from(&clip.style).pen(map, glyph)?;
@@ -683,9 +704,11 @@ impl Replay<'_> {
                         let Some(Event::Text(text)) = scene.events.get(index) else {
                             return Err(Error::InvalidGeometry);
                         };
-                        let outline = text.outline.as_ref().ok_or(Error::Unsupported)?;
+                        let Some(outline) = self.outline(text)? else {
+                            continue;
+                        };
                         let whole = map.compose(text.glyph_transform)?;
-                        self.raster.path(outline.segments(), |p| whole.point(p))?;
+                        self.raster.path(outline, |p| whole.point(p))?;
                     }
                 }
             }

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use super::{
     BlendMode, ClipPath, ClipShape, Event, FillRule, Graphics, Interpreter, Matrix, Path,
-    PathBuilder, PathSegment, StreamKind, Text, TextClip, TextStroke, numbers,
+    PathBuilder, PathSegment, StreamKind, Text, TextClip, TextStroke, WarningCause, numbers,
 };
 use crate::buffers::ManagedVec;
 use crate::color::ColorSpace;
@@ -145,6 +145,8 @@ pub(super) enum Definition {
         bbox: [f64; 4],
         step: [f64; 2],
     },
+    /// 無法解讀的圖樣，不塗色。
+    Missing,
 }
 
 /// 目前選用的圖樣。
@@ -155,6 +157,21 @@ pub(super) struct Pattern {
     matrix: Matrix,
     /// 無色圖樣的顏色。
     color: [f64; 3],
+}
+
+impl Pattern {
+    /// 代表無法解讀的圖樣。
+    pub(super) fn missing() -> Self {
+        Self {
+            definition: Rc::new(Definition::Missing),
+            matrix: Matrix::IDENTITY,
+            color: [0.; 3],
+        }
+    }
+
+    pub(super) fn is_missing(&self) -> bool {
+        matches!(*self.definition, Definition::Missing)
+    }
 }
 
 /// 重複圖樣內容的鍵：物件、矩陣與顏色的位元。
@@ -402,6 +419,7 @@ impl<'pdf> Interpreter<'_, 'pdf> {
             Definition::Tiling {
                 matrix, colored, ..
             } => (matrix, colored),
+            Definition::Missing => return Err(Error::Malformed),
         };
         let color = match (colored, base) {
             (true, _) if levels.is_empty() => [0.; 3],
@@ -596,6 +614,7 @@ impl<'pdf> Interpreter<'_, 'pdf> {
                 });
                 self.event(event, graphics.exact, &[])
             }
+            Definition::Missing => Ok(()),
         }
     }
 
@@ -761,7 +780,11 @@ impl<'pdf> Interpreter<'_, 'pdf> {
         let inside = std::mem::replace(&mut self.painting.tally, before);
         // 後面的圖形不透明時，擠壓與一般疊加的結果相同。
         if knockout && inside.painted > 1 && inside.soft + inside.blended > 0 {
-            return Err(self.resolver.unsupported("含半透明重疊的 knockout 群組"));
+            // 以一般疊加表示，只有重疊處的顏色不同。
+            self.lose(
+                WarningCause::ApproximatedContent,
+                Some("含半透明重疊的 knockout 群組".to_owned()),
+            )?;
         }
         event.end = self.events.len();
         event.blended = inside.blended > 0;
