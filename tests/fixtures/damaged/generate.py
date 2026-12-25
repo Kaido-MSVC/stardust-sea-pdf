@@ -149,7 +149,7 @@ def saved(kind, **options):
 
 
 def jbig2():
-    """頁面資訊段與一個立即通用區域段。只供辨識為 JBIG2。"""
+    """區段標頭缺少頁面編號，無法解讀。"""
     info = struct.pack(">IBBI", 0, 0x30, 1, 19) + struct.pack(">IIIIBH", 32, 16, 0, 0, 0, 0)
     region = struct.pack(">IBBI", 1, 0x26, 1, 28) + struct.pack(">IIIIB", 32, 16, 0, 0, 0)
     return info + region + b"\0" + bytes([3, 255, 253, 255, 2, 254, 254, 254]) + b"\0\0"
@@ -265,12 +265,16 @@ def cases():
         b"/Width 32 /Height 16 /BitsPerComponent 8 /ColorSpace [/Indexed %s 1 <8AE0D5 FF8080>]"
         % lab, bytes((x // 4) % 2 for _ in range(16) for x in range(32)))
 
-    # 未支援的圖片編碼
+    # JPEG 2000 沒有支援
     yield "jpeg2000", with_image(
         b"/Width 32 /Height 16 /Filter /JPXDecode", saved("JPEG2000"))
-    yield "jbig2", with_image(
-        b"/Width 32 /Height 16 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
-        jbig2())
+    bits = b"/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode"
+    yield "jbig2", with_image(b"/Width 32 /Height 16 " + bits, jbig2())
+    samples = Path(__file__).parents[3] / "crates/stardust-sea-pdf-engine/tests/fixtures/jbig2"
+    whole = (samples / "generic-t0.jb2").read_bytes()
+    yield "jbig2_whole", with_image(b"/Width 77 /Height 53 " + bits, whole)
+    yield "jbig2_truncated", with_image(b"/Width 77 /Height 53 " + bits, whole[: len(whole) // 2])
+    yield "jbig2_damaged", with_image(b"/Width 77 /Height 53 " + bits, whole[:20] + b"?" * 40)
 
     # 循環或無效的數值不是資源不足
     yield "endless_color_space", document(
