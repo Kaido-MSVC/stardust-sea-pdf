@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write;
 
 use jpeg_encoder::{ColorType, Encoder as Jpeg, SamplingFactor};
-use stardust_sea_pdf_engine::content::Event;
+use stardust_sea_pdf_engine::content::{Event, WarningCause};
 
 use crate::testing::{assemble, stream};
 
@@ -206,6 +206,54 @@ fn jpg_keeps_size_density_white_paper_and_colour() {
             }
         }
     }
+}
+
+/// 太大的頁面改用可輸出的最大整數 DPI，其他頁面與 PNG 不受影響。
+#[test]
+fn oversized_pages_are_exported_at_the_highest_possible_dpi() {
+    let folder = Folder::new("large");
+    let cancel = AtomicBool::new(false);
+    let wide = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 4256 100] /Contents 6 0 R >>";
+    let tiny = "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>";
+    let pdf = assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] /MediaBox [0 0 40 24] \
+          /Resources << /ExtGState << /H << /ca .5 >> >> >> >>"
+            .to_vec(),
+        tiny.into(),
+        stream("", SHAPES.as_bytes()),
+        wide.into(),
+        stream("", SHAPES.as_bytes()),
+    ]);
+    let options = Options::default();
+    let run = |pdf: &[u8], stem: &str| {
+        export(pdf, &folder.0, stem.as_ref(), &options, &cancel, |_, _| {}).expect("輸出")
+    };
+    let reports = run(&pdf, "a");
+    assert_eq!(failed(&reports), 0);
+    let sizes = [0, 1].map(|index: usize| reports[index].result.as_ref().expect("頁面").size);
+    // 69 DPI 為 4079 像素，70 DPI 為 4138 像素。
+    assert_eq!(sizes, [[80, 48], [4079, 96]]);
+    assert_eq!(reports[0].warnings, []);
+    let [warning] = reports[1].warnings.as_slice() else {
+        panic!("{:?}", reports[1].warnings);
+    };
+    let cause = WarningCause::ReducedDpi {
+        requested: 144,
+        actual: 69,
+    };
+    assert_eq!(warning.cause, cause);
+    assert_eq!(
+        warning.to_string(),
+        "頁面太大，解析度由 144 DPI 降為 69 DPI"
+    );
+    let density = |name: &str| fs::read(folder.0.join(name)).expect("JPG")[14..18].to_vec();
+    assert_eq!(density("a-001.jpg"), [0, 144, 0, 144]);
+    assert_eq!(density("a-002.jpg"), [0, 69, 0, 69]);
+
+    // 驗收用的 PNG 維持原尺寸，過大時拒絕。
+    let reports = render(&pdf, &folder.0, &options, &cancel, |_, _| {}).expect("文件");
+    assert!(matches!(reports[1].result, Err(Error::LimitExceeded(_))));
 }
 
 #[test]

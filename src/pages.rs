@@ -25,7 +25,8 @@ pub struct PageReport {
     pub number: usize,
     /// 寫出的圖片，或沒有寫出的原因。
     pub result: Result<Written>,
-    /// 沒有畫出或可能與預期不同的註解與表單欄位。頁面無法解析時為空。
+    /// 沒有畫出或可能與預期不同的註解與表單欄位，以及 [`export`] 因頁面太大而降低的解析度。
+    /// 頁面無法解析時為空。
     ///
     /// 整份文件的警告（[`WarningCause::Rebuilt`]）列在第一頁。
     ///
@@ -72,7 +73,7 @@ pub struct Options {
 
 /// 將每頁寫成 `page-0001.png` 等檔案。
 ///
-/// 結果、回呼與取消方式和 [`export`] 相同。
+/// 結果、回呼與取消方式和 [`export`] 相同，但不降低解析度，太大的頁面回報錯誤。
 ///
 /// # Errors
 ///
@@ -91,7 +92,7 @@ pub fn render(
             Err(error) => Err(Error::write(&target, error)),
         }
     };
-    each(bytes, folder, options, cancel, on_page, save)
+    each(bytes, folder, options, cancel, on_page, (Page::read, save))
 }
 
 fn save_png(image: Image, target: &Path, cancel: &AtomicBool) -> io::Result<()> {
@@ -114,6 +115,8 @@ fn save_png(image: Image, target: &Path, cancel: &AtomicBool) -> io::Result<()> 
 }
 
 /// 將每頁寫成「`stem`-頁碼.jpg」。頁碼至少三位數，依總頁數補零。
+///
+/// 長邊超過 4,096 像素的頁面改用可輸出的最大 DPI，並列在該頁的警告。
 ///
 /// 單頁失敗不影響其他頁面，原因記在該頁的 [`PageReport::result`]。既有檔案不會被覆寫。
 ///
@@ -140,7 +143,8 @@ pub fn export(
             Err(error) => Err(Error::write(&target, error)),
         }
     };
-    each(bytes, folder, options, cancel, on_page, save)
+    let read = Page::read_to_fit;
+    each(bytes, folder, options, cancel, on_page, (read, save))
 }
 
 /// 「檔名-頁碼.jpg」。頁碼至少三位數，依總頁數補零。
@@ -151,14 +155,17 @@ fn name(stem: &OsStr, number: usize, total: usize) -> OsString {
     name
 }
 
-/// 依序解析並渲染每一頁，交給 `save` 寫出。`save` 另收到頁碼與總頁數，回傳寫出的路徑。
+/// 解析一頁並決定輸出尺寸。
+type Read = fn(&mut PdfDocument<'_>, usize, Dpi) -> std::result::Result<Page, Failure>;
+
+/// 依序以 `read` 解析並渲染每一頁，交給 `save` 寫出。`save` 另收到頁碼與總頁數，回傳寫出的路徑。
 fn each(
     bytes: &[u8],
     folder: &Path,
     options: &Options,
     cancel: &AtomicBool,
     mut on_page: impl FnMut(&PageReport, Progress),
-    mut save: impl FnMut(Image, usize, usize) -> Result<PathBuf>,
+    (read, mut save): (Read, impl FnMut(Image, usize, usize) -> Result<PathBuf>),
 ) -> Result<Vec<PageReport>> {
     if !folder.is_dir() {
         let missing = io::ErrorKind::NotFound.into();
@@ -176,7 +183,7 @@ fn each(
         .map_err(|_| Error::limit("無法配置頁面空間"))?;
     for number in 1..=total {
         let start = Instant::now();
-        let page = Page::read(&mut pdf, number - 1, options.dpi);
+        let page = read(&mut pdf, number - 1, options.dpi);
         let parse_time = start.elapsed();
         let mut warnings = std::mem::take(&mut document);
         let (drawn, substitutions) = page.as_ref().map_or_else(

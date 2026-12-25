@@ -99,7 +99,7 @@ impl<W: Write> Write for Bounded<'_, W> {
     }
 }
 
-/// 將一頁編碼並寫出。
+/// 將一頁編碼並寫出。`dpi` 記入檔案，圖片已降低解析度時改記 [`Image::reduced_dpi`]。
 ///
 /// # Errors
 ///
@@ -137,9 +137,10 @@ pub(crate) fn write_bounded(
         quality.0,
     );
     encoder.set_sampling_factor(quality.sampling());
+    let density = image.reduced_dpi().unwrap_or(dpi.value());
     encoder.set_density(Density::Inch {
-        x: dpi.value(),
-        y: dpi.value(),
+        x: density,
+        y: density,
     });
     let result = encoder.encode_image(rows);
     if cancel.load(Ordering::Relaxed) {

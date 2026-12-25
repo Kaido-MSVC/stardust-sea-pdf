@@ -46,7 +46,7 @@ pub enum Failure {
     Scene(ReadError),
     /// 頁框無法換算為輸出尺寸。
     Size(Error),
-    /// 指定解析度下的長邊超過上限。不會自動縮小。
+    /// 指定解析度下的長邊超過上限。[`Page::read_to_fit`] 會自動降低解析度。
     Oversize { dpi: Dpi, longest: f64 },
     /// 指定事件無法渲染。沒有事件時為整頁限制。
     Render {
@@ -183,7 +183,13 @@ impl PdfDocument<'_> {
         let pool = self.pool();
         let canvas = page::render_part(scene, view, &pool, self.cancel_flag())
             .map_err(|failure| rejected(scene, failure))?;
-        Ok((Image { canvas, size, pool }, bounds))
+        let image = Image {
+            canvas,
+            size,
+            reduced_dpi: None,
+            pool,
+        };
+        Ok((image, bounds))
     }
 }
 
@@ -229,6 +235,7 @@ fn sides(geometry: Geometry, scale: f64) -> std::result::Result<[f64; 2], Failur
 pub struct Page {
     scene: Scene,
     size: [usize; 2],
+    reduced_dpi: Option<u16>,
     pool: Rc<BufferPool>,
 }
 
@@ -236,6 +243,7 @@ pub struct Page {
 pub struct Image {
     canvas: page::Canvas,
     size: [usize; 2],
+    reduced_dpi: Option<u16>,
     pool: Rc<BufferPool>,
 }
 
@@ -265,6 +273,16 @@ fn dimensions(geometry: Geometry, dpi: Dpi) -> std::result::Result<[usize; 2], F
     Ok(sides.map(whole))
 }
 
+/// 長邊不超過上限的最大整數 DPI。連 1 DPI 也超過時為 `None`。
+fn largest_dpi(geometry: Geometry, requested: u16) -> Option<u16> {
+    let fits = |dpi: u16| {
+        sides(geometry, f64::from(dpi) / 72.)
+            .is_ok_and(|sides| sides.iter().all(|v| v.round() <= f64::from(page::MAX_SIDE)))
+    };
+    // 尺寸隨 DPI 遞增，最多檢查 300 次。
+    (1..requested).rev().find(|&dpi| fits(dpi))
+}
+
 impl Page {
     /// 解析一頁並決定輸出尺寸。
     ///
@@ -279,7 +297,44 @@ impl Page {
         let pool = doc.pool();
         let scene = doc.read_scene(index).map_err(Failure::Scene)?;
         let size = dimensions(scene.geometry, dpi)?;
-        Ok(Self { scene, size, pool })
+        Ok(Self {
+            scene,
+            size,
+            reduced_dpi: None,
+            pool,
+        })
+    }
+
+    /// 與 [`Self::read`] 相同，但長邊超過上限時改用可輸出的最大整數 DPI，
+    /// 並加上 [`WarningCause::ReducedDpi`] 警告。
+    ///
+    /// # Errors
+    ///
+    /// 與 [`Self::read`] 相同。1 DPI 仍超過上限時才回報尺寸過大。
+    pub fn read_to_fit(
+        doc: &mut PdfDocument<'_>,
+        index: usize,
+        dpi: Dpi,
+    ) -> std::result::Result<Self, Failure> {
+        let pool = doc.pool();
+        let mut scene = doc.read_scene(index).map_err(Failure::Scene)?;
+        let mut reduced_dpi = None;
+        let size = match dimensions(scene.geometry, dpi) {
+            Err(error @ Failure::Oversize { .. }) => {
+                let requested = dpi.value();
+                let actual = largest_dpi(scene.geometry, requested).ok_or(error)?;
+                reduced_dpi = Some(actual);
+                scene.warnings.push(Warning::reduced(requested, actual));
+                sides(scene.geometry, f64::from(actual) / 72.)?.map(|v| whole(v.round().max(1.)))
+            }
+            size => size?,
+        };
+        Ok(Self {
+            scene,
+            size,
+            reduced_dpi,
+            pool,
+        })
     }
 
     /// 以正式限制渲染。
@@ -293,13 +348,14 @@ impl Page {
         Ok(Image {
             canvas,
             size: self.size,
+            reduced_dpi: self.reduced_dpi,
             pool: Rc::clone(&self.pool),
         })
     }
 }
 
 impl Page {
-    /// 沒有如實畫出的註解與表單欄位。
+    /// 沒有如實畫出的註解與表單欄位，以及降低的解析度。
     #[must_use]
     pub fn warnings(&self) -> &[Warning] {
         &self.scene.warnings
@@ -317,6 +373,12 @@ impl Image {
     #[must_use]
     pub fn size(&self) -> [usize; 2] {
         self.size
+    }
+
+    /// 因尺寸上限而降低後的 DPI。依指定解析度渲染時為 `None`。
+    #[must_use]
+    pub fn reduced_dpi(&self) -> Option<u16> {
+        self.reduced_dpi
     }
 
     /// 以合成空白處理、沒有原始輪廓的文字事件數。
@@ -416,5 +478,10 @@ mod tests {
             error.to_string(),
             "144 DPI 時長邊為 6000 像素，超過上限 4096，請改用較低的 DPI"
         );
+        assert_eq!(largest_dpi(page, 144), Some(98));
+        let exact = geometry([0., 0., 4096., 10.], 1., Rotation::R90);
+        assert_eq!(largest_dpi(exact, 300), Some(72));
+        let endless = geometry([0., 0., 1e6, 10.], 1., Rotation::R0);
+        assert_eq!(largest_dpi(endless, 144), None);
     }
 }

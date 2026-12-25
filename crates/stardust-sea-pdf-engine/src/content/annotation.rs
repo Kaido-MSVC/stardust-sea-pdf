@@ -135,7 +135,7 @@ impl fmt::Display for AnnotationKind {
     }
 }
 
-/// 註解沒有如實畫出的原因。
+/// 註解沒有如實畫出，或輸出與要求不同的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum WarningCause {
@@ -147,6 +147,8 @@ pub enum WarningCause {
     BrokenAppearance,
     /// 檔案的交叉引用損壞，索引由物件重建。屬於整份文件，與註解無關。
     Rebuilt,
+    /// 頁面長邊超過上限，改用較低的解析度輸出。屬於整頁，沒有註解類型與數量。
+    ReducedDpi { requested: u16, actual: u16 },
 }
 
 /// 同一頁內原因、類型與功能名稱都相同的註解彙總，或整份文件的問題。不含欄位值。
@@ -161,6 +163,13 @@ pub struct Warning {
 }
 
 impl Warning {
+    pub(crate) fn reduced(requested: u16, actual: u16) -> Self {
+        Self {
+            cause: WarningCause::ReducedDpi { requested, actual },
+            ..Self::rebuilt()
+        }
+    }
+
     pub(crate) fn rebuilt() -> Self {
         Self {
             cause: WarningCause::Rebuilt,
@@ -177,12 +186,15 @@ impl fmt::Display for Warning {
         if self.cause == WarningCause::Rebuilt {
             return f.write_str(REBUILT);
         }
+        if let WarningCause::ReducedDpi { requested, actual } = self.cause {
+            return write!(f, "頁面太大，解析度由 {requested} DPI 降為 {actual} DPI");
+        }
         write!(f, "{} 個{}", self.count, self.kind)?;
         f.write_str(match self.cause {
             WarningCause::MissingAppearance => "有可見內容但檔案沒有提供外觀，未畫出",
             WarningCause::StaleAppearance => "的現有外觀與欄位值不同，畫出的是現有外觀",
             WarningCause::BrokenAppearance => "的外觀無法解譯，未畫出",
-            WarningCause::Rebuilt => REBUILT,
+            WarningCause::Rebuilt | WarningCause::ReducedDpi { .. } => REBUILT,
         })?;
         if let Some(feature) = &self.feature {
             write!(f, "：{feature}")?;
