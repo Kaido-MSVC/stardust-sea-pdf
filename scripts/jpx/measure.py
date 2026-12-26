@@ -38,16 +38,17 @@ def main() -> None:
     program, pages, folder = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
     rounds = int(sys.argv[4]) if len(sys.argv) > 4 else 3
     for path in sorted(pages.glob("*.pdf")):
-        for option, *extra in (("--jpg",), ("--jpg", "--dpi", "300"), ("--convert",)):
+        for option, *extra in (("--jpg",), ("--jpg", "--dpi", "300"), ("--convert",), ("--odt",)):
             results = []
             for _ in range(1 if "100" in path.stem else rounds):
                 shutil.rmtree(folder, ignore_errors=True)
                 folder.mkdir(parents=True)
-                target = folder if option == "--jpg" else folder / "out.docx"
+                target = folder if option == "--jpg" else folder / ("out.odt" if option == "--odt" else "out.docx")
                 results.append(run([program, option, str(path), str(target), *extra]))
             times, peaks = zip(*results)
+            size = sum(file.stat().st_size for file in folder.iterdir()) / 2**20
             name = " ".join((option, *extra))
-            print(f"{path.stem}\t{name}\t{statistics.median(times):.2f} s\t{max(peaks):.0f} MiB", flush=True)
+            print(f"{path.stem}\t{name}\t{statistics.median(times):.2f} s\t{max(peaks):.0f} MiB\t輸出 {size:.1f} MiB", flush=True)
     shutil.rmtree(folder, ignore_errors=True)
 
 

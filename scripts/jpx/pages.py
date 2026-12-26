@@ -1,10 +1,12 @@
 """產生 300 DPI A4 的合成掃描頁，供量測時間與記憶體。只供本機使用。
 
-用法：python pages.py <輸出資料夾>。需要 numpy 與 Pillow。
+用法：python pages.py <輸出資料夾> [各不相同的頁數]。需要 numpy 與 Pillow。
+指定頁數時只產生 unique-<頁數>.pdf，每頁的內容與雜訊都不同。
 """
 
 import io
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -66,9 +68,23 @@ def pdf(images: list[bytes], pages: int, size: tuple[int, int] = (WIDTH, HEIGHT)
     return bytes(output)
 
 
+def scan(seed: int) -> bytes:
+    """三個色版各有雜訊的彩色掃描頁，9/7，壓縮 24 倍。"""
+    rng = np.random.default_rng(seed + 1000)
+    pixels = np.asarray(page(seed)) + rng.normal(0, 3.0, (HEIGHT, WIDTH, 3))
+    image = Image.fromarray(pixels.clip(0, 255).astype(np.uint8))
+    return encode(image, quality_layers=[24], irreversible=True, quality_mode="rates")
+
+
 def main() -> None:
     folder = Path(sys.argv[1])
     folder.mkdir(parents=True, exist_ok=True)
+    if len(sys.argv) > 2:
+        count = int(sys.argv[2])
+        with ProcessPoolExecutor(8) as executor:
+            images = list(executor.map(scan, range(count)))
+        (folder / f"unique-{count}.pdf").write_bytes(pdf(images, count))
+        return
     lossy = {"irreversible": True, "quality_mode": "rates"}
     pages = [page(seed) for seed in range(5)]
     color = [encode(image, quality_layers=[24], **lossy) for image in pages]
