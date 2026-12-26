@@ -1,12 +1,43 @@
 # 交接紀錄
 
-2026-12-26，版本 0.9.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-26，版本 0.9.1。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
 - PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.1.0 至 v0.9.0 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.1.0 至 v0.9.1 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.9.1 的變更
+
+有失真的 JPEG 2000 圖片在 DOCX 與 ODT 內改存 JPEG，並提早回報圖片合計放不下的文件。規則與理由見 ADR-028。JPG 輸出不變，27 份測試檔（64 頁）的 DOCX、ODT 與 JPG 與 0.9.0 逐位元組相同。
+
+| 項目 | 0.9.0 | 0.9.1 |
+|---|---|---|
+| 有失真、不透明的 8 位元 JPEG 2000 圖片 | PNG | 品質 90、4:4:4 的 JPEG，PNG 較小時仍為 PNG |
+| 圖片合計會超過 512 MiB 的文件 | 超過時才失敗 | 由前面的頁面估計，提早失敗，並建議分割檔案 |
+
+100 頁各不相同、含雜訊的 300 DPI 彩色掃描檔（104 MB，合成）：
+
+| 輸出 | 時間 | 峰值工作集 | 大小 |
+|---|---|---|---|
+| DOCX | 109 s | 339 MiB | 146 MiB |
+| ODT | 108 s | 339 MiB | 146 MiB |
+| JPG 144 DPI | 88 s | 195 MiB | 45 MiB |
+| JPG 300 DPI | 122 s | 194 MiB | 140 MiB |
+
+Word 16 與 LibreOffice 都能開啟，各 100 頁、100 張圖片。與 0.9.0 的解碼結果相比，彩色掃描頁的最大差為 31，平均差 0.93，PSNR 42.4 dB。
+
+放不下的例子：400 頁同類的檔案合計約 584 MiB，在第 182 頁（約 3 分鐘）回報。超出越多，回報越早，最早在第 8 頁。
+
+公開介面只有引擎新增：
+
+- `ImageAsset::is_lossy`：來源確定是有失真的 8 位元 JPEG 2000。
+- `PdfDocument::page_images` 與 `document::StoredImage`：列出頁面資源內的壓縮圖片，不解碼。
+
+工具：`scripts/jpx/quality.py` 比較嵌入圖片與原本的解碼結果，`pages.py <資料夾> <頁數>` 產生各頁不同的掃描檔。
+
+`convert` 模糊測試光是重播既有語料就需要約 100 秒，時間設為 60 秒時不會產生新的輸入，建議至少 240 秒。
 
 ## 0.9.0 的變更
 
@@ -40,7 +71,7 @@
 已知的情況：
 
 - Word 與 LibreOffice 不能直接顯示 JPEG 2000，DOCX 與 ODT 改嵌入無失真的 PNG，彩色頁一頁約 6 MB。上表的 100 頁重複使用 5 種頁面，相同的圖片只存一份。
-- 100 頁各不相同的彩色掃描檔轉成 DOCX 時，圖片合計超過 512 MiB 而整份失敗（實測約 2.5 分鐘後回報）。JPG 不受影響。可以放寬上限，或將有失真的 JPEG 2000 改存成 JPEG，尚未決定。
+- 100 頁各不相同的彩色掃描檔轉成 DOCX 時，圖片合計超過 512 MiB 而整份失敗（0.9.1 已改善）。
 - 600 DPI A4 彩色、只有一個解析度層級的圖片會碰到記憶體上限，留下空白框並警告。
 
 工具：`scripts/jpx` 的 `compare.py` 與 PDFium 比較樣本，`pages.py` 產生掃描頁，`measure.py` 量測時間與記憶體。測試樣本見 `crates/stardust-sea-pdf-engine/tests/fixtures/jpx`。

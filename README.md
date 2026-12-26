@@ -7,7 +7,7 @@ This is an early version for personal use: APIs may change, and content that can
 ## 現況
 
 - 用途：供其他 Rust 專案引用的函式庫，另附命令列程式。
-- 早期版本（0.9.0），介面仍可能變動。沒有發佈到 crates.io。
+- 早期版本（0.9.1），介面仍可能變動。沒有發佈到 crates.io。
 - JPG：可處理多數含文字、向量圖與圖片的 PDF，未支援的項目見下方清單。
 - 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。沒有外觀而畫不出來的欄位會列為警告。
 - DOCX 與 ODT：文字與表格保留為可編輯內容，圖形、漸層與圖表轉成圖片並列為警告。版面只求接近原稿，不保證相同。
@@ -21,7 +21,7 @@ This is an early version for personal use: APIs may change, and content that can
 
 ```toml
 [dependencies]
-stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.9.0" }
+stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.9.1" }
 ```
 
 倉庫為私人時，本機的 Git 必須已能存取它。若 Cargo 內建的 Git 無法使用你的登入資訊，在專案的 `.cargo/config.toml` 加上：
@@ -211,6 +211,8 @@ DOCX 與 ODT 的內容：
 - DOCX 與 ODT 記錄原本的字型名稱，不內嵌字型。電腦上沒有該字型時，換行與頁數可能改變。
 - 表單中上下並排的選項會接成一行，內容與順序不變，位置會不同。
 - 重建的檔案可能缺少內容，請與原稿核對。只有字型或圖片的位移錯誤、頁面結構仍可讀取時不會重建，這些字型或圖片會略過並警告。
+- 有失真的 8 位元 JPEG 2000 圖片，在 DOCX 與 ODT 內改存為品質 90 的 JPEG，會多一次輕微的失真。無失真、有透明度、1 位元或使用調色盤的圖片維持 PNG。
+- 圖片合計超過 512 MiB 的文件不能轉成 DOCX 或 ODT。由前面的頁面估計放不下時會提早回報，請先分割 PDF。
 - 頁面長邊超過 2,048 pt 時，JPG 低於 144 DPI。`--render-candidate` 的 PNG 不降低解析度，仍會報錯。
 - 齊右的窄欄字距拉得很開時，該行可能被當成以定位點分開的欄位，段落因此切開。
 - 段落之間沒有間距與縮排，而且上一段的末行接近寫滿時，可能與下一段合併。
@@ -218,7 +220,7 @@ DOCX 與 ODT 的內容：
 - 掃描的 PDF 只會得到圖片，沒有文字辨識。
 - 很多層整頁半透明群組重疊時會很慢。
 
-完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md) 與 [ADR-026](docs/adr/ADR-026.md)。
+完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md)、[ADR-026](docs/adr/ADR-026.md)、[ADR-027](docs/adr/ADR-027.md) 與 [ADR-028](docs/adr/ADR-028.md)。
 
 ## 資源上限
 
