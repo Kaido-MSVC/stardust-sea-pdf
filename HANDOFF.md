@@ -1,12 +1,49 @@
 # 交接紀錄
 
-2026-12-25，版本 0.8.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-26，版本 0.9.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
-- PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，支援範圍見 [README](README.md)。
+- PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.1.0 至 v0.8.0 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.1.0 至 v0.9.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.9.0 的變更
+
+支援 AES-256 與 JPEG 2000。範圍、限制與驗證結果見 ADR-027 與 ADR-028。27 份測試檔（64 頁）的 DOCX、ODT 與 JPG 與 0.8.0 逐位元組相同。
+
+| 項目 | 0.8.0 | 0.9.0 |
+|---|---|---|
+| 不需密碼的 AES-256（R5、R6） | `UnsupportedEncryption` | 可以開啟，並核對 `Perms` 與 `P` |
+| 需要密碼的 AES-256 | `UnsupportedEncryption` | `PasswordRequired` |
+| JPEG 2000 圖片 | 空白框 | 解碼，長邊超過 4,096 像素時依解析度層級縮小 |
+
+公開介面的變化：
+
+- `WarningCause` 新增 `PermissionsMismatch`。
+- JPEG 2000 圖片的 `ImageAsset` 尺寸以檔內的記載為準，可能與字典不同。
+- 沒有增減其他函式或型別。
+
+不支援：需要密碼的檔案、公開金鑰加密、自訂的安全處理程式、JPEG 2000 的高通量編碼（HTJ2K）與第 2 部分延伸、超過 16 位元的樣本，以及沒有 `ColorSpace` 的 CIELab 圖片。
+
+300 DPI A4 掃描頁（2480×3508，9/7，合成樣本，本機發布版，單執行緒）的時間與峰值工作集：
+
+| 檔案 | JPG 144 DPI | JPG 300 DPI | DOCX |
+|---|---|---|---|
+| 彩色，1.1 MB | 0.86 s，90 MiB | 1.19 s，90 MiB | 1.90 s，90 MiB |
+| 灰階，0.7 MB | 0.46 s，56 MiB | 0.87 s，73 MiB | 0.92 s，57 MiB |
+| 彩色無失真，14 MB | 3.36 s，102 MiB | 3.71 s，102 MiB | 4.85 s，102 MiB |
+| 灰階無失真，4.7 MB | 1.16 s，60 MiB | 1.58 s，77 MiB | 1.41 s，60 MiB |
+| 彩色 100 頁 | 80 s，194 MiB | 126 s，194 MiB | 174 s，222 MiB |
+| 灰階 100 頁 | 47 s，126 MiB | 88 s，143 MiB | 91 s，141 MiB |
+
+已知的情況：
+
+- Word 與 LibreOffice 不能直接顯示 JPEG 2000，DOCX 與 ODT 改嵌入無失真的 PNG，彩色頁一頁約 6 MB。上表的 100 頁重複使用 5 種頁面，相同的圖片只存一份。
+- 100 頁各不相同的彩色掃描檔轉成 DOCX 時，圖片合計超過 512 MiB 而整份失敗（實測約 2.5 分鐘後回報）。JPG 不受影響。可以放寬上限，或將有失真的 JPEG 2000 改存成 JPEG，尚未決定。
+- 600 DPI A4 彩色、只有一個解析度層級的圖片會碰到記憶體上限，留下空白框並警告。
+
+工具：`scripts/jpx` 的 `compare.py` 與 PDFium 比較樣本，`pages.py` 產生掃描頁，`measure.py` 量測時間與記憶體。測試樣本見 `crates/stardust-sea-pdf-engine/tests/fixtures/jpx`。
 
 ## 0.8.0 的變更
 

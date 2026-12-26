@@ -7,7 +7,7 @@ This is an early version for personal use: APIs may change, and content that can
 ## 現況
 
 - 用途：供其他 Rust 專案引用的函式庫，另附命令列程式。
-- 早期版本（0.8.0），介面仍可能變動。沒有發佈到 crates.io。
+- 早期版本（0.9.0），介面仍可能變動。沒有發佈到 crates.io。
 - JPG：可處理多數含文字、向量圖與圖片的 PDF，未支援的項目見下方清單。
 - 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。沒有外觀而畫不出來的欄位會列為警告。
 - DOCX 與 ODT：文字與表格保留為可編輯內容，圖形、漸層與圖表轉成圖片並列為警告。版面只求接近原稿，不保證相同。
@@ -21,7 +21,7 @@ This is an early version for personal use: APIs may change, and content that can
 
 ```toml
 [dependencies]
-stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.8.0" }
+stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.9.0" }
 ```
 
 倉庫為私人時，本機的 Git 必須已能存取它。若 Cargo 內建的 Git 無法使用你的登入資訊，在專案的 `.cargo/config.toml` 加上：
@@ -152,11 +152,13 @@ fn explain(error: &Error) -> String {
 
 | 檔案 | JPG | DOCX 與 ODT |
 |---|---|---|
-| RC4（40 至 128 位元）或 AES-128，不需密碼 | 輸出 | 輸出 |
+| RC4（40 至 128 位元）、AES-128 或 AES-256（R5、R6），不需密碼 | 輸出 | 輸出 |
 | 同上，但權限設定禁止複製內容 | 輸出並警告 | `Error::CopyingProhibited` |
 | 需要密碼 | `Error::PasswordRequired` | `Error::PasswordRequired` |
-| AES-256 與其他加密方式 | `Error::UnsupportedEncryption` | `Error::UnsupportedEncryption` |
+| 公開金鑰加密與自訂的安全處理程式 | `Error::UnsupportedEncryption` | `Error::UnsupportedEncryption` |
 | 已加密且交叉引用損壞 | `Error::Damaged` | `Error::Damaged` |
+
+AES-256 檔案的權限會與加密的副本（`Perms`）核對。兩者不一致時採較嚴格的設定，並附上 `WarningCause::PermissionsMismatch` 警告。
 
 不能輸入密碼，也沒有略過權限的選項。直接使用引擎時，請以 `PdfDocument::allows_copying` 判斷能否輸出可編輯的內容。
 
@@ -183,10 +185,10 @@ stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|20
 | 項目 | 支援 | 未支援 |
 |---|---|---|
 | 檔案結構 | 傳統與串流 xref、物件串流、混合與增量更新。交叉引用損壞時由物件重建一次並警告。常見的瑕疵只略過該處，不存在的頁面物件不算頁面 | 所有頁面都損壞的檔案 |
-| 加密 | 不需密碼的 RC4（40 至 128 位元）與 AES-128 | 需要密碼的檔案、AES-256、公開金鑰加密 |
+| 加密 | 不需密碼的 RC4（40 至 128 位元）、AES-128 與 AES-256（R5、R6） | 需要密碼的檔案、公開金鑰加密、自訂的安全處理程式 |
 | 字型 | 內嵌的 TrueType、CFF、OpenType、Type 1、Type 3，以及 Identity-H 與 Identity-V。未嵌入的字型可選用已安裝的字型 | 只有 CID 而沒有 Unicode 對照的未嵌入字型、合成粗體與斜體、其他預先定義的 CMap |
 | 色彩空間 | Device 系列、ICCBased（只依通道數）、CalGray、CalRGB、Indexed、Separation、DeviceN、Lab | |
-| 圖片壓縮 | Flate、LZW、JPEG、CCITT G3 與 G4、JBIG2、RunLength、ASCII85、ASCIIHex | JPEG 2000、JBIG2 的 12 個 AT 像素範本與色彩延伸（保留空白的位置並警告） |
+| 圖片壓縮 | Flate、LZW、JPEG、CCITT G3 與 G4、JBIG2、JPEG 2000、RunLength、ASCII85、ASCIIHex | JPEG 2000 的高通量編碼、第 2 部分延伸與超過 16 位元的樣本，JBIG2 的 12 個 AT 像素範本與色彩延伸（保留空白的位置並警告） |
 | 圖樣 | 線性與放射漸層、重複圖樣 | 其他類型的漸層（略過並警告） |
 | 透明度 | 透明群組、軟遮罩、規格的 16 種混合模式 | 含半透明重疊的 knockout 群組（以一般疊加表示並警告） |
 | 表單與註解 | 檔案內現有的外觀，含核取方塊與單選鈕的狀態、印章、螢光筆、手繪與文字框 | 產生缺少的外觀（列為警告） |
@@ -233,6 +235,7 @@ DOCX 與 ODT 的內容：
 | 輸出圖片長邊 | 4,096 像素 |
 | 單張圖片 | 3,600 萬像素，長邊超過 4,096 時縮小解碼 |
 | 一頁的 JBIG2 工作量 | 約 5.3 億像素 |
+| 一頁的 JPEG 2000 工作量 | 約 21 億個係數（各編碼階段合計） |
 | 圖形狀態與標記內容的巢狀 | 各 65,536 層 |
 | 每頁圖片合計 | 2,400 萬像素（縮減後） |
 | 單頁 JPG | 64 MiB |
