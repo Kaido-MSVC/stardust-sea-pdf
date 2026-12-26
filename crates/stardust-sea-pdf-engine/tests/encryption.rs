@@ -16,7 +16,7 @@ macro_rules! fixture {
 
 const PLAIN: &[u8] = fixture!("plain");
 
-fn supported() -> [(&'static str, &'static [u8]); 9] {
+fn supported() -> [(&'static str, &'static [u8]); 17] {
     [
         ("rc4-40", fixture!("rc4-40")),
         ("rc4-64", fixture!("rc4-64")),
@@ -27,6 +27,14 @@ fn supported() -> [(&'static str, &'static [u8]); 9] {
         ("aes-128", fixture!("aes-128")),
         ("aes-128-objects", fixture!("aes-128-objects")),
         ("aes-128-metadata", fixture!("aes-128-metadata")),
+        ("aes-256", fixture!("aes-256")),
+        ("aes-256-objects", fixture!("aes-256-objects")),
+        ("aes-256-metadata", fixture!("aes-256-metadata")),
+        ("aes-256-owner", fixture!("aes-256-owner")),
+        ("aes-256-r5", fixture!("aes-256-r5")),
+        ("aes-256-r5-objects", fixture!("aes-256-r5-objects")),
+        ("aes-256-r5-metadata", fixture!("aes-256-r5-metadata")),
+        ("aes-256-r5-owner", fixture!("aes-256-r5-owner")),
     ]
 }
 
@@ -70,13 +78,16 @@ fn refusal(pdf: &[u8]) -> ReadError {
     PdfDocument::open(pdf, Limits::default(), &cancel).expect_err("應拒絕")
 }
 
+fn position(pdf: &[u8], text: &[u8]) -> usize {
+    pdf.windows(text.len())
+        .position(|part| part == text)
+        .expect("要尋找的內容")
+}
+
 /// 把第一個 `from` 換成同樣長度的 `to`，不影響物件位移。
 fn replaced(pdf: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     assert_eq!(from.len(), to.len(), "長度須相同");
-    let at = pdf
-        .windows(from.len())
-        .position(|part| part == from)
-        .expect("要替換的內容");
+    let at = position(pdf, from);
     let mut output = pdf.to_vec();
     output[at..at + to.len()].copy_from_slice(to);
     output
@@ -100,23 +111,70 @@ fn files_without_a_password_match_the_original() {
 
 #[test]
 fn passwords_and_unsupported_methods_are_told_apart() {
-    for pdf in [fixture!("password-rc4"), fixture!("password-aes")] {
+    for pdf in [
+        fixture!("password-rc4"),
+        fixture!("password-aes"),
+        fixture!("password-aes-256"),
+        fixture!("password-aes-256-r5"),
+    ] {
         let error = refusal(pdf);
         assert_eq!(error.code, Error::Password);
         assert!(error.to_string().starts_with("PDF 需要密碼"), "{error}");
     }
-    let public_key = replaced(
-        fixture!("aes-128"),
-        b"/Filter /Standard",
-        b"/Filter /Personal",
-    );
-    for pdf in [fixture!("aes-256"), &public_key] {
-        let error = refusal(pdf);
+    for pdf in [fixture!("aes-128"), fixture!("aes-256")] {
+        // 公開金鑰與自訂的安全處理程式。
+        let error = refusal(&replaced(pdf, b"/Filter /Standard", b"/Filter /Personal"));
         assert_eq!(error.code, Error::Encryption);
         assert!(
             error.to_string().starts_with("尚不支援此加密方式"),
             "{error}"
         );
+    }
+}
+
+/// 開啟後是否允許複製，以及文件層級的警告。
+fn permissions(pdf: &[u8]) -> (bool, Vec<WarningCause>) {
+    let cancel = AtomicBool::new(false);
+    let document = PdfDocument::open(pdf, Limits::default(), &cancel).expect("文件");
+    let causes = document.warnings().iter().map(|warning| warning.cause);
+    (document.allows_copying(), causes.collect())
+}
+
+/// AES-256 的 `P` 可以竄改而不影響金鑰，因此以 `Perms` 核對並採用較嚴格的設定。
+#[test]
+fn aes_256_permissions_are_verified() {
+    use WarningCause::{CopyingProhibited, PermissionsMismatch};
+    for pdf in [
+        fixture!("text-no-copy-256"),
+        fixture!("text-no-copy-256-r5"),
+    ] {
+        assert_eq!(permissions(pdf), (false, vec![CopyingProhibited]));
+        let forged = replaced(pdf, b"/P -20", b"/P -4 ");
+        let expected = (false, vec![PermissionsMismatch, CopyingProhibited]);
+        assert_eq!(permissions(&forged), expected);
+        // 連同 `Perms` 一起破壞或移除時，同樣不能取得權限。
+        let at = position(&forged, b"/Perms <") + b"/Perms <".len();
+        let mut broken = forged.clone();
+        broken[at] = if broken[at] == b'0' { b'1' } else { b'0' };
+        assert_eq!(permissions(&broken), expected);
+        let missing = replaced(&forged, b"/Perms <", b"/Other <");
+        assert_eq!(permissions(&missing), expected);
+    }
+    for pdf in [fixture!("aes-256"), fixture!("aes-256-r5")] {
+        assert_eq!(permissions(pdf), (true, vec![]));
+        let stricter = replaced(pdf, b"/P -4", b"/P -5");
+        assert_eq!(permissions(&stricter), (true, vec![PermissionsMismatch]));
+        let stricter = replaced(pdf, b"/P -4", b"/P 0 ");
+        let expected = (false, vec![PermissionsMismatch, CopyingProhibited]);
+        assert_eq!(permissions(&stricter), expected);
+    }
+    // 只有中繼資料的旗標不同時，權限不變。
+    for pdf in [
+        fixture!("aes-256-metadata"),
+        fixture!("aes-256-r5-metadata"),
+    ] {
+        let flag = replaced(pdf, b"/EncryptMetadata false", b"/EncryptMetadata true ");
+        assert_eq!(permissions(&flag), (true, vec![PermissionsMismatch]));
     }
 }
 
@@ -164,8 +222,27 @@ fn damaged_dictionaries_and_data_are_errors() {
         refusal(&replaced(pdf, b"/P -4", b"/P /a")).code,
         Error::Malformed
     );
-    for (index, (_, pdf)) in supported().into_iter().enumerate() {
-        for at in (index..pdf.len()).step_by(31) {
+    let pdf = fixture!("aes-256");
+    for (from, to) in [
+        (&b"/CFM /AESV3"[..], &b"/CFM /AESV2"[..]),
+        (b"/V 5", b"/V 6"),
+        (b"/R 6", b"/R 7"),
+    ] {
+        assert_eq!(refusal(&replaced(pdf, from, to)).code, Error::Encryption);
+    }
+    for key in [&b"/UE <"[..], b"/OE <"] {
+        let other = [b"/XX <", &key[5..]].concat();
+        let pdf = if key == b"/UE <" {
+            pdf
+        } else {
+            fixture!("aes-256-owner")
+        };
+        assert_eq!(refusal(&replaced(pdf, key, &other)).code, Error::Malformed);
+    }
+    for (index, (name, pdf)) in supported().into_iter().enumerate() {
+        // R6 每次開啟都要計算至少 64 回合的雜湊，取樣較少。
+        let step = if name.starts_with("aes-256") { 211 } else { 31 };
+        for at in (index..pdf.len()).step_by(step) {
             let mut damaged = pdf.to_vec();
             damaged[at] ^= 0x15;
             let cancel = AtomicBool::new(false);

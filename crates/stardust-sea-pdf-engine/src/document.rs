@@ -177,7 +177,7 @@ impl<'a> PdfDocument<'a> {
     ///
     /// 交叉引用損壞時，由檔案內的物件重建一次，並列於 [`Self::warnings`]。加密的檔案不重建。
     ///
-    /// 不需密碼的 RC4 與 AES-128 檔案自動解密，權限見 [`Self::allows_copying`]。
+    /// 不需密碼的 RC4 與 AES 檔案自動解密，權限見 [`Self::allows_copying`]。
     ///
     /// # Errors
     ///
@@ -663,6 +663,8 @@ impl<'a> PageTree<'a> {
         shared_contents: SharedContents<'a>,
     ) -> PdfDocument<'a> {
         let rebuilt = self.resolver.is_rebuilt().then(Warning::rebuilt);
+        let mismatched = !self.resolver.has_confirmed_permissions();
+        let mismatched = mismatched.then(|| Warning::of(WarningCause::PermissionsMismatch));
         let prohibited = !self.resolver.allows_copying();
         let prohibited = prohibited.then(Warning::copying_prohibited);
         PdfDocument {
@@ -672,7 +674,10 @@ impl<'a> PageTree<'a> {
             shared_contents,
             cached_content_bytes: 0,
             limits: self.limits,
-            warnings: rebuilt.into_iter().chain(prohibited).collect(),
+            warnings: [rebuilt, mismatched, prohibited]
+                .into_iter()
+                .flatten()
+                .collect(),
             unlisted: self.unlisted,
         }
     }

@@ -8,6 +8,9 @@
 | rc4-40、rc4-128、rc4-128-v4 | V1 R2、V2 R3、V4 R4（V2 濾鏡） |
 | rc4-64、rc4-104、rc4-crypt | V2 R3 的其他金鑰長度，以及 V4 的 `Crypt` 濾鏡。由腳本以 Python 標準函式庫加密，並以 `qpdf --check` 驗證 |
 | aes-128、aes-128-objects、aes-128-metadata | V4 R4（AESV2）。後兩份另含物件串流，或不加密中繼資料 |
-| aes-256 | V5 R6，尚不支援 |
-| password-rc4、password-aes | 需要密碼 |
-| text、text-no-copy、text-no-copy-40 | 沿用 `p3-font/vertical.pdf`。後兩份禁止複製內容 |
+| aes-256、aes-256-objects、aes-256-metadata | V5 R6（AESV3）。後兩份另含物件串流，或不加密中繼資料 |
+| aes-256-r5、aes-256-r5-objects、aes-256-r5-metadata | V5 R5，內容同上 |
+| aes-256-owner、aes-256-r5-owner | 使用者密碼為 `user`，擁有者密碼為空 |
+| password-rc4、password-aes、password-aes-256、password-aes-256-r5 | 需要密碼 |
+| text、text-256 | 沿用 `p3-font/vertical.pdf`，分別為 V4 R4 與 V5 R6 |
+| text-no-copy、text-no-copy-40、text-no-copy-256、text-no-copy-256-r5 | 同一份內容，禁止複製 |

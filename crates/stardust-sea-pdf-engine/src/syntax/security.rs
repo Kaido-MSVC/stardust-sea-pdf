@@ -1,6 +1,6 @@
-//! 標準安全處理程式（ISO 32000-1 §7.6），只支援空的使用者密碼。
+//! 標準安全處理程式（ISO 32000-2 §7.6），只支援空的密碼。
 //!
-//! 支援 V1 與 V2 的 RC4（40 至 128 位元），以及 V4 的 RC4 與 AES-128。
+//! 支援 V1 與 V2 的 RC4（40 至 128 位元）、V4 的 RC4 與 AES-128，以及 V5 的 AES-256。
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::object::{Dict, ObjectRef, Value, cancelled, field};
 use crate::buffers::{BufferPool, ManagedVec};
-use crate::crypto::{Aes128, Rc4, md5};
+use crate::crypto::{Aes, Rc4, md5, sha256, sha384, sha512};
 use crate::{Error, Result};
 
 /// 演算法 2 補足密碼的固定字串。
@@ -26,13 +26,14 @@ const BLOCK: usize = 16;
 pub(super) enum Method {
     Identity,
     Rc4,
-    Aes,
+    Aes128,
+    Aes256,
 }
 
 /// 已驗證的檔案金鑰與各類資料的加密方式。
 pub(super) struct Cipher {
-    key: [u8; 16],
-    /// 金鑰的有效位元組數，5 至 16。
+    key: [u8; 32],
+    /// 金鑰的有效位元組數，5 至 16，AES-256 為 32。
     length: usize,
     strings: Method,
     streams: Method,
@@ -40,6 +41,8 @@ pub(super) struct Cipher {
     named: HashMap<Vec<u8>, Method>,
     metadata: bool,
     permissions: u32,
+    /// `Perms` 與加密字典一致。只有 AES-256 需要核對，其餘的權限參與金鑰推導。
+    confirmed: bool,
 }
 
 /// 不顯示金鑰。
@@ -80,24 +83,13 @@ impl Cipher {
             }
             // V4 的金鑰固定為 128 位元。
             (4, 4) => 16,
+            (5, 5 | 6) => 32,
             _ => return Err(Error::Encryption),
         };
         let mut named = HashMap::new();
         let (mut strings, mut streams) = (Method::Rc4, Method::Rc4);
-        if version == 4 {
-            if let Some(filters) = entry(b"CF")? {
-                for (name, filter) in filters.dict()? {
-                    let filter = reader.value(filter)?;
-                    let method = match reader.entry(filter.dict()?, b"CFM")? {
-                        Some(Value::Name(name)) if name == b"V2" => Method::Rc4,
-                        Some(Value::Name(name)) if name == b"AESV2" => Method::Aes,
-                        // 用到時才回報不支援。
-                        _ => continue,
-                    };
-                    named.try_reserve(1).map_err(|_| Error::Limit)?;
-                    named.insert(name.clone(), method);
-                }
-            }
+        if version >= 4 {
+            named = reader.methods(dict, version)?;
             let mut chosen = |key: &[u8]| match reader.entry(dict, key)? {
                 None => Ok(Method::Identity),
                 Some(name) => find(&named, name.name()?),
@@ -111,13 +103,26 @@ impl Cipher {
             Some(Value::False) => false,
             _ => return Err(Error::Malformed),
         };
-        let mut proof = |key: &[u8]| -> Result<[u8; 32]> {
-            let value = entry(key)?.ok_or(Error::Malformed)?;
-            // 有些產生器在 32 位元組之後另外補零。
-            let bytes = value.bytes()?.get(..32).ok_or(Error::Malformed)?;
-            bytes.try_into().map_err(|_| Error::Malformed)
-        };
-        let (owner, user) = (proof(b"O")?, proof(b"U")?);
+        if version == 5 {
+            let (key, permissions, confirmed) = {
+                let flag = if metadata { b'T' } else { b'F' };
+                open_256(revision, flag, entry)?
+            };
+            return Ok(Self {
+                key,
+                length,
+                strings,
+                streams,
+                named,
+                metadata,
+                permissions,
+                confirmed,
+            });
+        }
+        let (owner, user) = (
+            proof::<32>(entry(b"O")?.as_ref())?,
+            proof::<32>(entry(b"U")?.as_ref())?,
+        );
         let permissions = permissions(entry(b"P")?.ok_or(Error::Malformed)?.int()?)?;
 
         // 演算法 2。
@@ -150,13 +155,14 @@ impl Cipher {
             return Err(Error::Password);
         }
         Ok(Self {
-            key,
+            key: widened(key),
             length,
             strings,
             streams,
             named,
             metadata,
             permissions,
+            confirmed: true,
         })
     }
 
@@ -164,13 +170,25 @@ impl Cipher {
         self.permissions & COPY != 0
     }
 
-    /// 演算法 1：由物件編號與世代推導金鑰。
-    fn object_key(&self, id: ObjectRef, method: Method) -> ([u8; 16], usize) {
+    /// 權限設定沒有互相矛盾。
+    pub(super) fn is_confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    /// 演算法 1：由物件編號與世代推導金鑰。AES-256 直接使用檔案金鑰。
+    fn object_key(&self, id: ObjectRef, method: Method) -> ([u8; 32], usize) {
+        if method == Method::Aes256 {
+            return (self.key, self.length);
+        }
         let number = id.number.to_le_bytes();
         let generation = id.generation.to_le_bytes();
-        let salt: &[u8] = if method == Method::Aes { b"sAlT" } else { b"" };
+        let salt: &[u8] = if method == Method::Aes128 {
+            b"sAlT"
+        } else {
+            b""
+        };
         let key = md5(&[&self.key[..self.length], &number[..3], &generation, salt]);
-        (key, (self.length + 5).min(16))
+        (widened(key), (self.length + 5).min(16))
     }
 
     /// 解開物件 `id` 內的所有字串。
@@ -182,7 +200,7 @@ impl Cipher {
     }
 
     /// 巢狀深度已由語法解析限制。
-    fn open_strings(&self, key: &([u8; 16], usize), value: Value) -> Result<Value> {
+    fn open_strings(&self, key: &([u8; 32], usize), value: Value) -> Result<Value> {
         Ok(match value {
             Value::Bytes(mut bytes) => {
                 self.open_string(key, &mut bytes)?;
@@ -210,7 +228,7 @@ impl Cipher {
         })
     }
 
-    fn open_string(&self, (key, length): &([u8; 16], usize), bytes: &mut Vec<u8>) -> Result<()> {
+    fn open_string(&self, (key, length): &([u8; 32], usize), bytes: &mut Vec<u8>) -> Result<()> {
         if self.strings == Method::Rc4 {
             Rc4::new(&key[..*length]).apply(bytes);
             return Ok(());
@@ -219,7 +237,7 @@ impl Cipher {
             return Ok(());
         };
         bytes.drain(..BLOCK);
-        Aes128::new(*key).decrypt_cbc(&mut previous, bytes);
+        block_cipher(self.strings, key).decrypt_cbc(&mut previous, bytes);
         bytes.truncate(content(bytes)?);
         Ok(())
     }
@@ -263,12 +281,12 @@ impl Cipher {
                     cipher.apply(part);
                 }
             }
-            Method::Aes => {
+            Method::Aes128 | Method::Aes256 => {
                 let Some(mut previous) = vector(data)? else {
                     return Ok(output);
                 };
                 output.extend_from_slice(&data[BLOCK..])?;
-                let cipher = Aes128::new(key);
+                let cipher = block_cipher(method, &key);
                 for part in output.chunks_mut(INTERVAL) {
                     cancelled(cancel)?;
                     cipher.decrypt_cbc(&mut previous, part);
@@ -279,6 +297,114 @@ impl Cipher {
         }
         Ok(output)
     }
+}
+
+/// 後半部補零。
+fn widened(key: [u8; 16]) -> [u8; 32] {
+    let mut output = [0; 32];
+    output[..16].copy_from_slice(&key);
+    output
+}
+
+fn block_cipher(method: Method, key: &[u8; 32]) -> Aes {
+    let (short, _) = key.split_first_chunk().unwrap_or((&[0; 16], &[]));
+    match method {
+        Method::Aes256 => Aes::aes256(key),
+        _ => Aes::aes128(short),
+    }
+}
+
+/// 加密字典中固定長度的值。有些產生器在後面另外補零。
+fn proof<const N: usize>(value: Option<&Value>) -> Result<[u8; N]> {
+    let bytes = value.ok_or(Error::Malformed)?.bytes()?;
+    bytes.first_chunk().copied().ok_or(Error::Malformed)
+}
+
+/// 演算法 2.A：以空密碼取得 AES-256 的檔案金鑰、可採用的權限，以及 `Perms` 是否相符。
+/// `metadata` 是 `Perms` 內應有的中繼資料旗標。
+fn open_256(
+    revision: i64,
+    metadata: u8,
+    mut entry: impl FnMut(&[u8]) -> Result<Option<Value>>,
+) -> Result<([u8; 32], u32, bool)> {
+    let owner = proof::<48>(entry(b"O")?.as_ref())?;
+    let user = proof::<48>(entry(b"U")?.as_ref())?;
+    let stated = permissions(entry(b"P")?.ok_or(Error::Malformed)?.int()?)?;
+    let hash = |salt: &[u8], user: &[u8]| match revision {
+        5 => sha256(&[salt, user]),
+        _ => hardened(salt, user),
+    };
+    // 前 32 位元組是驗證值，之後是驗證與金鑰用的兩段鹽。擁有者的雜湊另含 `U`。
+    let (sealed, context, name): (_, &[u8], &[u8]) = if hash(&user[32..40], b"") == user[..32] {
+        (user, b"", b"UE")
+    } else if hash(&owner[32..40], &user) == owner[..32] {
+        (owner, &user, b"OE")
+    } else {
+        return Err(Error::Password);
+    };
+    let mut key = proof::<32>(entry(name)?.as_ref())?;
+    Aes::aes256(&hash(&sealed[40..], context)).decrypt_cbc(&mut [0; BLOCK], &mut key);
+
+    // 演算法 13。無法核對時不採信 `P`，否則同時竄改兩者就能取得權限。
+    let record = match entry(b"Perms")? {
+        Some(Value::Bytes(bytes)) => bytes.first_chunk().copied(),
+        _ => None,
+    };
+    let record = record.map(|record| Aes::aes256(&key).decrypt_block(record));
+    let Some([a, b, c, d, _, _, _, _, flag, b'a', b'd', b'b', ..]) = record else {
+        return Ok((key, 0, false));
+    };
+    let recorded = u32::from_le_bytes([a, b, c, d]);
+    let confirmed = recorded == stated && flag == metadata;
+    Ok((key, stated & recorded, confirmed))
+}
+
+/// 演算法 2.B：R6 的雜湊，密碼為空。
+fn hardened(salt: &[u8], user: &[u8]) -> [u8; 32] {
+    /// 每回合重複輸入的次數。
+    const REPEATS: usize = 64;
+    let mut state = [0; 64];
+    let mut length = 32;
+    state[..length].copy_from_slice(&sha256(&[salt, user]));
+    // 最多 64 × (64 + 48) 位元組。
+    let mut data = Vec::with_capacity(REPEATS * (state.len() + user.len()));
+    let mut round = 0;
+    loop {
+        round += 1;
+        data.clear();
+        for _ in 0..REPEATS {
+            data.extend_from_slice(&state[..length]);
+            data.extend_from_slice(user);
+        }
+        let (mut key, mut vector) = ([0; BLOCK], [0; BLOCK]);
+        key.copy_from_slice(&state[..BLOCK]);
+        vector.copy_from_slice(&state[BLOCK..2 * BLOCK]);
+        Aes::aes128(&key).encrypt_cbc(vector, &mut data);
+        // 前 16 位元組視為整數除以 3 的餘數。256 除以 3 餘 1，因此等於各位元組的總和。
+        let sum: u32 = data[..BLOCK].iter().map(|&byte| u32::from(byte)).sum();
+        length = match sum % 3 {
+            0 => {
+                state[..32].copy_from_slice(&sha256(&[&data]));
+                32
+            }
+            1 => {
+                state[..48].copy_from_slice(&sha384(&[&data]));
+                48
+            }
+            _ => {
+                state = sha512(&[&data]);
+                64
+            }
+        };
+        let last = data.last().map_or(0, |&byte| u32::from(byte));
+        // 最後一個位元組不超過 255，因此至多 287 回合。
+        if round >= 64 && last + 32 <= round {
+            break;
+        }
+    }
+    let mut output = [0; 32];
+    output.copy_from_slice(&state[..32]);
+    output
 }
 
 /// 加密字典的值可能是間接物件。
@@ -295,6 +421,29 @@ impl<F: FnMut(&Value) -> Result<Option<Rc<Value>>>> Reader<F> {
             .map(|value| self.value(value))
             .transpose()?;
         Ok(value.filter(|value| !matches!(value, Value::Null)))
+    }
+
+    /// `CF` 內各個名稱代表的加密方式。
+    fn methods(&mut self, dict: &Dict, version: i64) -> Result<HashMap<Vec<u8>, Method>> {
+        let mut named = HashMap::new();
+        if let Some(filters) = self.entry(dict, b"CF")? {
+            for (name, filter) in filters.dict()? {
+                let filter = self.value(filter)?;
+                let method = match self.entry(filter.dict()?, b"CFM")? {
+                    Some(Value::Name(name)) => match (version, name.as_slice()) {
+                        (4, b"V2") => Method::Rc4,
+                        (4, b"AESV2") => Method::Aes128,
+                        (5, b"AESV3") => Method::Aes256,
+                        _ => continue,
+                    },
+                    // 用到時才回報不支援。
+                    _ => continue,
+                };
+                named.try_reserve(1).map_err(|_| Error::Limit)?;
+                named.insert(name.clone(), method);
+            }
+        }
+        Ok(named)
     }
 }
 
@@ -347,20 +496,21 @@ mod tests {
 
     fn cipher(method: Method) -> Cipher {
         Cipher {
-            key: *b"0123456789abcdef",
-            length: 16,
+            key: *b"0123456789abcdefghijklmnopqrstuv",
+            length: if method == Method::Aes256 { 32 } else { 16 },
             strings: method,
             streams: method,
             named: HashMap::new(),
             metadata: true,
             permissions: u32::MAX,
+            confirmed: true,
         }
     }
 
     fn check(data: &[u8], id: ObjectRef, limit: usize, expected: Result<&[u8]>) {
         let pool = BufferPool::new(limit);
         let cancel = AtomicBool::new(false);
-        let result = cipher(Method::Aes).stream(id, Method::Aes, data, &pool, &cancel);
+        let result = cipher(Method::Aes128).stream(id, Method::Aes128, data, &pool, &cancel);
         let result = result.map(|bytes| bytes.to_vec());
         assert_eq!(result.as_deref().map_err(|code| *code), expected);
         assert_eq!(pool.usage().live, 0, "緩衝區須歸還");
@@ -371,8 +521,8 @@ mod tests {
     fn aes_data_is_checked_before_use() {
         // 任意密文以零向量解開後，由前一區塊決定最後的填補。
         let block = [0x5a; 16];
-        let (key, _) = cipher(Method::Aes).object_key(ID, Method::Aes);
-        let plain = Aes128::new(key).decrypt_block(block);
+        let (key, _) = cipher(Method::Aes128).object_key(ID, Method::Aes128);
+        let plain = block_cipher(Method::Aes128, &key).decrypt_block(block);
         let sealed = |padding: [u8; 16]| {
             let mut vector = plain;
             for (value, byte) in vector.iter_mut().zip(padding) {
@@ -404,7 +554,7 @@ mod tests {
         check(&valid, ID, 8, Err(Error::Limit));
 
         let string = Value::Array(vec![Value::Bytes(valid[..31].to_vec())]);
-        let result = cipher(Method::Aes).strings(ID, string);
+        let result = cipher(Method::Aes128).strings(ID, string);
         assert_eq!(result.err(), Some(Error::Malformed));
     }
 
@@ -427,14 +577,14 @@ mod tests {
         let signature = dict(&[b"Contents", b"Reason", b"ByteRange"]);
         assert_eq!(open(signature), (true, false));
 
-        let mut cipher = cipher(Method::Aes);
+        let mut cipher = cipher(Method::Aes128);
         let kind = |name: &[u8]| Dict::from([(b"Type".to_vec(), Value::Name(name.to_vec()))]);
         let method = |cipher: &Cipher, name: &[u8]| cipher.method(&kind(name), None);
         assert_eq!(method(&cipher, b"XRef"), Ok(Method::Identity));
-        assert_eq!(method(&cipher, b"Metadata"), Ok(Method::Aes));
+        assert_eq!(method(&cipher, b"Metadata"), Ok(Method::Aes128));
         cipher.metadata = false;
         assert_eq!(method(&cipher, b"Metadata"), Ok(Method::Identity));
-        assert_eq!(method(&cipher, b"XObject"), Ok(Method::Aes));
+        assert_eq!(method(&cipher, b"XObject"), Ok(Method::Aes128));
         let named = |name| cipher.method(&Dict::new(), Some(name));
         assert_eq!(named(b"Identity"), Ok(Method::Identity));
         assert_eq!(named(b"Other"), Err(Error::Encryption));

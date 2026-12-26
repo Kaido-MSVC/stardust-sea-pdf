@@ -15,6 +15,12 @@ const USERS: [&str; 2] = [
     "<cf8fbebf7e094e114577a5b4a8b2fd5c00000000000000000000000000000000>",
 ];
 
+/// R6 與 R5 的驗證值與加密的檔案金鑰，取自測資 `aes-256` 與 `aes-256-r5`。
+const LONG: [(u8, &str); 2] = [
+    (6, "/O <cab9dfe1b264b93d6d124c6ff5e0bf24e4950159cc87bb64e68a42a20c481853f2748eb5d5f8ffd13f093c5bf71d01c1> /OE <e3bf41261c99c6a18f21c6a3a7fb87a200afda100db33c164add81b39345bb99> /U <a3664731afb53a39875b2fa7e1e95f0b25df83d7402d6edcd441e9c48979190f501d1799c0857de3b48ec3f9fc9dd363> /UE <0b3d604553baaaacd0e8c50b25340ddb5a1748af4a38200d19dd9d85a0b6b938> /Perms <bc1a526e3068cd3e2ba777bdad95fc58>"),
+    (5, "/O <14fb577dab977b1ba2242613cb3016140074a0a8be7f6d6c0931d135c2fd4345268f2e4cbe02e3102981e2dfca9889c0> /OE <129f9391e6177a53daffca215366366547761ce0ff55501cde4e0b780b427070> /U <219ba578a8a4f2a02a34b6bdcaf04763ec9b5b0a421efa43ecc70618a50919d3299a4386d1d7041ef7c2deb3ff173013> /UE <58ba5adaaf01aa3f5671f61516b74d4f472e9eaa2c41c663c752f2f653258ca0> /Perms <98cd4a034d20a93cf857baba1fecf2dd>"),
+];
+
 fn limits() -> Limits {
     Limits {
         stream: 1 << 20,
@@ -37,7 +43,7 @@ fn stream(entries: &str, data: &[u8]) -> Vec<u8> {
 /// 第一個位元組選擇加密方式，第二個決定字串長度，其餘依序為字串與串流的密文。
 fn build(mode: u8, text: &[u8], data: &[u8]) -> Vec<u8> {
     let common = format!("/Filter /Standard /P -4 /O {OWNER}");
-    let encrypt = match mode % 5 {
+    let encrypt = match mode % 7 {
         0 => format!("{common} /V 2 /R 3 /Length 64 /U {}", USERS[0]).into_bytes(),
         kind @ 1..=3 => {
             let method = if kind == 1 { "V2" } else { "AESV2" };
@@ -47,9 +53,17 @@ fn build(mode: u8, text: &[u8], data: &[u8]) -> Vec<u8> {
             )
             .into_bytes()
         }
+        kind @ 5..=6 => {
+            let (revision, values) = LONG[usize::from(kind - 5)];
+            format!(
+                "/Filter /Standard /P -4 /V 5 /R {revision} {values} \
+                 /StmF /A /StrF /A /CF << /A << /CFM /AESV3 >> >>"
+            )
+            .into_bytes()
+        }
         _ => text.to_vec(),
     };
-    let filter = match mode / 5 % 4 {
+    let filter = match mode / 7 % 4 {
         0 => "",
         1 => "/Filter /FlateDecode",
         2 => "/Filter /Crypt /DecodeParms << /Name /A >>",
@@ -104,7 +118,7 @@ fuzz_target!(|data: &[u8]| {
         // 固定的加密字典必須能以空密碼開啟。
         Err(error) => {
             assert!(
-                mode % 5 == 4 || error.code != stardust_sea_pdf_engine::Error::Password,
+                mode % 7 == 4 || error.code != stardust_sea_pdf_engine::Error::Password,
                 "{error}"
             );
             return;

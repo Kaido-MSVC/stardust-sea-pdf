@@ -1,4 +1,4 @@
-//! 開啟加密 PDF 所需的 MD5、RC4 與 AES-128 解密，只用標準函式庫。
+//! 開啟加密 PDF 所需的 MD5、SHA-2、RC4 與 AES，只用標準函式庫。
 //!
 //! 只用空密碼解開檔案，沒有需要保護的秘密，因此不防範計時攻擊，也不可用於其他用途。
 
@@ -133,6 +133,236 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
     }
 }
 
+/// FIPS 180-4 §4.2.3：前 80 個質數立方根小數部分的前 64 位元。前 64 項的高半部即 SHA-256 的常數。
+const CUBE_ROOTS: [u64; 80] = [
+    0x428a_2f98_d728_ae22,
+    0x7137_4491_23ef_65cd,
+    0xb5c0_fbcf_ec4d_3b2f,
+    0xe9b5_dba5_8189_dbbc,
+    0x3956_c25b_f348_b538,
+    0x59f1_11f1_b605_d019,
+    0x923f_82a4_af19_4f9b,
+    0xab1c_5ed5_da6d_8118,
+    0xd807_aa98_a303_0242,
+    0x1283_5b01_4570_6fbe,
+    0x2431_85be_4ee4_b28c,
+    0x550c_7dc3_d5ff_b4e2,
+    0x72be_5d74_f27b_896f,
+    0x80de_b1fe_3b16_96b1,
+    0x9bdc_06a7_25c7_1235,
+    0xc19b_f174_cf69_2694,
+    0xe49b_69c1_9ef1_4ad2,
+    0xefbe_4786_384f_25e3,
+    0x0fc1_9dc6_8b8c_d5b5,
+    0x240c_a1cc_77ac_9c65,
+    0x2de9_2c6f_592b_0275,
+    0x4a74_84aa_6ea6_e483,
+    0x5cb0_a9dc_bd41_fbd4,
+    0x76f9_88da_8311_53b5,
+    0x983e_5152_ee66_dfab,
+    0xa831_c66d_2db4_3210,
+    0xb003_27c8_98fb_213f,
+    0xbf59_7fc7_beef_0ee4,
+    0xc6e0_0bf3_3da8_8fc2,
+    0xd5a7_9147_930a_a725,
+    0x06ca_6351_e003_826f,
+    0x1429_2967_0a0e_6e70,
+    0x27b7_0a85_46d2_2ffc,
+    0x2e1b_2138_5c26_c926,
+    0x4d2c_6dfc_5ac4_2aed,
+    0x5338_0d13_9d95_b3df,
+    0x650a_7354_8baf_63de,
+    0x766a_0abb_3c77_b2a8,
+    0x81c2_c92e_47ed_aee6,
+    0x9272_2c85_1482_353b,
+    0xa2bf_e8a1_4cf1_0364,
+    0xa81a_664b_bc42_3001,
+    0xc24b_8b70_d0f8_9791,
+    0xc76c_51a3_0654_be30,
+    0xd192_e819_d6ef_5218,
+    0xd699_0624_5565_a910,
+    0xf40e_3585_5771_202a,
+    0x106a_a070_32bb_d1b8,
+    0x19a4_c116_b8d2_d0c8,
+    0x1e37_6c08_5141_ab53,
+    0x2748_774c_df8e_eb99,
+    0x34b0_bcb5_e19b_48a8,
+    0x391c_0cb3_c5c9_5a63,
+    0x4ed8_aa4a_e341_8acb,
+    0x5b9c_ca4f_7763_e373,
+    0x682e_6ff3_d6b2_b8a3,
+    0x748f_82ee_5def_b2fc,
+    0x78a5_636f_4317_2f60,
+    0x84c8_7814_a1f0_ab72,
+    0x8cc7_0208_1a64_39ec,
+    0x90be_fffa_2363_1e28,
+    0xa450_6ceb_de82_bde9,
+    0xbef9_a3f7_b2c6_7915,
+    0xc671_78f2_e372_532b,
+    0xca27_3ece_ea26_619c,
+    0xd186_b8c7_21c0_c207,
+    0xeada_7dd6_cde0_eb1e,
+    0xf57d_4f7f_ee6e_d178,
+    0x06f0_67aa_7217_6fba,
+    0x0a63_7dc5_a2c8_98a6,
+    0x113f_9804_bef9_0dae,
+    0x1b71_0b35_131c_471b,
+    0x28db_77f5_2304_7d84,
+    0x32ca_ab7b_40c7_2493,
+    0x3c9e_be0a_15c9_bebc,
+    0x431d_67c4_9c10_0d4c,
+    0x4cc5_d4be_cb3e_42b6,
+    0x597f_299c_fc65_7e2a,
+    0x5fcb_6fab_3ad6_faec,
+    0x6c44_198c_4a47_5817,
+];
+/// 前 8 個質數平方根小數部分的前 64 位元，是 SHA-512 的初值，高半部是 SHA-256 的初值。
+const SQUARE_ROOTS: [u64; 8] = [
+    0x6a09_e667_f3bc_c908,
+    0xbb67_ae85_84ca_a73b,
+    0x3c6e_f372_fe94_f82b,
+    0xa54f_f53a_5f1d_36f1,
+    0x510e_527f_ade6_82d1,
+    0x9b05_688c_2b3e_6c1f,
+    0x1f83_d9ab_fb41_bd6b,
+    0x5be0_cd19_137e_2179,
+];
+/// 第 9 至 16 個質數平方根小數部分的前 64 位元，是 SHA-384 的初值。
+const LATER_ROOTS: [u64; 8] = [
+    0xcbbb_9d5d_c105_9ed8,
+    0x629a_292a_367c_d507,
+    0x9159_015a_3070_dd17,
+    0x152f_ecd8_f70e_5939,
+    0x6733_2667_ffc0_0b31,
+    0x8eb4_4a87_6858_1511,
+    0xdb0c_2e0d_64f9_8fa7,
+    0x47b5_481d_befa_4fa4,
+];
+
+/// SHA-256，FIPS 180-4 §6.2。依序接上所有片段後計算。
+pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut state = SQUARE_ROOTS.map(high);
+    padded::<64>(parts, 8, |block| sha256_block(&mut state, block));
+    joined(state.iter().flat_map(|word| word.to_be_bytes()))
+}
+
+/// SHA-384，FIPS 180-4 §6.5。
+pub(crate) fn sha384(parts: &[&[u8]]) -> [u8; 48] {
+    let state = sha512_state(LATER_ROOTS, parts);
+    joined(state.iter().flat_map(|word| word.to_be_bytes()))
+}
+
+/// SHA-512，FIPS 180-4 §6.4。
+pub(crate) fn sha512(parts: &[&[u8]]) -> [u8; 64] {
+    let state = sha512_state(SQUARE_ROOTS, parts);
+    joined(state.iter().flat_map(|word| word.to_be_bytes()))
+}
+
+/// 只取前 `N` 個位元組。
+fn joined<const N: usize>(mut bytes: impl Iterator<Item = u8>) -> [u8; N] {
+    std::array::from_fn(|_| bytes.next().unwrap_or(0))
+}
+
+/// 高 32 位元。
+fn high(word: u64) -> u32 {
+    let [a, b, c, d, ..] = word.to_be_bytes();
+    u32::from_be_bytes([a, b, c, d])
+}
+
+/// FIPS 180-4 §5.1：補上一個 1、若干 0 與總位元數，再逐區塊處理。
+/// `tail` 是總位元數欄位的位元組數。
+fn padded<const N: usize>(parts: &[&[u8]], tail: usize, mut each: impl FnMut(&[u8; N])) {
+    let mut block = [0; N];
+    let mut filled = 0;
+    let mut length = 0_u64;
+    for mut part in parts.iter().copied() {
+        while !part.is_empty() {
+            let (head, rest) = part.split_at(part.len().min(N - filled));
+            block[filled..filled + head.len()].copy_from_slice(head);
+            filled += head.len();
+            length = length.wrapping_add(u64::try_from(head.len()).unwrap_or(0) * 8);
+            part = rest;
+            if filled == N {
+                each(&block);
+                filled = 0;
+            }
+        }
+    }
+    block[filled] = 0x80;
+    block[filled + 1..].fill(0);
+    if filled >= N - tail {
+        each(&block);
+        block.fill(0);
+    }
+    block[N - 8..].copy_from_slice(&length.to_be_bytes());
+    each(&block);
+}
+
+fn sha256_block(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut words = [0_u32; 64];
+    for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4)) {
+        *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    }
+    for at in 16..words.len() {
+        let (a, b) = (words[at - 15], words[at - 2]);
+        words[at] = words[at - 16]
+            .wrapping_add(a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3))
+            .wrapping_add(words[at - 7])
+            .wrapping_add(b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10));
+    }
+    let mut v = *state;
+    for (&word, &root) in words.iter().zip(&CUBE_ROOTS) {
+        let first = v[7]
+            .wrapping_add(v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25))
+            .wrapping_add((v[4] & v[5]) ^ (!v[4] & v[6]))
+            .wrapping_add(high(root))
+            .wrapping_add(word);
+        let second = (v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22))
+            .wrapping_add((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+        v.copy_within(..7, 1);
+        v[4] = v[4].wrapping_add(first);
+        v[0] = first.wrapping_add(second);
+    }
+    for (value, add) in state.iter_mut().zip(v) {
+        *value = value.wrapping_add(add);
+    }
+}
+
+fn sha512_state(mut state: [u64; 8], parts: &[&[u8]]) -> [u64; 8] {
+    padded::<128>(parts, 16, |block| sha512_block(&mut state, block));
+    state
+}
+
+fn sha512_block(state: &mut [u64; 8], block: &[u8; 128]) {
+    let mut words = [0_u64; 80];
+    for (word, bytes) in words.iter_mut().zip(block.chunks_exact(8)) {
+        *word = u64::from_be_bytes(joined(bytes.iter().copied()));
+    }
+    for at in 16..words.len() {
+        let (a, b) = (words[at - 15], words[at - 2]);
+        words[at] = words[at - 16]
+            .wrapping_add(a.rotate_right(1) ^ a.rotate_right(8) ^ (a >> 7))
+            .wrapping_add(words[at - 7])
+            .wrapping_add(b.rotate_right(19) ^ b.rotate_right(61) ^ (b >> 6));
+    }
+    let mut v = *state;
+    for (&word, &root) in words.iter().zip(&CUBE_ROOTS) {
+        let first = v[7]
+            .wrapping_add(v[4].rotate_right(14) ^ v[4].rotate_right(18) ^ v[4].rotate_right(41))
+            .wrapping_add((v[4] & v[5]) ^ (!v[4] & v[6]))
+            .wrapping_add(root)
+            .wrapping_add(word);
+        let second = (v[0].rotate_right(28) ^ v[0].rotate_right(34) ^ v[0].rotate_right(39))
+            .wrapping_add((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+        v.copy_within(..7, 1);
+        v[4] = v[4].wrapping_add(first);
+        v[0] = first.wrapping_add(second);
+    }
+    for (value, add) in state.iter_mut().zip(v) {
+        *value = value.wrapping_add(add);
+    }
+}
+
 /// RC4 金鑰流。加密與解密相同，可分段處理。
 pub(crate) struct Rc4 {
     state: [u8; 256],
@@ -240,36 +470,87 @@ static FORWARD: [u8; 256] = substitution();
 static INVERSE: [u8; 256] = inverted(&substitution());
 static COLUMNS: [u32; 256] = columns();
 
-/// AES-128 解密，FIPS 197 §5.3。
-pub(crate) struct Aes128 {
-    keys: [[u8; 16]; 11],
+/// AES-128 與 AES-256，FIPS 197。
+pub(crate) struct Aes {
+    keys: [[u8; 16]; 15],
+    /// 使用的回合金鑰數：11 或 15。
+    count: usize,
 }
 
-impl Aes128 {
-    pub(crate) fn new(key: [u8; 16]) -> Self {
-        let mut keys = [key; 11];
-        let mut round = 1_u8;
-        for index in 1..keys.len() {
-            let previous = keys[index - 1];
-            let [.., a, b, c, d] = previous;
-            let mut word = [b, c, d, a].map(|byte| FORWARD[usize::from(byte)]);
-            word[0] ^= round;
-            round = double(round);
-            for (target, source) in keys[index]
-                .chunks_exact_mut(4)
-                .zip(previous.chunks_exact(4))
-            {
-                for (value, byte) in word.iter_mut().zip(source) {
-                    *value ^= byte;
-                }
-                target.copy_from_slice(&word);
-            }
+impl Aes {
+    pub(crate) fn aes128(key: &[u8; 16]) -> Self {
+        Self::expand(key, 11)
+    }
+
+    pub(crate) fn aes256(key: &[u8; 32]) -> Self {
+        Self::expand(key, 15)
+    }
+
+    /// FIPS 197 §5.2 的金鑰展開。
+    fn expand(key: &[u8], count: usize) -> Self {
+        let size = key.len() / 4;
+        let mut words = [[0; 4]; 60];
+        for (word, bytes) in words.iter_mut().zip(key.chunks_exact(4)) {
+            word.copy_from_slice(bytes);
         }
-        Self { keys }
+        let mut round = 1_u8;
+        for at in size..4 * count {
+            let [a, b, c, d] = words[at - 1];
+            let mut word = if at % size == 0 {
+                let mut word = [b, c, d, a].map(|byte| FORWARD[usize::from(byte)]);
+                word[0] ^= round;
+                round = double(round);
+                word
+            } else if size > 6 && at % size == 4 {
+                [a, b, c, d].map(|byte| FORWARD[usize::from(byte)])
+            } else {
+                [a, b, c, d]
+            };
+            for (value, byte) in word.iter_mut().zip(words[at - size]) {
+                *value ^= byte;
+            }
+            words[at] = word;
+        }
+        let keys = std::array::from_fn(|round| {
+            std::array::from_fn(|byte| words[4 * round + byte / 4][byte % 4])
+        });
+        Self { keys, count }
+    }
+
+    fn encrypt_block(&self, input: [u8; 16]) -> [u8; 16] {
+        let [first, middle @ .., last] = &self.keys[..self.count] else {
+            return input;
+        };
+        let mut state = xor(input, first);
+        for key in middle {
+            state = shift(&state);
+            for column in state.chunks_exact_mut(4) {
+                let all = column.iter().fold(0, |all, byte| all ^ byte);
+                let start = column[0];
+                for row in 0..4 {
+                    let next = if row == 3 { start } else { column[row + 1] };
+                    column[row] ^= all ^ double(column[row] ^ next);
+                }
+            }
+            state = xor(state, key);
+        }
+        xor(shift(&state), last)
+    }
+
+    /// CBC 模式就地加密。`data` 不足一個區塊的尾端不處理。
+    pub(crate) fn encrypt_cbc(&self, mut previous: [u8; 16], data: &mut [u8]) {
+        for block in data.chunks_exact_mut(16) {
+            let mut plain = [0; 16];
+            plain.copy_from_slice(block);
+            previous = self.encrypt_block(xor(plain, &previous));
+            block.copy_from_slice(&previous);
+        }
     }
 
     pub(crate) fn decrypt_block(&self, input: [u8; 16]) -> [u8; 16] {
-        let [first, middle @ .., last] = &self.keys;
+        let [first, middle @ .., last] = &self.keys[..self.count] else {
+            return input;
+        };
         let mut state = xor(input, last);
         for key in middle.iter().rev() {
             state = xor(unshift(&state), key);
@@ -303,6 +584,11 @@ fn xor(mut state: [u8; 16], key: &[u8; 16]) -> [u8; 16] {
         *value ^= byte;
     }
     state
+}
+
+/// `SubBytes` 與 `ShiftRows`。第 r 列向左移 r 格。
+fn shift(state: &[u8; 16]) -> [u8; 16] {
+    std::array::from_fn(|at| FORWARD[usize::from(state[(at + 4 * (at % 4)) % 16])])
 }
 
 /// `InvShiftRows` 與 `InvSubBytes`。第 r 列向右移 r 格。
@@ -412,8 +698,12 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                Aes128::new(block(key)).decrypt_block(block(cipher)),
+                Aes::aes128(&block(key)).decrypt_block(block(cipher)),
                 block(plain)
+            );
+            assert_eq!(
+                Aes::aes128(&block(key)).encrypt_block(block(plain)),
+                block(cipher)
             );
         }
     }
@@ -425,7 +715,7 @@ mod tests {
             "7649abac8119b246cee98e9b12e9197d 5086cb9b507219ee95db113a917678b2
              73bed6b8e3c1743b7116e69e22229516 3ff1caa1681fac09120eca307586e1a7",
         );
-        let cipher = Aes128::new(block("2b7e151628aed2a6abf7158809cf4f3c"));
+        let cipher = Aes::aes128(&block("2b7e151628aed2a6abf7158809cf4f3c"));
         let mut previous = block("000102030405060708090a0b0c0d0e0f");
         let (head, tail) = data.split_at_mut(16);
         cipher.decrypt_cbc(&mut previous, head);
@@ -435,5 +725,107 @@ mod tests {
              30c81c46a35ce411e5fbc1191a0a52ef f69f2445df4f9b17ad2b417be66c3710",
         );
         assert_eq!(data, plain);
+        // F.2.1 CBC-AES128.Encrypt。
+        let sealed = hex(
+            "7649abac8119b246cee98e9b12e9197d 5086cb9b507219ee95db113a917678b2
+             73bed6b8e3c1743b7116e69e22229516 3ff1caa1681fac09120eca307586e1a7",
+        );
+        cipher.encrypt_cbc(block("000102030405060708090a0b0c0d0e0f"), &mut data);
+        assert_eq!(data, sealed);
+    }
+
+    /// FIPS 197 附錄 C.3，以及 NIST SP 800-38A F.2.6 CBC-AES256.Decrypt。
+    #[test]
+    fn aes_256_matches_the_standards() {
+        let key = |text| <[u8; 32]>::try_from(hex(text)).expect("32 位元組");
+        let cipher = Aes::aes256(&key(
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        ));
+        let plain = block("00112233445566778899aabbccddeeff");
+        let sealed = block("8ea2b7ca516745bfeafc49904b496089");
+        assert_eq!(cipher.decrypt_block(sealed), plain);
+        assert_eq!(cipher.encrypt_block(plain), sealed);
+
+        let mut data = hex(
+            "f58c4c04d6e5f1ba779eabfb5f7bfbd6 9cfc4e967edb808d679f777bc6702c7d
+             39f23369a9d9bacfa530e26304231461 b2eb05e2c39be9fcda6c19078c6a9d1b",
+        );
+        let cipher = Aes::aes256(&key(
+            "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+        ));
+        cipher.decrypt_cbc(&mut block("000102030405060708090a0b0c0d0e0f"), &mut data);
+        let plain = hex(
+            "6bc1bee22e409f96e93d7e117393172a ae2d8a571e03ac9c9eb76fac45af8e51
+             30c81c46a35ce411e5fbc1191a0a52ef f69f2445df4f9b17ad2b417be66c3710",
+        );
+        assert_eq!(data, plain);
+    }
+
+    /// FIPS 180-4 的公開範例（NIST CSRC）：空字串、一個區塊、兩個區塊與一百萬個 a。
+    #[test]
+    fn sha_2_matches_fips_180_4() {
+        let long = "a".repeat(1_000_000);
+        for (text, short, middle, full) in [
+            (
+                "abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed
+                 8086072ba1e7cc2358baeca134c825a7",
+                "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a
+                 2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+            ),
+            (
+                "",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da
+                 274edebfe76f65fbd51ad2f14898b95b",
+                "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce
+                 47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+            ),
+            (
+                "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+                "3391fdddfc8dc7393707a65b1b4709397cf8b1d162af05abfe8f450de5f36bc6
+                 b0455a8520bc4e6f5fe95b1fe3c8452b",
+                "204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c335
+                 96fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445",
+            ),
+            (
+                "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+                "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712
+                 fcc7c71a557e2db966c3e9fa91746039",
+                "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018
+                 501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909",
+            ),
+            (
+                long.as_str(),
+                "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+                "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b
+                 07b8b3dc38ecc4ebae97ddd87f3d8985",
+                "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973eb
+                 de0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b",
+            ),
+        ] {
+            let (head, tail) = text.as_bytes().split_at(text.len() / 3);
+            for parts in [&[text.as_bytes()][..], &[head, b"", tail]] {
+                assert_eq!(sha256(parts).as_slice(), hex(short));
+                assert_eq!(sha384(parts).as_slice(), hex(middle));
+                assert_eq!(sha512(parts).as_slice(), hex(full));
+            }
+        }
+    }
+
+    /// 長度在填補邊界附近時，分段與整段的結果相同，且各長度的結果不同。
+    #[test]
+    fn sha_2_handles_every_padding_length() {
+        let data = [0x61; 260];
+        let mut seen = std::collections::HashSet::new();
+        for length in 0..=data.len() {
+            let (head, tail) = data[..length].split_at(length / 2);
+            assert_eq!(sha256(&[head, tail]), sha256(&[&data[..length]]));
+            assert_eq!(sha512(&[head, tail]), sha512(&[&data[..length]]));
+            assert!(seen.insert(sha512(&[&data[..length]])), "{length}");
+        }
     }
 }

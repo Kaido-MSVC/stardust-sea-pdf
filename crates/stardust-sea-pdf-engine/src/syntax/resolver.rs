@@ -128,6 +128,13 @@ impl<'a> Resolver<'a> {
             .is_none_or(|cipher| cipher.allows_copying())
     }
 
+    /// 權限設定沒有互相矛盾。未加密的文件一律相符。
+    pub(crate) fn has_confirmed_permissions(&self) -> bool {
+        self.cipher
+            .as_ref()
+            .is_none_or(|cipher| cipher.is_confirmed())
+    }
+
     /// 不使用交叉引用，由檔案內的物件標頭建立索引。
     pub(crate) fn rebuild(input: &'a [u8], limits: Limits, cancel: &'a AtomicBool) -> Result<Self> {
         let mut found = Found::default();

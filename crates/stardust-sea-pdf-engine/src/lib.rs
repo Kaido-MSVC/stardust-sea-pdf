@@ -30,7 +30,7 @@ pub const MAX_INPUT_BYTES: usize = 512 << 20;
 pub enum Error {
     /// 文件需要密碼才能開啟。
     Password,
-    /// 加密方式尚未支援，例如 AES-256。
+    /// 加密方式尚未支援，例如公開金鑰加密。
     Encryption,
     /// 呼叫端要求取消。
     Cancelled,

@@ -1,7 +1,7 @@
 """以 qpdf 產生加密測資。用法：python fixtures.py <qpdf 路徑>
 
 原始檔 plain.pdf 為合成內容，涵蓋需要解密的字串（連結位址、索引色表）
-與串流（內容、JPEG、樣本、中繼資料）。固定 ID 與 IV，因此除 aes-256 外，重跑得到相同檔案。
+與串流（內容、JPEG、樣本、中繼資料）。固定 ID 與 IV，因此除 AES-256 外，重跑得到相同檔案。
 """
 
 import hashlib
@@ -135,9 +135,9 @@ def main() -> None:
         subprocess.run([qpdf, "--check", str(target)], check=True, stdout=subprocess.DEVNULL)
     text = FIXTURES / "p3-font/vertical.pdf"
 
-    def encrypt(name: str, base: Path, bits: int, *options: str, user: str = "", extra: tuple[str, ...] = ()) -> None:
+    def encrypt(name: str, base: Path, bits: int, *options: str, user: str = "", owner: str = "owner", extra: tuple[str, ...] = ()) -> None:
         command = [qpdf, "--allow-weak-crypto", "--static-id", "--static-aes-iv", *extra, "--encrypt"]
-        command += [f"--user-password={user}", "--owner-password=owner", f"--bits={bits}", *options, "--"]
+        command += [f"--user-password={user}", f"--owner-password={owner}", f"--bits={bits}", *options, "--"]
         subprocess.run([*command, str(base), str(TARGET / f"{name}.pdf")], check=True)
 
     encrypt("rc4-40", source, 40)
@@ -147,11 +147,23 @@ def main() -> None:
     encrypt("aes-128-objects", source, 128, "--use-aes=y", extra=("--object-streams=generate",))
     encrypt("aes-128-metadata", source, 128, "--use-aes=y", "--cleartext-metadata")
     encrypt("aes-256", source, 256)
+    encrypt("aes-256-objects", source, 256, extra=("--object-streams=generate",))
+    encrypt("aes-256-metadata", source, 256, "--cleartext-metadata")
+    encrypt("aes-256-r5", source, 256, "--force-R5")
+    encrypt("aes-256-r5-objects", source, 256, "--force-R5", extra=("--object-streams=generate",))
+    encrypt("aes-256-r5-metadata", source, 256, "--force-R5", "--cleartext-metadata")
+    encrypt("aes-256-owner", source, 256, "--allow-insecure", user="user", owner="")
+    encrypt("aes-256-r5-owner", source, 256, "--allow-insecure", "--force-R5", user="user", owner="")
+    encrypt("password-aes-256", source, 256, user="user")
+    encrypt("password-aes-256-r5", source, 256, "--force-R5", user="user")
     encrypt("password-rc4", source, 128, "--use-aes=n", user="user")
     encrypt("password-aes", source, 128, "--use-aes=y", user="user")
     encrypt("text", text, 128, "--use-aes=y")
     encrypt("text-no-copy", text, 128, "--use-aes=y", "--extract=n")
     encrypt("text-no-copy-40", text, 40, "--extract=n")
+    encrypt("text-256", text, 256)
+    encrypt("text-no-copy-256", text, 256, "--extract=n")
+    encrypt("text-no-copy-256-r5", text, 256, "--force-R5", "--extract=n")
 
 
 if __name__ == "__main__":

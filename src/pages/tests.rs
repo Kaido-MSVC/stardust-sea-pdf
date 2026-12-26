@@ -119,11 +119,25 @@ fn encrypted_files_follow_their_permissions() {
     assert!(fs::read(report.result.expect("頁面").path).expect("JPG") == original);
     assert!(docx(fixture!("text")) == docx(TEXT));
     // 解密後的 JPEG 沿用原始資料，不重新編碼。
-    assert!(docx(fixture!("aes-128")) == docx(fixture!("plain")));
+    let plain = docx(fixture!("plain"));
+    for pdf in [
+        fixture!("aes-128"),
+        fixture!("aes-256"),
+        fixture!("aes-256-objects"),
+        fixture!("aes-256-metadata"),
+        fixture!("aes-256-r5"),
+        fixture!("aes-256-r5-objects"),
+        fixture!("aes-256-r5-metadata"),
+    ] {
+        assert!(docx(pdf) == plain);
+    }
+    assert!(docx(fixture!("text-256")) == docx(TEXT));
 
     for (stem, pdf) in [
         ("a", fixture!("text-no-copy")),
         ("b", fixture!("text-no-copy-40")),
+        ("c", fixture!("text-no-copy-256")),
+        ("d", fixture!("text-no-copy-256-r5")),
     ] {
         let report = jpg(pdf, stem).expect("仍可輸出 JPG");
         assert!(fs::read(report.result.expect("頁面").path).expect("JPG") == original);
@@ -140,12 +154,24 @@ fn encrypted_files_follow_their_permissions() {
         );
     }
 
-    let locked = fixture!("password-aes");
-    assert!(matches!(jpg(locked, "c"), Err(Error::PasswordRequired)));
-    assert!(matches!(prepare(locked), Err(Error::PasswordRequired)));
-    let newer = fixture!("aes-256");
-    assert!(matches!(jpg(newer, "d"), Err(Error::UnsupportedEncryption)));
-    assert!(matches!(prepare(newer), Err(Error::UnsupportedEncryption)));
+    for locked in [
+        fixture!("password-aes"),
+        fixture!("password-aes-256"),
+        fixture!("password-aes-256-r5"),
+    ] {
+        assert!(matches!(jpg(locked, "e"), Err(Error::PasswordRequired)));
+        assert!(matches!(prepare(locked), Err(Error::PasswordRequired)));
+    }
+    let at = b"/Filter /Standard";
+    let mut other = fixture!("aes-256").to_vec();
+    let found = other.windows(at.len()).position(|part| part == at);
+    let start = found.expect("安全處理程式") + at.len() - 8;
+    other[start..start + 8].copy_from_slice(b"Personal");
+    assert!(matches!(
+        jpg(&other, "f"),
+        Err(Error::UnsupportedEncryption)
+    ));
+    assert!(matches!(prepare(&other), Err(Error::UnsupportedEncryption)));
 }
 
 /// 每頁 40×24 pt。`objects` 由物件 3 起編號，資源 `/X` 指向物件 3。
