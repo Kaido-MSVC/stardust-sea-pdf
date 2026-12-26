@@ -139,6 +139,11 @@ impl Encoder {
         self.data.write_all(row)
     }
 
+    /// 目前已產生的壓縮資料，不含尚未輸出的部分。
+    pub(crate) fn written(&self) -> usize {
+        self.data.get_ref().len()
+    }
+
     /// 寫出完整檔案。
     ///
     /// # Errors

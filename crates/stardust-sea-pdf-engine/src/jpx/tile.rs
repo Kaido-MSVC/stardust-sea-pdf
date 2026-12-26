@@ -342,6 +342,29 @@ impl Layout {
         Ok(())
     }
 
+    /// 有碼塊沒有記錄到最低的位元平面，即編碼時捨棄了部分資料。
+    ///
+    /// 完整的碼塊除了第一個位元平面只有一個階段，其餘各有三個。沒有出現過的碼塊可能全為零，
+    /// 使用關注區時位元平面數另有意義，這兩種情況都無法判斷。
+    pub(super) fn is_reduced(&self, number: usize) -> bool {
+        let plane = &self.planes[number];
+        plane.shift == 0
+            && self.precincts[plane.precincts.clone()]
+                .iter()
+                .any(|precinct| {
+                    let bands = &plane.levels[usize::from(precinct.level)].bands;
+                    self.areas[precinct.areas()].iter().any(|area| {
+                        let planes = bands[usize::from(area.band)].planes;
+                        let first = index(area.first);
+                        let count = index(area.cells[0]) * index(area.cells[1]);
+                        self.cells[first..first + count].iter().any(|cell| {
+                            let coded = planes.saturating_sub(cell.zeros.into());
+                            cell.first != NONE && u32::from(cell.passes) + 2 < 3 * coded
+                        })
+                    })
+                })
+    }
+
     /// 解出一個成分的係數並還原為樣本。只處理前 `count` 個解析度層級。
     pub(super) fn restore<T: Wave>(
         &self,

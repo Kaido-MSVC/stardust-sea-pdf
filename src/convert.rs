@@ -11,7 +11,7 @@ use stardust_sea_pdf_engine::{self as engine, InstalledFonts, Limits, Request};
 
 use crate::error::{Error, Progress, Result};
 use crate::model::{Figure, PageData, PageLayout, Picture, Placement, Rect};
-use crate::pictures::{Refusal, Source, Store};
+use crate::pictures::{Forecast, MAX_TOTAL, Refusal, Source, Store};
 use crate::raw_page::RawPage;
 use crate::{extract, layout};
 
@@ -135,6 +135,17 @@ pub fn prepare(
     bytes: &[u8],
     options: &Options,
     cancel: &AtomicBool,
+    on_progress: impl FnMut(Progress),
+) -> Result<Prepared> {
+    prepare_within(MAX_TOTAL, bytes, options, cancel, on_progress)
+}
+
+/// 與 [`prepare`] 相同，圖片檔合計以 `limit` 位元組為限。
+pub(crate) fn prepare_within(
+    limit: usize,
+    bytes: &[u8],
+    options: &Options,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Prepared> {
     let mut pdf = PdfDocument::open(bytes, Limits::default(), cancel)?;
@@ -152,7 +163,8 @@ pub fn prepare(
             cause: WarningCause::Rebuilt(warning),
         })
         .collect();
-    let mut store = Store::default();
+    let mut store = Store::new(limit);
+    let mut forecast = Forecast::new(limit);
     let mut count = 0_usize;
     let total = pdf.pages().len();
     pages
@@ -180,6 +192,14 @@ pub fn prepare(
             .filter(|&count| count <= MAX_GLYPHS)
             .ok_or_else(|| Error::limit("整份文件的文字超過 3,000,000 字"))?;
         pages.push(data);
+        drop(scene);
+        let [copied, used] = store.sizes();
+        if forecast.exceeds(&mut pdf, copied, used) {
+            return Err(Error::limit(&format!(
+                "依前 {page} 頁估計，整份文件（共 {total} 頁）的圖片合計會超過 512 MiB 的上限。\
+                 請將 PDF 分割成頁數較少的檔案，再分別轉換"
+            )));
+        }
         on_progress(Progress::new(page, total));
     }
     if unread.len() == total {
@@ -206,7 +226,9 @@ pub fn prepare(
 fn refused(refusal: &Refusal) -> Option<Error> {
     match refusal {
         Refusal::Cancelled => Some(Error::Cancelled),
-        Refusal::Full => Some(Error::limit("文件的圖片合計超過 512 MiB")),
+        Refusal::Full => Some(Error::limit(
+            "文件的圖片合計超過 512 MiB 的上限。請將 PDF 分割成頁數較少的檔案，再分別轉換",
+        )),
         Refusal::Unsupported => None,
     }
 }
@@ -610,7 +632,7 @@ mod tests {
                 scene: &scene,
                 dpi: 144.,
             };
-            let mut store = Store::default();
+            let mut store = Store::new(MAX_TOTAL);
             assert_eq!(regions.len(), 1);
             let (parts, _) = source.region(&regions[0], &mut store).expect("區域");
             let [(part, bounds)] = parts[..] else {
@@ -711,7 +733,7 @@ mod tests {
             scene: &scene,
             dpi: 144.,
         };
-        let mut store = Store::default();
+        let mut store = Store::new(MAX_TOTAL);
         let (parts, _) = source.region(&regions[0], &mut store).expect("區域");
         assert_eq!(parts.len(), 4, "左右兩欄，各有一段較大的間距");
 

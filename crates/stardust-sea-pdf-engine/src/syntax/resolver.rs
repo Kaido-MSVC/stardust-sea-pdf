@@ -38,6 +38,11 @@ impl Object<'_> {
     pub(crate) fn has_stream(&self) -> bool {
         self.raw.is_some()
     }
+
+    /// 串流在檔案內的資料，沒有解密，也沒有套用濾鏡。
+    pub(crate) fn raw(&self) -> Option<&[u8]> {
+        self.raw
+    }
 }
 
 #[derive(Debug)]

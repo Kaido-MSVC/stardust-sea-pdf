@@ -2,6 +2,7 @@
 //!
 //! 編碼器逐列向畫布取像素，只保留一排區塊，不另外建立整頁的 RGB。
 
+use std::cell::RefCell;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -73,6 +74,91 @@ impl ImageBuffer for Rows<'_> {
     }
 }
 
+/// 逐列取得的 RGBA 像素，忽略不透明度。
+pub(crate) struct Pixels<F> {
+    size: [usize; 2],
+    color: JpegColorType,
+    /// 以指定列的像素取代緩衝區的內容。
+    line: F,
+    buffer: RefCell<Vec<u8>>,
+}
+
+impl<F: Fn(usize, &mut Vec<u8>)> Pixels<F> {
+    /// `color` 為灰階時只取紅色分量，否則轉成 `YCbCr`。
+    pub(crate) fn new(size: [usize; 2], color: JpegColorType, line: F) -> Self {
+        Self {
+            size,
+            color,
+            line,
+            buffer: RefCell::default(),
+        }
+    }
+}
+
+impl<F: Fn(usize, &mut Vec<u8>)> ImageBuffer for Pixels<F> {
+    fn get_jpeg_color_type(&self) -> JpegColorType {
+        self.color
+    }
+
+    fn width(&self) -> u16 {
+        u16::try_from(self.size[0]).unwrap_or(0)
+    }
+
+    fn height(&self) -> u16 {
+        u16::try_from(self.size[1]).unwrap_or(0)
+    }
+
+    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
+        let mut row = self.buffer.borrow_mut();
+        (self.line)(y.into(), &mut row);
+        let pixels = row.chunks_exact(4);
+        let [luma, blue, red, _] = buffers;
+        if self.color == JpegColorType::Luma {
+            luma.extend(pixels.map(|pixel| pixel[0]));
+            return;
+        }
+        for pixel in pixels {
+            let (y, cb, cr) = rgb_to_ycbcr(pixel[0], pixel[1], pixel[2]);
+            luma.push(y);
+            blue.push(cb);
+            red.push(cr);
+        }
+    }
+}
+
+/// 以預設品質編碼嵌入文件的圖片，不縮減色度。
+///
+/// # Errors
+///
+/// 取消或尺寸無效。取消時種類為 [`io::ErrorKind::Interrupted`]。
+pub(crate) fn compact(pixels: impl ImageBuffer, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let out = Bounded {
+        out: &mut output,
+        left: usize::MAX,
+        cancel,
+    };
+    let mut encoder = Encoder::new(out, Quality::default().0);
+    encoder.set_sampling_factor(SamplingFactor::R_4_4_4);
+    encode(encoder, pixels, cancel)?;
+    Ok(output)
+}
+
+fn encode<W: Write>(
+    encoder: Encoder<Bounded<'_, W>>,
+    pixels: impl ImageBuffer,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let result = encoder.encode_image(pixels);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消"));
+    }
+    result.map_err(|error| match error {
+        EncodingError::IoError(error) => error,
+        other => io::Error::other(other.to_string()),
+    })
+}
+
 /// 限制輸出長度，並在每次寫出時檢查取消。
 struct Bounded<'a, W> {
     out: W,
@@ -142,12 +228,5 @@ pub(crate) fn write_bounded(
         x: density,
         y: density,
     });
-    let result = encoder.encode_image(rows);
-    if cancel.load(Ordering::Relaxed) {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消"));
-    }
-    result.map_err(|error| match error {
-        EncodingError::IoError(error) => error,
-        other => io::Error::other(other.to_string()),
-    })
+    encode(encoder, rows, cancel)
 }

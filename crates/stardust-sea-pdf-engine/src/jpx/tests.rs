@@ -190,6 +190,21 @@ fn oversized_and_unsupported_streams_are_refused() {
     assert_eq!(limited, Err(Failure::Engine(Error::Limit)));
 }
 
+/// 無失真的樣本都不可判為有失真，否則會改存 JPEG。無法判斷時也視為無失真。
+#[test]
+fn lossy_streams_are_recognized() {
+    let real = ["mixed-wavelets.j2k", "int-lossy.j2k"];
+    for name in names() {
+        let expected = name.starts_with("real") || real.contains(&&*name);
+        let picture = plain(&fixture(&name)).expect("樣本");
+        assert_eq!(picture.is_lossy, expected, "{name}");
+    }
+    // 截斷的無失真檔案缺少資料，不是編碼時捨棄的。
+    let data = fixture("order-lrcp.j2k");
+    let cut = plain(&data[..data.len() / 2]).expect("前半");
+    assert!(cut.is_partial && !cut.is_lossy);
+}
+
 /// 每一份樣本都與預期影像相同，或在容許的誤差內。
 #[test]
 fn samples_match_the_references() {

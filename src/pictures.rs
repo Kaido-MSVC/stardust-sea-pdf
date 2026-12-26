@@ -3,20 +3,23 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::io::ErrorKind;
 use std::sync::atomic::Ordering;
 
+use jpeg_encoder::JpegColorType;
 use stardust_sea_pdf_engine as engine;
 use stardust_sea_pdf_engine::candidate::{Area, Failure, Image};
 use stardust_sea_pdf_engine::content::{Event, Scene};
 use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::image::Placement;
 
+use crate::jpg;
 use crate::layout::figures::Region;
 use crate::model::{Picture, PictureFormat, Placement as Position, Rect};
 use crate::png::{Encoder, Format};
 
 /// 一份文件內所有圖片檔的合計上限。
-const MAX_TOTAL: usize = 512 << 20;
+pub(crate) const MAX_TOTAL: usize = 512 << 20;
 /// 單一區域輸出的邊長上限，超過時降低解析度。
 const MAX_SIDE: f64 = 4000.;
 
@@ -26,6 +29,12 @@ const MARGIN: usize = 3;
 const GAP: f64 = 18.;
 /// 一個區域最多分成的圖片數。
 const MAX_PARTS: usize = 16;
+
+#[cfg(test)]
+mod embedding;
+mod forecast;
+
+pub(crate) use forecast::Forecast;
 
 /// 圖片無法產生的原因。
 #[derive(Debug)]
@@ -55,17 +64,31 @@ impl From<std::io::Error> for Refusal {
 
 type Outcome<T> = Result<T, Refusal>;
 
-/// 文件中的圖片。合計大小以 [`MAX_TOTAL`] 為限，不占用處理頁面的緩衝區。
-#[derive(Default)]
+/// 文件中的圖片。合計大小有上限，不占用處理頁面的緩衝區。
 pub(crate) struct Store {
+    /// 合計大小的上限。
+    limit: usize,
     items: Vec<Picture>,
     known: HashMap<u64, Vec<usize>>,
     total: usize,
+    /// 其中直接取自點陣圖的部分。
+    copied: usize,
     /// 繪製時略過的內容數。
     skipped: usize,
 }
 
 impl Store {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            items: Vec::new(),
+            known: HashMap::new(),
+            total: 0,
+            copied: 0,
+            skipped: 0,
+        }
+    }
+
     fn add(&mut self, format: PictureFormat, mut data: Vec<u8>) -> Outcome<usize> {
         let mut hasher = DefaultHasher::new();
         data.hash(&mut hasher);
@@ -74,7 +97,7 @@ impl Store {
             return Ok(index);
         }
         let total = self.total.saturating_add(data.len());
-        if total > MAX_TOTAL {
+        if total > self.limit {
             return Err(Refusal::Full);
         }
         data.shrink_to_fit();
@@ -83,6 +106,19 @@ impl Store {
         same.push(index);
         self.items.push(Picture { format, data });
         Ok(index)
+    }
+
+    /// 加入直接取自點陣圖的圖片。
+    fn copy(&mut self, format: PictureFormat, data: Vec<u8>) -> Outcome<usize> {
+        let before = self.total;
+        let index = self.add(format, data)?;
+        self.copied += self.total - before;
+        Ok(index)
+    }
+
+    /// 直接取自點陣圖的大小，以及所有圖片的大小。
+    pub(crate) fn sizes(&self) -> [usize; 2] {
+        [self.copied, self.total]
     }
 
     /// 取出上次之後略過的內容數。
@@ -268,6 +304,14 @@ impl Canvas {
         match self {
             Self::Plain(plain) => plain.row(row),
             Self::Clear(edges) => edges.row(row),
+        }
+    }
+
+    /// 目前已寫出的壓縮資料。
+    fn written(&self) -> usize {
+        match self {
+            Self::Plain(plain) => plain.encoder.written(),
+            Self::Clear(edges) => edges.encoder.written(),
         }
     }
 
@@ -513,7 +557,7 @@ impl Source<'_, '_> {
         let whole = crop == [0, 0, view.size[0], view.size[1]];
         if whole && view.upright && placement.alpha >= 1. {
             if let Some(parts) = asset.jpeg_data(self.input).and_then(plain_jpeg) {
-                let index = store.add(PictureFormat::Jpeg, parts.concat())?;
+                let index = store.copy(PictureFormat::Jpeg, parts.concat())?;
                 return Ok(Some((index, view.bounds)));
             }
         }
@@ -523,28 +567,31 @@ impl Source<'_, '_> {
         }
         let pixels = asset.rgba();
         let alpha = placement.alpha.clamp(0., 1.);
+        let line = |y: usize, buffer: &mut Vec<u8>| {
+            buffer.clear();
+            if view.upright && alpha >= 1. {
+                let start = y * asset.width;
+                let row = pixels.get((start + left) * 4..(start + right) * 4);
+                buffer.extend_from_slice(row.ok_or(Refusal::Unsupported)?);
+                return Ok(());
+            }
+            for x in left..right {
+                let start = view.source(x, y, asset.width) * 4;
+                let Some(&[r, g, b, a]) = pixels.get(start..start + 4) else {
+                    return Err(Refusal::Unsupported);
+                };
+                buffer.extend([r, g, b, faded(a, alpha)]);
+            }
+            Ok(())
+        };
         let mut buffer = Vec::with_capacity((right - left) * 4);
         let mut rows = |sink: &mut dyn FnMut(&[u8]) -> Outcome<bool>| {
             for y in top..bottom {
                 if y % 64 == 0 && self.pdf.cancel_flag().load(Ordering::Relaxed) {
                     return Err(Refusal::Cancelled);
                 }
-                let more = if view.upright && alpha >= 1. {
-                    let start = y * asset.width;
-                    let row = pixels.get((start + left) * 4..(start + right) * 4);
-                    sink(row.ok_or(Refusal::Unsupported)?)?
-                } else {
-                    buffer.clear();
-                    for x in left..right {
-                        let start = view.source(x, y, asset.width) * 4;
-                        let Some(&[r, g, b, a]) = pixels.get(start..start + 4) else {
-                            return Err(Refusal::Unsupported);
-                        };
-                        buffer.extend([r, g, b, faded(a, alpha)]);
-                    }
-                    sink(&buffer)?
-                };
-                if !more {
+                line(y, &mut buffer)?;
+                if !sink(&buffer)? {
                     return Ok(false);
                 }
             }
@@ -562,12 +609,37 @@ impl Source<'_, '_> {
                 format = Format::Indexed(palette.colors);
             }
         }
-        let mut encoder = Canvas::new([right - left, bottom - top], format)?;
-        rows(&mut |row| {
+        let size = [right - left, bottom - top];
+        // 有失真的來源另存 JPEG，只有在 PNG 較小時才用 PNG。
+        let color = match format {
+            Format::Gray => Some(JpegColorType::Luma),
+            Format::Rgb => Some(JpegColorType::Ycbcr),
+            _ => None,
+        };
+        let jpeg = color.filter(|_| asset.is_lossy()).map(|color| {
+            let rows = jpg::Pixels::new(size, color, |y, buffer| {
+                // 判斷格式時已經讀過每一列。
+                line(top + y, buffer).expect("範圍內的列");
+            });
+            jpg::compact(rows, self.pdf.cancel_flag())
+        });
+        let jpeg = match jpeg.transpose() {
+            Err(error) if error.kind() == ErrorKind::Interrupted => return Err(Refusal::Cancelled),
+            jpeg => jpeg?,
+        };
+        let limit = jpeg.as_ref().map_or(usize::MAX, Vec::len);
+        let mut encoder = Canvas::new(size, format)?;
+        let finished = rows(&mut |row| {
             encoder.row(row)?;
-            Ok(true)
+            Ok(encoder.written() < limit)
         })?;
-        let index = store.add(PictureFormat::Png, encoder.finish()?)?;
+        let png = finished.then(|| encoder.finish()).transpose()?;
+        let png = png.filter(|png| png.len() < limit);
+        let index = match (png, jpeg) {
+            (Some(png), _) => store.copy(PictureFormat::Png, png)?,
+            (None, Some(jpeg)) => store.copy(PictureFormat::Jpeg, jpeg)?,
+            (None, None) => return Err(Refusal::Unsupported),
+        };
         Ok(Some((index, view.area(crop))))
     }
 }

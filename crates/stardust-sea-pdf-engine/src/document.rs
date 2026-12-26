@@ -140,6 +140,18 @@ impl PageSpec {
     }
 }
 
+/// 存放在檔案內、尚未解碼的圖片。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StoredImage {
+    /// 原始資料的雜湊值，相同的資料有相同的值。
+    pub digest: u64,
+    /// 壓縮方式、位元數與遮罩都相同的圖片有相同的值。
+    pub kind: u64,
+    /// 檔案內的位元組數。
+    pub bytes: usize,
+}
+
 /// 已開啟的 PDF。共用上限、快取與取消旗標。
 #[derive(Debug)]
 pub struct PdfDocument<'a> {
@@ -477,6 +489,32 @@ impl<'a> PdfDocument<'a> {
             scene.warnings = warnings;
         }
         Ok(scene)
+    }
+
+    /// 頁面資源直接列出的壓縮圖片，不解碼，也不含表單內的圖片。無法讀取的項目略過。
+    ///
+    /// 用來估計輸出的大小。列出的圖片不一定會畫在頁面上。
+    pub fn page_images(&mut self, index: usize) -> Vec<StoredImage> {
+        let resources = self
+            .pages
+            .get(index)
+            .and_then(|page| page.resources.as_ref());
+        let Some(Ok(resources)) = resources.map(Resources::dict) else {
+            return Vec::new();
+        };
+        let Some(objects) = field(resources, b"XObject") else {
+            return Vec::new();
+        };
+        let direct = self.resolver.direct_value(objects).unwrap_or_default();
+        let Ok(objects) = direct.as_deref().unwrap_or(objects).dict() else {
+            return Vec::new();
+        };
+        let resolver = &mut self.resolver;
+        let images = objects.values().filter_map(|value| match value {
+            Value::Ref(id) => crate::image::stored(resolver, *id).ok().flatten(),
+            _ => None,
+        });
+        images.collect()
     }
 
     /// 本文件受管緩衝區的目前用量、峰值與上限，包含物件與共用內容串流快取。

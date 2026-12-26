@@ -1,10 +1,12 @@
 //! 像素資產共用文件預算。放置各自保存 PDF 來源和矩陣。
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::color::{ColorSpace, Space, is_device, quantize};
 use crate::content::{BlendMode, Matrix};
+use crate::document::StoredImage;
 use crate::filters::Decoded;
 use crate::font::{lookup, name};
 use crate::jpx;
@@ -38,6 +40,8 @@ pub struct ImageAsset {
     pub(crate) opaque: bool,
     /// 以目前填色塗上的模板。
     pub(crate) stencil: bool,
+    /// 見 [`Self::is_lossy`]。
+    lossy: bool,
     /// 輸入檔案中可直接取用的 JPEG 位置。
     encoded: Option<Range<usize>>,
     /// 解密後的 JPEG。與 `encoded` 至多提供一項。
@@ -67,6 +71,7 @@ impl ImageAsset {
             mask_pixels: 0,
             opaque: false,
             stencil: false,
+            lossy: false,
             encoded: None,
             decrypted: None,
             rgba,
@@ -83,6 +88,14 @@ impl ImageAsset {
     #[must_use]
     pub fn is_opaque(&self) -> bool {
         self.opaque
+    }
+
+    /// 來源確定以有失真的 JPEG 2000 壓縮，而且是 8 位元的灰階或彩色，沒有使用調色盤。
+    ///
+    /// 其他格式一律為否，JPEG 見 [`Self::jpeg_data`]。資料損壞而無法判斷時也為否。
+    #[must_use]
+    pub fn is_lossy(&self) -> bool {
+        self.lossy
     }
 
     /// 完整的 JPEG 檔在輸入中的位元組範圍。
@@ -551,6 +564,7 @@ impl ImageSpec {
             opaque: matches!(kind, Kind::Color) && self.mask_key.is_none(),
             stencil: matches!(kind, Kind::Stencil),
             external: None,
+            lossy: false,
             encoded: None,
             decrypted: None,
             rgba,
@@ -786,6 +800,56 @@ pub(crate) fn load<'a>(
     Ok((asset, masked.is_some() && !broken_key))
 }
 
+/// 圖片的大小與種類，不解碼。不是圖片，或沒有壓縮而無法由大小估計內容時為 `None`。
+pub(crate) fn stored(resolver: &mut Resolver<'_>, id: ObjectRef) -> Result<Option<StoredImage>> {
+    let object = resolver.dereference(id)?;
+    let Ok(dict) = object.value.dict() else {
+        return Ok(None);
+    };
+    let (Some(raw), Some(Value::Name(kind))) = (object.raw(), field(dict, b"Subtype")) else {
+        return Ok(None);
+    };
+    if kind != b"Image" {
+        return Ok(None);
+    }
+    let digest = |hash: &dyn Fn(&mut DefaultHasher)| {
+        let mut hasher = DefaultHasher::new();
+        hash(&mut hasher);
+        hasher.finish()
+    };
+    let filters = lookup(resolver, dict, b"Filter", |value| match value {
+        Value::Name(name) => Ok(vec![name.clone()]),
+        value => value
+            .array()?
+            .iter()
+            .map(|item| Ok(item.name()?.to_vec()))
+            .collect(),
+    })?;
+    let is_compressed = filters
+        .as_ref()
+        .and_then(|names| names.last())
+        .is_some_and(|name| {
+            let names = [
+                &b"FlateDecode"[..],
+                b"DCTDecode",
+                b"JPXDecode",
+                b"JBIG2Decode",
+                b"CCITTFaxDecode",
+            ];
+            names.contains(&name.as_slice())
+        });
+    if !is_compressed {
+        return Ok(None);
+    }
+    let depth = lookup(resolver, dict, b"BitsPerComponent", Value::unsigned)?;
+    let masks = [&b"SMask"[..], b"Mask", b"ImageMask"].map(|key| field(dict, key).is_some());
+    Ok(Some(StoredImage {
+        digest: digest(&|hasher| raw.hash(hasher)),
+        kind: digest(&|hasher| (&filters, depth, masks).hash(hasher)),
+        bytes: raw.len(),
+    }))
+}
+
 /// 解碼圖片本身，不含 `SMask` 與 `Mask` 指定的圖片。第二項為真時，色鍵無效而沒有套用。
 fn load_plain<'a>(
     resolver: &mut Resolver<'a>,
@@ -849,6 +913,7 @@ fn load_jpx<'a>(
         return Err(Error::Limit);
     }
     let mut asset = spec.unpack(&picture.samples, resolver, kind, [0.; 3])?;
+    asset.lossy = picture.is_lossy && picture.depth == 8 && wanted != jpx::Wanted::Indexed;
     drop(picture.samples);
     let scale = reduction(picture.size)?;
     for area in picture.missing {

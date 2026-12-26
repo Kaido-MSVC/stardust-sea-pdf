@@ -94,6 +94,8 @@ pub(crate) struct Picture {
     /// 沒有任何資料的範圍：左、上、右、下。
     pub(crate) missing: Vec<[usize; 4]>,
     pub(crate) is_partial: bool,
+    /// 確定不是無失真，也沒有使用檔內的調色盤。
+    pub(crate) is_lossy: bool,
 }
 
 struct Env<'a> {
@@ -104,6 +106,10 @@ struct Env<'a> {
     budget: RefCell<&'a mut Budget>,
     cells: Cell<usize>,
     is_partial: Cell<bool>,
+    /// 使用不可逆的小波。
+    is_irreversible: Cell<bool>,
+    /// 編碼時捨棄了部分的位元平面。
+    is_reduced: Cell<bool>,
     /// 合併碼字用的暫存區。
     scratch: RefCell<Vec<u8>>,
 }
@@ -250,6 +256,8 @@ pub(crate) fn decode(
         budget: RefCell::new(budget),
         cells: Cell::new(MAX_CELLS),
         is_partial: Cell::new(stream.is_cut),
+        is_irreversible: Cell::new(false),
+        is_reduced: Cell::new(false),
         scratch: RefCell::default(),
     };
     let plan = Plan::new(&container, &stream, request)?;
@@ -302,7 +310,11 @@ pub(crate) fn decode(
     // 剩餘的零頭也要計入。
     let work = env.work.take();
     env.budget.borrow_mut().wave(work, cancel)?;
+    // 資料不完整時，缺少的位元平面可能是損壞造成的。
+    let is_reduced = env.is_reduced.get() && !env.is_partial.get();
+    let has_palette = plan.colors.iter().any(|color| color.column.is_some());
     Ok(Picture {
+        is_lossy: (env.is_irreversible.get() || is_reduced) && !has_palette,
         size: grid.size,
         space: plan.space,
         depth,
@@ -436,9 +448,13 @@ impl Place<'_> {
         for (number, canvas) in canvases.iter_mut().enumerate() {
             let Some(canvas) = canvas else { continue };
             if layout.planes[number].reversible {
+                if layout.is_reduced(number) {
+                    env.is_reduced.set(true);
+                }
                 let convert = |value: i32, _| value / 2;
                 self.draw(&layout, number, canvas, &chunks, block, convert, env)?;
             } else {
+                env.is_irreversible.set(true);
                 let convert = |value: i32, step: f32| real(value) * 0.5 * step;
                 self.draw(&layout, number, canvas, &chunks, block, convert, env)?;
             }
