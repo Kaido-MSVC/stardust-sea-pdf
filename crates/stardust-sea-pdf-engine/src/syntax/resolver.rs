@@ -17,7 +17,7 @@ use crate::buffers::{BufferPool, BufferUsage, ManagedVec};
 use crate::content::Layers;
 use crate::filters::Decoded;
 use crate::font::installed::{self, InstalledFonts};
-use crate::{Budget, Error, Limits, Result, filters};
+use crate::{Budget, Error, Limits, Result, filters, jpx};
 
 const MAX_CACHED_STREAM_BYTES: usize = 64 << 20;
 /// 解開一個陣列內的間接元素時，最多複製的項目與字串位元組數。
@@ -742,6 +742,59 @@ impl<'a> Resolver<'a> {
         let mut data = data;
         data.truncate(kept);
         Ok(Decoded::Owned(data))
+    }
+
+    /// 解開 JPEG 2000 圖片。`JPXDecode` 之前的濾鏡先行套用。
+    pub(crate) fn decode_jpx(
+        &mut self,
+        object: &Object<'a>,
+        request: &jpx::Request,
+    ) -> Result<jpx::Picture> {
+        let data = self.encoded_image(object)?;
+        let cancel = self.meter.cancel;
+        self.budget.charge_encoded(data.len(), cancel)?;
+        jpx::decode(&data, request, &mut self.budget, &self.pool, cancel).map_err(|failure| {
+            match failure {
+                jpx::Failure::Malformed => Error::Malformed,
+                jpx::Failure::Unsupported(what) => self.unsupported(format!("JPEG 2000 的{what}")),
+                // 只影響這張圖片，不讓整份文件失敗。
+                jpx::Failure::Engine(Error::Limit) => {
+                    self.pool.take_exceeded();
+                    self.unsupported("過大或過於複雜的 JPEG 2000 圖片")
+                }
+                jpx::Failure::Engine(error) => error,
+            }
+        })
+    }
+
+    /// 已套用最後一個濾鏡以外的所有濾鏡。最後一個濾鏡是圖片本身的編碼。
+    fn encoded_image(&mut self, object: &Object<'a>) -> Result<Decoded<'a>> {
+        let mut dict = object.value.dict()?.clone();
+        for key in [b"Filter".as_slice(), b"DecodeParms"] {
+            let Some(value) = dict.get(key) else { continue };
+            let resolved = self.direct_value(value)?;
+            let kept = match resolved.as_deref().unwrap_or(value) {
+                Value::Array(items) => items.split_last().map_or(&[][..], |(_, items)| items),
+                _ => &[],
+            };
+            let kept = Value::Array(kept.to_vec());
+            dict.insert(key.to_vec(), kept);
+        }
+        let is_bare = |value: Option<&Value>| match value {
+            Some(Value::Array(items)) => items.is_empty(),
+            value => value.is_none(),
+        };
+        if is_bare(dict.get(b"Filter".as_slice())) {
+            return self.data(object);
+        }
+        if is_bare(dict.get(b"DecodeParms".as_slice())) {
+            dict.remove(b"DecodeParms".as_slice());
+        }
+        let object = Object {
+            value: Rc::new(Value::Dict(Rc::new(dict))),
+            ..object.clone()
+        };
+        self.decode(&object)
     }
 
     pub(crate) fn decode_samples(

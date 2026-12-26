@@ -164,14 +164,14 @@ fn harmless_operators_and_state_entries_are_skipped() {
 fn unsupported_spaces_functions_and_filters_are_named() {
     let odd = "/ColorSpace << /S [/Separation /A /DeviceGray << /FunctionType 9 /Domain [0 1] \
                >>] >>";
-    let jpx = stream(
+    let future = stream(
         "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray \
-         /Filter /JPXDecode",
+         /Filter /FutureDecode",
         &[0; 4],
     );
     for (content, extra, objects, name) in [
         ("/S cs", odd, &[][..], "函式類型 9"),
-        ("/X0 Do", "", &[jpx], "串流濾鏡 JPXDecode"),
+        ("/X0 Do", "", &[future], "串流濾鏡 FutureDecode"),
     ] {
         let message = damaged(content, extra, objects);
         assert!(message.contains(name), "{message}");

@@ -10,7 +10,7 @@ const MAX_VIRTUAL: usize = 4096;
 const MAX_VIRTUAL_CUT: usize = 4;
 
 /// 表 E.1：Qe、NMPS、NLPS、SWITCH。
-const STATES: [(u32, u8, u8, u8); 47] = [
+pub(crate) const STATES: [(u32, u8, u8, u8); 47] = [
     (0x5601, 1, 1, 1),
     (0x3401, 2, 6, 0),
     (0x1801, 3, 9, 0),

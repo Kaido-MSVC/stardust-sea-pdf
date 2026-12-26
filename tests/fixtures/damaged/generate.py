@@ -269,9 +269,14 @@ def cases():
         b"/Width 32 /Height 16 /BitsPerComponent 8 /ColorSpace [/Indexed %s 1 <8AE0D5 FF8080>]"
         % lab, bytes((x // 4) % 2 for _ in range(16) for x in range(32)))
 
-    # JPEG 2000 沒有支援
+    # JPEG 2000。圖磚各自獨立，截斷後保留前面的圖磚
     yield "jpeg2000", with_image(
         b"/Width 32 /Height 16 /Filter /JPXDecode", saved("JPEG2000"))
+    tiled = saved("JPEG2000", tile_size=(8, 8))
+    yield "jpeg2000_truncated", with_image(
+        b"/Width 32 /Height 16 /Filter /JPXDecode", tiled[: len(tiled) // 2])
+    yield "jpeg2000_damaged", with_image(
+        b"/Width 32 /Height 16 /Filter /JPXDecode", tiled[:90])
     bits = b"/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode"
     yield "jbig2", with_image(b"/Width 32 /Height 16 " + bits, jbig2())
     samples = Path(__file__).parents[3] / "crates/stardust-sea-pdf-engine/tests/fixtures/jbig2"

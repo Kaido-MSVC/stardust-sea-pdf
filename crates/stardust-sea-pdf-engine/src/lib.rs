@@ -15,6 +15,7 @@ mod function;
 pub mod image;
 mod jbig2;
 mod jpeg;
+mod jpx;
 mod lzw;
 mod render;
 pub mod syntax;
@@ -240,6 +241,8 @@ impl Default for Limits {
 const MAX_ENCODED: usize = 512 << 20;
 /// 處理一頁時 JBIG2 解碼的工作量上限，約為解出的像素數。
 const MAX_STEPS: usize = 1 << 29;
+/// 處理一頁時 JPEG 2000 解碼的工作量上限，約為各編碼階段走訪的係數數。
+const MAX_WAVES: usize = 1 << 31;
 
 /// 解碼用量。處理完即釋放的資料只計入該頁，整份文件另有寬鬆的總量，用來擋下解壓縮炸彈。
 #[derive(Debug)]
@@ -248,6 +251,9 @@ pub struct Budget {
     used: usize,
     encoded: usize,
     steps: usize,
+    waves: usize,
+    /// 整份文件的 JPEG 2000 圖片還能使用的工作量。
+    waves_left: u64,
     /// 整份文件還能讀取與解碼的位元組數。
     left: u64,
     /// 最近一次超過的上限，供錯誤訊息使用。
@@ -261,6 +267,8 @@ impl Budget {
             used: 0,
             encoded: 0,
             steps: 0,
+            waves: 0,
+            waves_left: u64::MAX,
             left: u64::MAX,
             exceeded: None,
         }
@@ -271,9 +279,12 @@ impl Budget {
         const BASE: u64 = 4 << 30;
         const RATIO: u64 = 1024;
         const MOST: u64 = 128 << 30;
+        const WAVES: u64 = 1 << 33;
+        const WAVES_RATIO: u64 = 1 << 13;
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         Self {
             left: BASE.saturating_add(bytes.saturating_mul(RATIO)).min(MOST),
+            waves_left: WAVES.saturating_add(bytes.saturating_mul(WAVES_RATIO)),
             ..Self::new(limits)
         }
     }
@@ -283,6 +294,7 @@ impl Budget {
         self.used = 0;
         self.encoded = 0;
         self.steps = 0;
+        self.waves = 0;
         self.exceeded = None;
     }
 
@@ -327,6 +339,22 @@ impl Budget {
             return Err(self.exceed("這一頁的 JBIG2 圖片過於複雜"));
         }
         self.steps = total;
+        Ok(())
+    }
+
+    /// 扣除 JPEG 2000 解碼的工作量。
+    pub(crate) fn wave(&mut self, waves: usize, cancel: &AtomicBool) -> Result<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let total = self.waves.saturating_add(waves);
+        let waves = u64::try_from(waves).map_err(|_| Error::Limit)?;
+        let left = self.waves_left.checked_sub(waves);
+        if total > MAX_WAVES || left.is_none() {
+            return Err(Error::Limit);
+        }
+        self.waves = total;
+        self.waves_left = left.unwrap_or(0);
         Ok(())
     }
 

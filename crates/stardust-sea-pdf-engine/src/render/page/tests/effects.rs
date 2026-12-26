@@ -530,8 +530,8 @@ fn unsupported_features_are_named() {
             data,
         )]
     };
-    let jpx = picture("/Filter /JPXDecode", &[0]);
-    assert_eq!(named("/X0 Do", "", &jpx), "串流濾鏡 JPXDecode");
+    let future = picture("/Filter /FutureDecode", &[0]);
+    assert_eq!(named("/X0 Do", "", &future), "串流濾鏡 FutureDecode");
     let external = picture("/F (x)", &[0]);
     assert_eq!(named("/X0 Do", "", &external), "存放在外部檔案的串流");
     // 算術編碼的 JPEG。

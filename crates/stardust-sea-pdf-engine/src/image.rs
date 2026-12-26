@@ -7,6 +7,7 @@ use crate::color::{ColorSpace, Space, is_device, quantize};
 use crate::content::{BlendMode, Matrix};
 use crate::filters::Decoded;
 use crate::font::{lookup, name};
+use crate::jpx;
 use crate::syntax::object::{Dict, ObjectRef, Value, field, required};
 use crate::syntax::resolver::{Object, Resolver};
 use crate::{Error, Result, Source, tolerate};
@@ -171,9 +172,22 @@ fn copy_row(space: Space, source: &[u8], target: &mut [u8]) {
 enum Encoding {
     Packed,
     Jpeg,
+    Jpx,
 }
 
 fn encoding(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<Encoding> {
+    // 前面可以有其他濾鏡，見 `Resolver::encoded_image`。
+    let is_jpx = lookup(resolver, dict, b"Filter", |v| match v {
+        Value::Name(name) => Ok(name == b"JPXDecode"),
+        Value::Array(items) => match items.last() {
+            Some(Value::Name(name)) => Ok(name == b"JPXDecode"),
+            _ => Ok(false),
+        },
+        _ => Ok(false),
+    })?;
+    if is_jpx == Some(true) {
+        return Ok(Encoding::Jpx);
+    }
     let jpeg = lookup(resolver, dict, b"Filter", |v| match v {
         Value::Name(name) => Ok(name == b"DCTDecode"),
         Value::Array(items) if items.len() == 1 => Ok(items[0].name()? == b"DCTDecode"),
@@ -216,15 +230,66 @@ struct ImageSpec {
     broken_key: bool,
 }
 
+/// 由圖片資料本身得知的格式，取代字典的尺寸與位元數。
+struct Native {
+    size: [usize; 2],
+    /// 每個樣本占用的位元數：8 或 16。
+    bpc: usize,
+    max: u16,
+    /// 字典沒有可用的 `ColorSpace` 時採用。
+    space: Option<Space>,
+}
+
+/// `Mask` 的色鍵。第二項為真時，色鍵無效而沒有套用。
+fn color_key(
+    resolver: &mut Resolver<'_>,
+    dict: &Dict,
+    count: usize,
+    max: u16,
+) -> Result<(Option<[[u16; 2]; 4]>, bool)> {
+    if matches!(field(dict, b"SMask"), Some(Value::Ref(_))) {
+        return Ok((None, false));
+    }
+    let key = tolerate(with_mask_value(resolver, dict, |value| {
+        let Ok(ranges) = value.array() else {
+            return Ok(None);
+        };
+        if ranges.len() != 2 * count {
+            return Err(Error::Malformed);
+        }
+        let mut key = [[0, max]; 4];
+        for (pair, range) in ranges.chunks_exact(2).zip(&mut key) {
+            let low = u16::try_from(pair[0].unsigned()?).map_err(|_| Error::Malformed)?;
+            let high = u16::try_from(pair[1].unsigned()?).map_err(|_| Error::Malformed)?;
+            if low > high || high > max {
+                return Err(Error::Malformed);
+            }
+            *range = [low, high];
+        }
+        Ok(Some(key))
+    }))?;
+    Ok(key.map_or((None, true), |key| (key.flatten(), false)))
+}
+
 impl ImageSpec {
     fn read(
         resolver: &mut Resolver<'_>,
         dict: &Dict,
         resources: &Dict,
         kind: Kind,
+        native: Option<&Native>,
     ) -> Result<Self> {
-        let encoding = encoding(resolver, dict)?;
-        let [width, height] = if encoding == Encoding::Jpeg {
+        let encoding = if native.is_some() {
+            Encoding::Packed
+        } else {
+            encoding(resolver, dict)?
+        };
+        if encoding == Encoding::Jpx {
+            return Err(resolver.unsupported("JPEG 2000 的內嵌圖片"));
+        }
+        let [width, height] = if let Some(native) = native {
+            native.size
+        } else if encoding == Encoding::Jpeg {
             // 以 JPEG 本身記載的尺寸為準，見 `measured`。
             [0, 0]
         } else {
@@ -234,13 +299,18 @@ impl ImageSpec {
             size
         };
         let stencil = matches!(kind, Kind::Stencil);
-        let bpc = lookup(resolver, dict, b"BitsPerComponent", Value::unsigned)?
-            .or(stencil.then_some(1))
-            .ok_or(Error::Malformed)?;
+        let bpc = match native {
+            Some(native) => native.bpc,
+            None => lookup(resolver, dict, b"BitsPerComponent", Value::unsigned)?
+                .or(stencil.then_some(1))
+                .ok_or(Error::Malformed)?,
+        };
         if !matches!(bpc, 1 | 2 | 4 | 8 | 16) || (stencil && bpc != 1) {
             return Err(resolver.unsupported(format!("每個樣本 {bpc} 位元的圖片")));
         }
-        let color = if stencil {
+        let color = if let Some(space) = native.and_then(|native| native.space) {
+            ColorSpace::Device(space)
+        } else if stencil {
             if field(dict, b"ColorSpace").is_some() {
                 return Err(Error::Malformed);
             }
@@ -263,7 +333,7 @@ impl ImageSpec {
         {
             return Err(resolver.unsupported("非灰階的圖片軟遮罩"));
         }
-        let max = u16::MAX >> (16 - bpc);
+        let max = native.map_or(u16::MAX >> (16 - bpc), |native| native.max);
         let mut decode = std::array::from_fn(|index| color.sample_range(index));
         if matches!(&color, ColorSpace::Indexed { .. }) {
             decode[0][1] = f64::from(max);
@@ -281,36 +351,7 @@ impl ImageSpec {
         })?;
         let unit_decode = ranges.is_none();
         decode = ranges.unwrap_or(decode);
-        let mut broken_key = false;
-        let mask_key = if matches!(field(dict, b"SMask"), Some(Value::Ref(_))) {
-            None
-        } else {
-            tolerate(with_mask_value(resolver, dict, |value| {
-                let Ok(ranges) = value.array() else {
-                    return Ok(None);
-                };
-                if ranges.len() != 2 * color.count() {
-                    return Err(Error::Malformed);
-                }
-                let mut key = [[0, max]; 4];
-                for (pair, range) in ranges.chunks_exact(2).zip(&mut key) {
-                    let low = u16::try_from(pair[0].unsigned()?).map_err(|_| Error::Malformed)?;
-                    let high = u16::try_from(pair[1].unsigned()?).map_err(|_| Error::Malformed)?;
-                    if low > high || high > max {
-                        return Err(Error::Malformed);
-                    }
-                    *range = [low, high];
-                }
-                Ok(Some(key))
-            }))?
-            .map_or_else(
-                || {
-                    broken_key = true;
-                    None
-                },
-                Option::flatten,
-            )
-        };
+        let (mask_key, broken_key) = color_key(resolver, dict, color.count(), max)?;
         Ok(Self {
             width,
             height,
@@ -449,6 +490,7 @@ impl ImageSpec {
         let plain = match &self.color {
             ColorSpace::Device(space) | ColorSpace::Profile(space)
                 if self.bpc == 8
+                    && self.max == 255
                     && self.unit_decode
                     && self.mask_key.is_none()
                     && !matches!(kind, Kind::Stencil) =>
@@ -662,7 +704,7 @@ pub(crate) fn load_inline(
     } else {
         Kind::Color
     };
-    let spec = ImageSpec::read(resolver, dict, resources, kind)?.measured(bytes)?;
+    let spec = ImageSpec::read(resolver, dict, resources, kind, None)?.measured(bytes)?;
     if spec.target_pixels()? > remaining_pixels {
         return Err(Error::Limit);
     }
@@ -693,7 +735,11 @@ impl CacheKey {
         let dict = object.value.dict()?;
         let is_stencil = stencil(resolver, dict)?;
         let fixed_color = is_stencil
-            || matches!(field(dict, b"ColorSpace"), Some(Value::Name(name)) if is_device(name));
+            || match field(dict, b"ColorSpace") {
+                Some(Value::Name(name)) => is_device(name),
+                // 採用 JPEG 2000 檔內的色彩，與資源無關。
+                value => value.is_none(),
+            };
         let local_mask = matches!(field(dict, b"Mask"), Some(Value::Ref(_)))
             || matches!(field(dict, b"SMask"), Some(Value::Ref(_)));
         Ok(Self {
@@ -719,9 +765,8 @@ pub(crate) fn load<'a>(
     } else {
         Kind::Color
     };
-    let spec = ImageSpec::read(resolver, dict, resources, kind)?;
-    let broken_key = spec.broken_key;
-    let mut asset = spec.decode_object(resolver, object, kind, paint, remaining_pixels)?;
+    let (mut asset, broken_key) =
+        load_plain(resolver, object, resources, (kind, paint), remaining_pixels)?;
     let remaining = remaining_pixels
         .checked_sub(asset.width * asset.height)
         .ok_or(Error::Limit)?;
@@ -739,6 +784,96 @@ pub(crate) fn load<'a>(
     }
     resolver.check_cancel()?;
     Ok((asset, masked.is_some() && !broken_key))
+}
+
+/// 解碼圖片本身，不含 `SMask` 與 `Mask` 指定的圖片。第二項為真時，色鍵無效而沒有套用。
+fn load_plain<'a>(
+    resolver: &mut Resolver<'a>,
+    object: &Object<'a>,
+    resources: &Dict,
+    (kind, paint): (Kind, [f64; 3]),
+    available: usize,
+) -> Result<(ImageAsset, bool)> {
+    let dict = object.value.dict()?;
+    if encoding(resolver, dict)? == Encoding::Jpx {
+        return load_jpx(resolver, object, resources, kind, available);
+    }
+    let spec = ImageSpec::read(resolver, dict, resources, kind, None)?;
+    let broken_key = spec.broken_key;
+    let asset = spec.decode_object(resolver, object, kind, paint, available)?;
+    Ok((asset, broken_key))
+}
+
+/// JPEG 2000 圖片。尺寸、位元數與色彩以檔內的記載為準，見 ADR-028。
+fn load_jpx<'a>(
+    resolver: &mut Resolver<'a>,
+    object: &Object<'a>,
+    resources: &Dict,
+    kind: Kind,
+    available: usize,
+) -> Result<(ImageAsset, bool)> {
+    let dict = object.value.dict()?;
+    if matches!(kind, Kind::Stencil) {
+        return Err(resolver.unsupported("JPEG 2000 的模板遮罩"));
+    }
+    let wanted = match field(dict, b"ColorSpace") {
+        None | Some(Value::Null) => jpx::Wanted::File,
+        Some(value) => match ColorSpace::parse(resolver, value, resources)? {
+            ColorSpace::Indexed { .. } => jpx::Wanted::Indexed,
+            ColorSpace::Device(Space::Rgb) | ColorSpace::Profile(Space::Rgb) => jpx::Wanted::Rgb,
+            color => jpx::Wanted::Other(color.count()),
+        },
+    };
+    let has_mask = matches!(field(dict, b"SMask"), Some(Value::Ref(_)));
+    let opacity = match lookup(resolver, dict, b"SMaskInData", Value::unsigned)? {
+        Some(1) if !has_mask => jpx::Opacity::Straight,
+        Some(2) if !has_mask => jpx::Opacity::Premultiplied,
+        _ => jpx::Opacity::Ignored,
+    };
+    let request = jpx::Request {
+        wanted,
+        opacity,
+        edge: MAX_EDGE,
+        pixels: MAX_SOURCE_PIXELS,
+    };
+    let picture = resolver.decode_jpx(object, &request)?;
+    let native = Native {
+        size: picture.size,
+        bpc: if picture.depth > 8 { 16 } else { 8 },
+        max: u16::MAX >> (16 - picture.depth),
+        space: picture.space,
+    };
+    let spec = ImageSpec::read(resolver, dict, resources, kind, Some(&native))?;
+    let [width, height] = spec.target()?;
+    if width * height > available {
+        return Err(Error::Limit);
+    }
+    let mut asset = spec.unpack(&picture.samples, resolver, kind, [0.; 3])?;
+    drop(picture.samples);
+    let scale = reduction(picture.size)?;
+    for area in picture.missing {
+        let [left, top, right, bottom] = area.map(|edge| edge.div_ceil(scale));
+        for row in asset
+            .rgba
+            .chunks_exact_mut(width * 4)
+            .take(bottom)
+            .skip(top)
+        {
+            row[left * 4..right * 4].fill(255);
+        }
+    }
+    if picture.is_partial {
+        resolver.note_partial();
+    }
+    if let Some(opacity) = picture.opacity {
+        let shape = [picture.size[0], picture.size[1]];
+        if width * height + opacity.len() > available {
+            return Err(Error::Limit);
+        }
+        let interpolation = interpolate(resolver, dict)?;
+        attach(resolver, &mut asset, shape, opacity, interpolation)?;
+    }
+    Ok((asset, spec.broken_key))
 }
 
 /// 套用 `SMask` 或 `Mask` 指定的圖片。遮罩無法使用時不改變 `asset`。
@@ -766,13 +901,8 @@ fn apply_mask<'a>(
     {
         return Err(Error::Unsupported);
     }
-    let mask_spec = ImageSpec::read(resolver, mask_dict, resources, mask_kind)?;
     let interpolation = interpolate(resolver, mask_dict)?;
-    let mask = mask_spec.decode_object(resolver, &mask, mask_kind, [1.; 3], remaining)?;
-    asset.opaque = false;
-    asset.encoded = None;
-    asset.decrypted = None;
-    asset.mask_pixels = mask.width.checked_mul(mask.height).ok_or(Error::Limit)?;
+    let (mask, _) = load_plain(resolver, &mask, resources, (mask_kind, [1.; 3]), remaining)?;
     let channel = if matches!(mask_kind, Kind::Stencil) {
         3
     } else {
@@ -780,7 +910,7 @@ fn apply_mask<'a>(
     };
     let pool = resolver.pool();
     let mut opacity = ManagedVec::new(&pool);
-    opacity.reserve_total(asset.mask_pixels)?;
+    opacity.reserve_total(mask.width.checked_mul(mask.height).ok_or(Error::Limit)?)?;
     for row in mask.rgba.chunks_exact(mask.width * 4) {
         resolver.check_cancel()?;
         for pixel in row.chunks_exact(4) {
@@ -789,6 +919,22 @@ fn apply_mask<'a>(
     }
     let [width, height] = [mask.width, mask.height];
     drop(mask);
+    attach(resolver, asset, [width, height], opacity, interpolation)
+}
+
+/// 加上不透明度。`opacity` 可以和圖片的尺寸不同。
+fn attach(
+    resolver: &Resolver<'_>,
+    asset: &mut ImageAsset,
+    [width, height]: [usize; 2],
+    opacity: ManagedVec<u8>,
+    interpolation: Interpolation,
+) -> Result<()> {
+    asset.opaque = false;
+    asset.encoded = None;
+    asset.decrypted = None;
+    asset.mask_pixels = width.checked_mul(height).ok_or(Error::Limit)?;
+    let pool = resolver.pool();
     // 相容投影維持 P3-2 公開 RGBA8 的格位與取樣行為。
     let mut compatibility = ManagedVec::new(&pool);
     compatibility.reserve_total(asset.rgba.len())?;

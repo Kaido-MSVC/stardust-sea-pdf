@@ -477,7 +477,7 @@ fn unsupported_kinds_keep_a_blank_place() {
     for (space, extra, profile, expected) in [
         // 分色的換算函式缺少定義域。
         ("[/Separation /Spot /DeviceGray 9 0 R]", "", plain, ""),
-        ("/DeviceGray", "/Filter /JPXDecode", plain, "JPXDecode"),
+        ("/DeviceGray", "/Filter /JPXDecode", plain, ""),
         (icc, "", "/N 2", "："),
         (icc, "", "", ""),
         (icc, "", "/N 3 /Alternate /DeviceCMYK", ""),
@@ -494,6 +494,78 @@ fn unsupported_kinds_keep_a_blank_place() {
         );
         assert_eq!(at(&show(content, &objects), 8, 8), [0; 4]);
     }
+}
+
+/// JPEG 2000 以檔內的尺寸為準，色彩與透明度依字典的指定。
+#[test]
+fn jpeg_2000_images_follow_the_dictionary() {
+    const RGB: &[u8] = include_bytes!("../../../../tests/fixtures/jpx/page-rgb.jp2");
+    const OPACITY: &[u8] = include_bytes!("../../../../tests/fixtures/jpx/page-opacity.jp2");
+    const HALF: &[u8] = include_bytes!("../../../../tests/fixtures/jpx/page-half.jp2");
+    const INDEX: &[u8] = include_bytes!("../../../../tests/fixtures/jpx/page-index.j2k");
+    let none = [0; 4];
+    let white = [255; 4];
+    let all = [RED, GREEN, BLUE, BLACK];
+    let left = [RED, none, BLUE, none];
+    let jpx = |entries: &str, data: &[u8]| {
+        let head = format!("/Type /XObject /Subtype /Image {entries}");
+        stream(&head, data)
+    };
+    let digits = RGB.iter().flat_map(|byte| [byte >> 4, byte & 15]);
+    let hex: Vec<u8> = digits
+        .map(|digit| b"0123456789ABCDEF"[usize::from(digit)])
+        .collect();
+    let palette = "/ColorSpace [/Indexed /DeviceRGB 3 <FF000000FF000000FF000000>]";
+    let plain = "/Filter /JPXDecode";
+    for (entries, data, expected) in [
+        // 沒有尺寸、位元數與色彩空間。
+        (plain.to_owned(), RGB, all),
+        (
+            format!("{plain} /Width 3 /Height 900 /ColorSpace /DeviceRGB"),
+            RGB,
+            all,
+        ),
+        (
+            format!("{plain} /ColorSpace /DeviceRGB /Decode [1 0 1 0 1 0]"),
+            RGB,
+            [
+                [0, 255, 255, 255],
+                [255, 0, 255, 255],
+                [255, 255, 0, 255],
+                white,
+            ],
+        ),
+        (
+            "/Filter [/ASCIIHexDecode /JPXDecode] /DecodeParms [null null]".to_owned(),
+            &hex,
+            all,
+        ),
+        (format!("{plain} {palette}"), INDEX, all),
+        (
+            format!("{plain} /Mask [0 0 0 0 0 0]"),
+            RGB,
+            [RED, GREEN, BLUE, none],
+        ),
+        // 檔內的不透明度只在 `SMaskInData` 指定時採用，`SMask` 優先。
+        (plain.to_owned(), OPACITY, all),
+        (format!("{plain} /SMaskInData 1"), OPACITY, left),
+        (format!("{plain} /SMaskInData 2"), OPACITY, left),
+        (format!("{plain} /SMask 9 0 R"), RGB, left),
+        (
+            format!("{plain} /SMaskInData 1 /SMask 9 0 R"),
+            OPACITY,
+            left,
+        ),
+    ] {
+        let mask = format!("{plain} /ColorSpace /DeviceGray");
+        let objects = [jpx(&entries, data), jpx(&mask, HALF)];
+        let page = show("16 0 0 16 0 0 cm /X0 Do", &objects);
+        let corners = [(3, 12), (12, 12), (3, 3), (12, 3)];
+        assert_eq!(corners.map(|(x, y)| at(&page, x, y)), expected, "{entries}");
+    }
+    let stencil = jpx("/Filter /JPXDecode /ImageMask true", HALF);
+    let warning = warned(&document("16 0 0 16 0 0 cm /X0 Do", 16., &[stencil]));
+    assert!(warning.contains("JPEG 2000 的模板遮罩"), "{warning}");
 }
 
 /// JBIG2 以 1 為黑色，濾鏡輸出則以 0 為黑色，之後再套用 `Decode` 與遮罩。

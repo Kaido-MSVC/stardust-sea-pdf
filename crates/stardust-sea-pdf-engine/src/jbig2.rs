@@ -18,6 +18,7 @@ mod symbol;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use arith::STATES;
 use arith::{Arith, Ending};
 use bitmap::{Bitmap, Fill, Operator};
 use generic::{Prediction, Refinement, Template};
