@@ -1,13 +1,13 @@
 [package]
 name = "stardust-sea-pdf"
-version = "0.9.1"
+version = "0.10.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "Pure-Rust PDF to JPG and editable DOCX converter"
+description = "Pure-Rust PDF to JPG, editable DOCX and ODT, and Markdown converter"
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
-keywords = ["pdf", "docx", "jpeg", "converter"]
+keywords = ["pdf", "docx", "markdown", "jpeg", "converter"]
 publish = false
 
 [workspace]

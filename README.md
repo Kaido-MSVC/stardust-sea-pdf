@@ -1,19 +1,20 @@
 # Stardust Sea PDF
 
-Stardust Sea PDF is a pure-Rust library and command-line tool that renders PDF pages to JPG and converts PDFs to editable DOCX and ODT files.
+Stardust Sea PDF is a pure-Rust library and command-line tool that renders PDF pages to JPG and converts PDFs to editable DOCX, ODT and Markdown files.
 It has its own parser and renderer, uses no native PDF library, and forbids `unsafe` code in its own crates.
 This is an early version for personal use: APIs may change, and content that cannot be read is skipped with a warning instead of being guessed.
 
 ## 現況
 
 - 用途：供其他 Rust 專案引用的函式庫，另附命令列程式。
-- 早期版本（0.9.1），介面仍可能變動。沒有發佈到 crates.io。
+- 早期版本（0.10.0），介面仍可能變動。沒有發佈到 crates.io。
 - JPG：可處理多數含文字、向量圖與圖片的 PDF，未支援的項目見下方清單。
 - 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。沒有外觀而畫不出來的欄位會列為警告。
 - DOCX 與 ODT：文字與表格保留為可編輯內容，圖形、漸層與圖表轉成圖片並列為警告。版面只求接近原稿，不保證相同。
+- Markdown：供離線閱讀與編輯，只保留文字、結構、表格與圖片，不保留版面。
 - 只在 Windows 11 x64（MSVC）建置與測試過。
 
-檔案的小瑕疵只影響該處，其餘內容照常輸出，有遺漏時會警告。無法讀取的頁面以空白頁保留位置，所有頁面都無法讀取時才報錯。需要密碼、禁止複製（DOCX 與 ODT）與超過資源上限的檔案仍會報錯。
+檔案的小瑕疵只影響該處，其餘內容照常輸出，有遺漏時會警告。無法讀取的頁面以空白頁保留位置，所有頁面都無法讀取時才報錯。需要密碼、禁止複製（JPG 以外的格式）與超過資源上限的檔案仍會報錯。
 
 ## 整合到 Rust 專案
 
@@ -21,7 +22,7 @@ This is an early version for personal use: APIs may change, and content that can
 
 ```toml
 [dependencies]
-stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.9.1" }
+stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.10.0" }
 ```
 
 倉庫為私人時，本機的 Git 必須已能存取它。若 Cargo 內建的 Git 無法使用你的登入資訊，在專案的 `.cargo/config.toml` 加上：
@@ -92,9 +93,9 @@ let options = Options {
 - 同一個 `InstalledFonts` 可以給多份文件共用，只掃描一次。
 - 結果會隨電腦上的字型而異。只在 Windows 有預設的字型資料夾，其他系統請用 `InstalledFonts::from_folders`。
 
-### 轉成 DOCX 與 ODT
+### 轉成 DOCX、ODT 與 Markdown
 
-版面只分析一次，可以寫成任一種或兩種格式。
+版面只分析一次，可以寫成其中任何幾種格式。
 
 ```rust,no_run
 use std::path::Path;
@@ -107,6 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let document = convert::prepare(&pdf, &convert::Options::default(), &cancel, |_progress| {})?;
     output::commit_docx(Path::new("output.docx"), &document, &cancel)?;
     output::commit_odt(Path::new("output.odt"), &document, &cancel)?;
+    output::commit_markdown(Path::new("output.md"), &document, &cancel)?;
     for warning in &document.warnings {
         match warning.page {
             0 => eprintln!("警告：{warning}"),
@@ -121,7 +123,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 警告的 `page` 為 0 時屬於整份文件，例如檔案結構損壞而重建。
 - `document.picture_pages()` 列出整頁改為圖片的頁碼。
 - `convert::Options` 可設定圖形轉成圖片的解析度（預設 200 DPI），以及是否使用已安裝的字型。
-- 不寫入檔案時，可用 `output::write_docx` 與 `output::write_odt` 寫到任何 `Write`。
+- 不寫入檔案時，可用 `output::write_docx`、`output::write_odt` 與 `output::write_markdown` 寫到任何 `Write`。
+
+Markdown 的圖片存到旁邊的「`<檔名>.files`」，例如 `output.files/image-001.png`，搬移檔案時請一起帶走。沒有圖片時不建立資料夾。`.md` 或這個資料夾已存在時報錯，兩者都不改動。自行決定存放位置時，由 `write_markdown` 指定圖片的相對路徑，再以 `output::markdown_pictures` 取得檔名與內容。
 
 ### 取消與錯誤
 
@@ -150,7 +154,7 @@ fn explain(error: &Error) -> String {
 
 不需密碼即可開啟的檔案會自動解密，不必另外設定。
 
-| 檔案 | JPG | DOCX 與 ODT |
+| 檔案 | JPG | DOCX、ODT 與 Markdown |
 |---|---|---|
 | RC4（40 至 128 位元）、AES-128 或 AES-256（R5、R6），不需密碼 | 輸出 | 輸出 |
 | 同上，但權限設定禁止複製內容 | 輸出並警告 | `Error::CopyingProhibited` |
@@ -168,12 +172,13 @@ AES-256 檔案的權限會與加密的副本（`Perms`）核對。兩者不一�
 stardust-sea-pdf --inspect <PDF 路徑>
 stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts]
 stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts]
+stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts]
 stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts]
 stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts]
 ```
 
 - `--inspect` 檢查結構與內容串流，列出版本與頁數。
-- `--convert` 與 `--odt` 的 `--dpi` 只影響由圖形轉成的圖片，預設 200。
+- `--convert`、`--odt` 與 `--markdown` 的 `--dpi` 只影響由圖形轉成的圖片，預設 200。
 - `--jpg` 預設 144 DPI、品質 90。
 - `--render-candidate` 輸出 PNG，供驗收比對。
 - `--system-fonts` 以已安裝的同名字型繪製未嵌入的字型，並列出替代的字型。預設關閉。
@@ -204,6 +209,15 @@ DOCX 與 ODT 的內容：
 | 圖片 | 保留位置、旋轉與透明度，相同圖片只存一份 | |
 | 圖形 | 圖表內的短文字 | 向量圖、漸層、圖樣、透明群組、註解圖形 |
 
+Markdown 的內容（CommonMark 加上 GFM 表格）：
+
+| 項目 | 輸出 | 省略或限制 |
+|---|---|---|
+| 文字 | 標題、段落、清單、連結、粗體、斜體、刪除線，底線與上下標使用 HTML 標籤 | 顏色、字級、字型、對齊、縮排 |
+| 表格 | 簡單的表格用 GFM 語法，有合併儲存格、圖片或一格多段時用 HTML | 沒有框線的表格不會變成表格，欄位以全形空白分開 |
+| 圖片 | 存成 PNG 或 JPG，相同圖片只存一份 | 掃描檔只有圖片，沒有文字 |
+| 版面 | 側欄與固定位置的圖片插在最接近的段落之間 | 頁首、頁尾、頁碼與分頁 |
+
 已知限制：
 
 - CMYK 以簡單公式換算，沒有色彩管理，也不模擬疊印。
@@ -211,8 +225,8 @@ DOCX 與 ODT 的內容：
 - DOCX 與 ODT 記錄原本的字型名稱，不內嵌字型。電腦上沒有該字型時，換行與頁數可能改變。
 - 表單中上下並排的選項會接成一行，內容與順序不變，位置會不同。
 - 重建的檔案可能缺少內容，請與原稿核對。只有字型或圖片的位移錯誤、頁面結構仍可讀取時不會重建，這些字型或圖片會略過並警告。
-- 有失真的 8 位元 JPEG 2000 圖片，在 DOCX 與 ODT 內改存為品質 90 的 JPEG，會多一次輕微的失真。無失真、有透明度、1 位元或使用調色盤的圖片維持 PNG。
-- 圖片合計超過 512 MiB 的文件不能轉成 DOCX 或 ODT。由前面的頁面估計放不下時會提早回報，請先分割 PDF。
+- 有失真的 8 位元 JPEG 2000 圖片，在 DOCX、ODT 與 Markdown 內改存為品質 90 的 JPEG，會多一次輕微的失真。無失真、有透明度、1 位元或使用調色盤的圖片維持 PNG。
+- 圖片合計超過 512 MiB 的文件不能轉成 DOCX、ODT 或 Markdown。由前面的頁面估計放不下時會提早回報，請先分割 PDF。
 - 頁面長邊超過 2,048 pt 時，JPG 低於 144 DPI。`--render-candidate` 的 PNG 不降低解析度，仍會報錯。
 - 齊右的窄欄字距拉得很開時，該行可能被當成以定位點分開的欄位，段落因此切開。
 - 段落之間沒有間距與縮排，而且上一段的末行接近寫滿時，可能與下一段合併。
@@ -220,7 +234,7 @@ DOCX 與 ODT 的內容：
 - 掃描的 PDF 只會得到圖片，沒有文字辨識。
 - 很多層整頁半透明群組重疊時會很慢。
 
-完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md)、[ADR-026](docs/adr/ADR-026.md)、[ADR-027](docs/adr/ADR-027.md) 與 [ADR-028](docs/adr/ADR-028.md)。
+完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md)、[ADR-026](docs/adr/ADR-026.md)、[ADR-027](docs/adr/ADR-027.md)、[ADR-028](docs/adr/ADR-028.md) 與 [ADR-029](docs/adr/ADR-029.md)。
 
 ## 資源上限
 
@@ -241,9 +255,10 @@ DOCX 與 ODT 的內容：
 | 圖形狀態與標記內容的巢狀 | 各 65,536 層 |
 | 每頁圖片合計 | 2,400 萬像素（縮減後） |
 | 單頁 JPG | 64 MiB |
-| DOCX 或 ODT 的圖片合計 | 512 MiB |
-| DOCX 或 ODT 的文字 | 300 萬字 |
+| DOCX、ODT 或 Markdown 的圖片合計 | 512 MiB |
+| DOCX、ODT 或 Markdown 的文字 | 300 萬字 |
 | DOCX 或 ODT 檔案，以及其中的 XML 原文 | 各 512 MiB |
+| Markdown 與圖片合計 | 512 MiB |
 | 單一已安裝的字型檔 | 48 MiB |
 
 大尺寸頁面用 300 DPI 可能超過長邊上限，JPG 會自動降低該頁的 DPI 並警告。

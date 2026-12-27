@@ -1,4 +1,4 @@
-//! 純 Rust 的 PDF 轉換函式庫：逐頁輸出 JPG，或轉成可編輯的 DOCX 與 ODT。
+//! 純 Rust 的 PDF 轉換函式庫：逐頁輸出 JPG，或轉成可編輯的 DOCX、ODT 與 Markdown。
 //!
 //! 早期版本，介面仍可能變動。支援範圍與限制見專案的 README。
 //!
@@ -34,7 +34,8 @@
 //! # }
 //! ```
 //!
-//! 轉成 DOCX 與 ODT，版面只分析一次：
+//! 轉成 DOCX、ODT 與 Markdown，版面只分析一次。Markdown 的圖片存到旁邊的 `out.files`，省略頁首、
+//! 頁尾與頁碼：
 //!
 //! ```
 //! use std::sync::atomic::AtomicBool;
@@ -55,6 +56,7 @@
 //! }
 //! output::commit_docx(&target, &document, &cancel)?;
 //! output::commit_odt(&target.with_extension("odt"), &document, &cancel)?;
+//! output::commit_markdown(&target.with_extension("md"), &document, &cancel)?;
 //! assert!(target.is_file());
 //! # std::fs::remove_dir_all(&folder)?;
 //! # Ok(())

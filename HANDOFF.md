@@ -1,12 +1,49 @@
 # 交接紀錄
 
-2026-12-26，版本 0.9.1。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-27，版本 0.10.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
-- PDF 可轉成 JPG、PNG、結構 DOCX 與 ODT。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，支援範圍見 [README](README.md)。
+- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.1.0 至 v0.9.1 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.1.0 至 v0.10.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.10.0 的變更
+
+新增 Markdown 輸出，供人離線閱讀與編輯。規則見 ADR-029。版面分析沒有修改，27 份測試檔（64 頁）的 DOCX、ODT 與 JPG 與 0.9.1 逐位元組相同。
+
+公開介面新增三個函式，都在 `output`：
+
+```rust
+pub fn commit_markdown(target: &Path, document: &Prepared, cancel: &AtomicBool) -> crate::Result<()>;
+
+pub fn write_markdown<W: Write>(
+    document: &Prepared,
+    out: W,
+    pictures: &str,
+    cancel: &AtomicBool,
+) -> io::Result<W>;
+
+pub fn markdown_pictures(document: &Prepared) -> Vec<(String, &Picture)>;
+```
+
+- `commit_markdown` 的副檔名須為 `.md`。圖片存到旁邊的 `<檔名>.files`，`.md` 最後提交。兩者任一已存在時回傳 `Error::AlreadyExists`，內含已存在的那個路徑。失敗或取消時只刪除這次建立的檔案。
+- `write_markdown` 的 `pictures` 是圖片資料夾的相對路徑，以 `/` 分隔，不需要編碼，空字串表示同一個資料夾。它不寫出圖片，請以 `markdown_pictures` 取得檔名（例如 `image-001.png`）與內容。
+- 命令列新增 `--markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts]`。
+
+行為的變化：
+
+- `Error::CopyingProhibited` 的訊息改為「不能轉成 DOCX、ODT 或 Markdown」。錯誤種類不變。
+- 控制字元會使 DOCX 與 ODT 失敗，Markdown 則略過並照常輸出。整合時不可假設三種格式同時成功或失敗。
+
+限制：
+
+- 沒有框線的表格不會變成表格，欄位以全形空白分開。
+- 掃描檔只有圖片，沒有文字。
+- 頁首、頁尾與頁碼省略。沒有被辨識為頁首頁尾的文字仍留在正文。
+- 側欄與固定位置的文字依上緣插在最接近的段落之間，可能落在小標題與內文中間。印章旁的文字可能與內文交錯。
+
+27 份測試檔的結果：GFM 表格 10 個、HTML 表格 38 個、圖片 353 個，與 DOCX 的本文相比沒有缺字。
 
 ## 0.9.1 的變更
 
@@ -236,7 +273,7 @@ JBIG2 的測試樣本與編碼器在 `crates/stardust-sea-pdf-engine/tests/fixtu
 cargo +1.85.0 test --workspace --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo fmt --all --check
-pwsh -File scripts/fuzz.ps1 -Target convert -Seconds 60
+pwsh -File scripts/fuzz.ps1 -Target convert -Seconds 240
 pwsh -File scripts/fuzz.ps1 -Target jbig2 -Seconds 180
 pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
 ```
