@@ -18,7 +18,7 @@ use stardust_sea_pdf_engine::candidate::Dpi;
 use stardust_sea_pdf_engine::document::{PdfDocument, ReadError};
 use stardust_sea_pdf_engine::{InstalledFonts, Limits, MAX_INPUT_BYTES};
 
-const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑>\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts]\n      stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts]（--dpi 為圖形轉成圖片的解析度，預設 200）\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts]（逐頁輸出 JPG，預設 144 DPI、品質 90。--system-fonts 以已安裝的同名字型繪製未嵌入的字型）";
+const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑>\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts]\n      stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts]\n      stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts]（--dpi 為圖形轉成圖片的解析度，預設 200）\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts]（逐頁輸出 JPG，預設 144 DPI、品質 90。--system-fonts 以已安裝的同名字型繪製未嵌入的字型）";
 
 /// 輸出資料夾之後的參數。
 #[derive(Debug, PartialEq, Eq)]
@@ -120,6 +120,7 @@ fn finish(result: Result<Vec<PageReport>>) -> ExitCode {
 enum Format {
     Docx,
     Odt,
+    Markdown,
 }
 
 /// 產生文件，並列出以圖片表達或沒有納入的內容。
@@ -134,6 +135,7 @@ fn convert(
     match format {
         Format::Docx => output::commit_docx(target, &document, cancel)?,
         Format::Odt => output::commit_odt(target, &document, cancel)?,
+        Format::Markdown => output::commit_markdown(target, &document, cancel)?,
     }
     for warning in &document.warnings {
         match warning.page {
@@ -176,6 +178,7 @@ fn main() -> ExitCode {
     let format = match command.to_str().filter(|_| output.is_some()) {
         Some("--convert") => Some(Format::Docx),
         Some("--odt") => Some(Format::Odt),
+        Some("--markdown") => Some(Format::Markdown),
         _ => None,
     };
     let options = options(&rest);
