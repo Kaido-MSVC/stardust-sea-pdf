@@ -1,10 +1,10 @@
-//! 由合成 PDF 轉成兩種格式，核對內容與結構。
+//! 由合成 PDF 轉成各種格式，核對內容與結構。
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
 use crate::convert::{Options, Prepared, WarningCause, prepare};
-use crate::output::{write_docx, write_odt};
+use crate::output::{write_docx, write_markdown, write_odt};
 use crate::testing::{assemble, parts, pixels, stream};
 
 /// 英文字型、以 `ToUnicode` 對照中文的字型，以及沒有對照的字型。
@@ -64,6 +64,7 @@ struct Output {
     prepared: Prepared,
     docx: BTreeMap<String, Vec<u8>>,
     odt: BTreeMap<String, Vec<u8>>,
+    markdown: String,
 }
 
 impl Output {
@@ -125,7 +126,9 @@ fn convert(pdf: &[u8]) -> Output {
     let prepared = prepare(pdf, &Options::default(), &cancel, |_| {}).expect("版面");
     let docx = write_docx(&prepared, Vec::new(), &cancel).expect("DOCX");
     let odt = write_odt(&prepared, Vec::new(), &cancel).expect("ODT");
+    let markdown = write_markdown(&prepared, Vec::new(), "a", &cancel).expect("Markdown");
     let output = Output {
+        markdown: String::from_utf8(markdown).expect("UTF-8"),
         docx: parts(&docx),
         odt: parts(&odt),
         prepared,
@@ -185,6 +188,13 @@ fn mixed_text_styles_links_and_markup_are_kept() {
     output.in_order(&["Title", "a&lt;b&gt;&amp;", "中文mixed", "safe", "unsafe"]);
     assert!(output.word().contains("Heading1") && output.word().contains("<w:b/>"));
     assert!(output.open().contains("text:outline-level=\"1\""));
+    let markdown = &output.markdown;
+    assert!(
+        markdown.starts_with("# Title\n\na \\<b> & \"c\""),
+        "{markdown}"
+    );
+    assert!(markdown.contains("[safe](https://example.com/?a=1&b=%3C2%3E)"));
+    assert!(!markdown.contains("javascript"));
     let relations = Output::part(&output.docx, "word/_rels/document.xml.rels");
     for xml in [relations, output.open()] {
         assert!(xml.contains("https://example.com/?a=1&amp;b="), "{xml}");
@@ -543,6 +553,13 @@ fn sidebar_is_written_as_one_editable_box() {
     // LibreOffice 在圖形文字內只讀取連結直屬的文字。
     assert!(inside.contains("\">Notes explain the"), "{inside}");
     assert!(inside.contains("</text:a></text:span>"), "{inside}");
+    // Markdown 的側欄自成一段，底圖與正文都完整。
+    let body = body.join(" ");
+    let expected = format!(
+        "![image-001](a/image-001.png)\n\n[Notes explain the](https://example.com/) \
+         background of the study in short words.\n\n{body}\n"
+    );
+    assert_eq!(output.markdown, expected);
     // 底圖不受影響。
     assert_eq!(output.pictures().map(|found| found.len()), [1, 1]);
 }
@@ -557,6 +574,7 @@ fn cancelled_writers_fail_and_output_is_reproducible() {
     let cancel = AtomicBool::new(true);
     assert!(write_docx(&output.prepared, Vec::new(), &cancel).is_err());
     assert!(write_odt(&output.prepared, Vec::new(), &cancel).is_err());
+    assert!(write_markdown(&output.prepared, Vec::new(), "", &cancel).is_err());
     assert!(prepare(&pdf, &Options::default(), &cancel, |_| {}).is_err());
 }
 

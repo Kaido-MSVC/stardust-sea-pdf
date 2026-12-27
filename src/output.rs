@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::Error;
 use crate::convert::Prepared;
+use crate::model::Picture;
+use crate::writer::markdown::{self, Pictures};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -53,6 +55,29 @@ pub fn write_odt<W: Write>(document: &Prepared, out: W, cancel: &AtomicBool) -> 
     crate::writer::odt::write(document, out, cancel)
 }
 
+/// 將 Markdown 寫入 `out`，不含圖片檔。
+///
+/// `pictures` 是圖片資料夾相對於 Markdown 檔的路徑，以 `/` 分隔，不需要編碼。空字串表示同一個
+/// 資料夾。資料夾應有的檔案見 [`markdown_pictures`]。
+///
+/// # Errors
+///
+/// 取消、版面無法表示、與圖片合計超過大小上限或寫入失敗。
+pub fn write_markdown<W: Write>(
+    document: &Prepared,
+    out: W,
+    pictures: &str,
+    cancel: &AtomicBool,
+) -> io::Result<W> {
+    markdown::write(document, out, pictures, cancel)
+}
+
+/// Markdown 引用的圖片，依序為檔名與內容。
+#[must_use]
+pub fn markdown_pictures(document: &Prepared) -> Vec<(String, &Picture)> {
+    Pictures::new(document, "").stored().collect()
+}
+
 /// 寫出 DOCX。先完整寫出再以硬連結提交，既有目標與來源受到保護。
 ///
 /// # Errors
@@ -75,12 +100,122 @@ pub fn commit_odt(target: &Path, document: &Prepared, cancel: &AtomicBool) -> cr
     })
 }
 
+/// 寫出 Markdown。圖片存到旁邊的 `<檔名>.files`，沒有圖片時不建立這個資料夾。
+///
+/// 圖片先寫，`.md` 最後提交。失敗或取消時只刪除這次建立的檔案。
+///
+/// # Errors
+///
+/// 副檔名不是 `.md`、取消、目標或圖片資料夾已存在、檔案系統不支援、版面無法表示、超過大小上限
+/// 或寫入失敗。
+pub fn commit_markdown(
+    target: &Path,
+    document: &Prepared,
+    cancel: &AtomicBool,
+) -> crate::Result<()> {
+    check_extension(target, "md")?;
+    let mut name = target.file_stem().unwrap_or_default().to_owned();
+    name.push(".files");
+    let folder = target.with_file_name(&name);
+    for path in [target, &folder] {
+        // 無法讀取時留給後面的寫入回報。
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(Error::AlreadyExists(path.into()));
+        }
+    }
+    let mut created = Created::new(folder);
+    let result = commit(target, cancel, |out| {
+        let name = name
+            .to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "檔名含有無法表示的字元"))?;
+        write_markdown(document, out, name, cancel)?;
+        let pictures = markdown_pictures(document);
+        if pictures.is_empty() {
+            return Ok(());
+        }
+        created.store(pictures, cancel)
+    });
+    if let Err(error) = result {
+        return Err(Error::write(
+            created.place.as_deref().unwrap_or(target),
+            error,
+        ));
+    }
+    created.keep();
+    Ok(())
+}
+
+/// 這次建立的圖片。沒有保留時刪除，其他人放入的檔案不受影響。
+struct Created {
+    folder: PathBuf,
+    made: bool,
+    files: Vec<PathBuf>,
+    /// 正在寫入的圖片或資料夾，供回報錯誤。
+    place: Option<PathBuf>,
+}
+
+impl Created {
+    fn new(folder: PathBuf) -> Self {
+        Self {
+            folder,
+            made: false,
+            files: Vec::new(),
+            place: None,
+        }
+    }
+
+    /// 建立資料夾並寫入圖片，兩者都不覆寫。
+    fn store(&mut self, pictures: Vec<(String, &Picture)>, cancel: &AtomicBool) -> io::Result<()> {
+        self.place = Some(self.folder.clone());
+        fs::create_dir(&self.folder)?;
+        self.made = true;
+        for (name, picture) in pictures {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消"));
+            }
+            let path = self.folder.join(name);
+            self.place = Some(path.clone());
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)?;
+            self.files.push(path);
+            file.write_all(&picture.data)?;
+            file.sync_all()?;
+        }
+        self.place = None;
+        Ok(())
+    }
+
+    fn keep(mut self) {
+        self.made = false;
+        self.files.clear();
+    }
+}
+
+impl Drop for Created {
+    fn drop(&mut self) {
+        for file in &self.files {
+            let _ = fs::remove_file(file);
+        }
+        if self.made {
+            // 資料夾內還有其他檔案時會失敗並保留。
+            let _ = fs::remove_dir(&self.folder);
+        }
+    }
+}
+
 fn commit_as(
     target: &Path,
     extension: &str,
     cancel: &AtomicBool,
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> crate::Result<()> {
+    check_extension(target, extension)?;
+    commit(target, cancel, write).map_err(|error| Error::write(target, error))
+}
+
+fn check_extension(target: &Path, extension: &str) -> crate::Result<()> {
     if target
         .extension()
         .and_then(|found| found.to_str())
@@ -90,7 +225,7 @@ fn commit_as(
         let error = io::Error::new(io::ErrorKind::InvalidInput, message);
         return Err(Error::write(target, error));
     }
-    commit(target, cancel, write).map_err(|error| Error::write(target, error))
+    Ok(())
 }
 
 /// 將 `write` 的輸出寫入同目錄暫存檔，完成後才提交。不覆寫既有目標。
@@ -126,7 +261,7 @@ pub fn commit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, PageLayout, Paragraph, Rect, Run};
+    use crate::model::{Block, Figure, PageLayout, Paragraph, PictureFormat, Rect, Run};
 
     fn document(text: &str) -> Prepared {
         let rect = Rect::new(40., 40., 500., 750.);
@@ -153,15 +288,119 @@ mod tests {
         }
     }
 
-    #[test]
-    fn output_is_transactional_on_conflict_bad_xml_and_cancel() {
-        type Commit = fn(&Path, &Prepared, &AtomicBool) -> crate::Result<()>;
+    fn folder() -> PathBuf {
         let base = std::env::temp_dir().join(format!(
             "stardust-sea-pdf-tests-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&base).expect("可建立獨立測試目錄");
+        base
+    }
+
+    fn count(folder: &Path) -> usize {
+        fs::read_dir(folder).expect("可列出目錄").count()
+    }
+
+    fn illustrated() -> Prepared {
+        let mut document = document("內文");
+        for (index, format) in [PictureFormat::Png, PictureFormat::Jpeg]
+            .into_iter()
+            .enumerate()
+        {
+            document.pictures.push(Picture {
+                format,
+                data: vec![1; 9],
+            });
+            document.pages[0].floats.push(Figure {
+                picture: Some(index),
+                ..Figure::default()
+            });
+        }
+        document
+    }
+
+    #[test]
+    fn markdown_keeps_pictures_beside_it_and_never_overwrites() {
+        let base = folder();
+        let cancel = AtomicBool::new(false);
+        let target = base.join("報告 (1).md");
+        let pictures = base.join("報告 (1).files");
+        let page = illustrated();
+        commit_markdown(&target, &page, &cancel).expect("可建立文件");
+        let text = fs::read_to_string(&target).expect("可讀輸出");
+        assert!(
+            text.contains("](報告%20%281%29.files/image-002.jpg)"),
+            "{text}"
+        );
+        assert!(!text.starts_with('\u{feff}') && !text.contains('\r'));
+        assert_eq!(count(&base), 2, "沒有暫存檔");
+        assert_eq!(
+            fs::read(pictures.join("image-001.png")).expect("圖片"),
+            [1; 9]
+        );
+        // 任一個已存在時，兩者都不改動。
+        let conflict = commit_markdown(&target, &page, &cancel).expect_err("不可覆寫");
+        assert!(matches!(conflict, Error::AlreadyExists(path) if path == target));
+        fs::remove_file(&target).expect("移除 Markdown");
+        for page in [page, document("沒有圖片")] {
+            let conflict = commit_markdown(&target, &page, &cancel).expect_err("資料夾已存在");
+            assert!(matches!(conflict, Error::AlreadyExists(path) if path == pictures));
+            assert_eq!([count(&base), count(&pictures)], [1, 2]);
+        }
+        let other = base.join("b.md");
+        commit_markdown(&other, &document("a\0"), &cancel).expect("略過控制字元");
+        assert_eq!(fs::read(&other).expect("可讀輸出"), b"a\n");
+        assert_eq!(count(&base), 2, "沒有圖片時不建立資料夾");
+        let wrong = commit_markdown(&base.join("a.txt"), &document("a"), &cancel);
+        assert!(matches!(wrong, Err(Error::Write { .. })));
+        fs::remove_dir_all(base).expect("移除測例目錄");
+    }
+
+    #[test]
+    fn failed_markdown_removes_only_its_own_files() {
+        let base = folder();
+        let cancel = AtomicBool::new(true);
+        let page = illustrated();
+        let error = commit_markdown(&base.join("a.md"), &page, &cancel).expect_err("已取消");
+        assert!(matches!(error, Error::Cancelled));
+        cancel.store(false, Ordering::Relaxed);
+        let mut broken = illustrated();
+        broken.pictures.pop();
+        let error = commit_markdown(&base.join("a.md"), &broken, &cancel).expect_err("缺少圖片");
+        assert!(matches!(error, Error::Unsupported(_)));
+        assert_eq!(count(&base), 0);
+
+        let begin = || Created::new(base.join("a.files"));
+        // 寫入圖片的途中取消。
+        cancel.store(true, Ordering::Relaxed);
+        let mut created = begin();
+        let result = created.store(markdown_pictures(&page), &cancel);
+        assert_eq!(
+            result.expect_err("已取消").kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(count(&base), 1);
+        drop(created);
+        assert_eq!(count(&base), 0);
+        // 圖片寫完後才失敗，其他人放入的檔案不可刪除。
+        cancel.store(false, Ordering::Relaxed);
+        let mut created = begin();
+        created
+            .store(markdown_pictures(&page), &cancel)
+            .expect("寫入圖片");
+        let foreign = base.join("a.files").join("別人的.txt");
+        fs::write(&foreign, "x").expect("放入檔案");
+        drop(created);
+        assert_eq!(count(&base.join("a.files")), 1);
+        assert!(foreign.is_file());
+        fs::remove_dir_all(base).expect("移除測例目錄");
+    }
+
+    #[test]
+    fn output_is_transactional_on_conflict_bad_xml_and_cancel() {
+        type Commit = fn(&Path, &Prepared, &AtomicBool) -> crate::Result<()>;
+        let base = folder();
         let formats: [(&str, Commit); 2] = [("docx", commit_docx), ("odt", commit_odt)];
         for (extension, commit) in formats {
             let cancel = AtomicBool::new(false);

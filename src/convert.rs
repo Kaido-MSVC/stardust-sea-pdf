@@ -1,4 +1,4 @@
-//! 分析整份文件，產生 DOCX 與 ODT 共用的版面。
+//! 分析整份文件，產生 DOCX、ODT 與 Markdown 共用的版面。
 
 use std::fmt;
 use std::sync::Arc;
@@ -36,7 +36,7 @@ impl Default for Options {
     }
 }
 
-/// 一份文件的版面，可寫成 DOCX 與 ODT。
+/// 一份文件的版面，可寫成 DOCX、ODT 與 Markdown。
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Prepared {

@@ -12,7 +12,7 @@ fn line_height(paragraph: &Paragraph) -> f32 {
 }
 
 /// 區塊的頂端與高度。
-fn extent(block: &Block) -> (f32, f32) {
+pub fn extent(block: &Block) -> (f32, f32) {
     match block {
         // 圖片段落以上下緣記錄位置。
         Block::Paragraph(p) if p.lines == 0 => (p.baselines[0], p.baselines[1] - p.baselines[0]),

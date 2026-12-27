@@ -1,6 +1,7 @@
-//! DOCX 與 ODT 共用的封裝、XML 與版面換算。
+//! 各種格式的寫出器，以及 DOCX 與 ODT 共用的封裝、XML 與版面換算。
 
 pub(crate) mod docx;
+pub(crate) mod markdown;
 pub(crate) mod odt;
 mod package;
 

@@ -22,7 +22,7 @@ pub enum Error {
     PasswordRequired,
     /// 尚不支援此加密方式，例如 AES-256。無法得知是否需要密碼。
     UnsupportedEncryption,
-    /// 檔案的權限設定禁止複製內容，因此不輸出 DOCX 與 ODT。
+    /// 檔案的權限設定禁止複製內容，因此不輸出 DOCX、ODT 與 Markdown。
     CopyingProhibited,
     /// PDF 損壞或不符合規格。
     Damaged(Problem),
@@ -164,7 +164,7 @@ impl fmt::Display for Error {
             Self::PasswordRequired => f.write_str("PDF 需要密碼才能開啟"),
             Self::UnsupportedEncryption => f.write_str("尚不支援此加密方式"),
             Self::CopyingProhibited => {
-                f.write_str("檔案的權限設定禁止複製內容，不能轉成 DOCX 或 ODT")
+                f.write_str("檔案的權限設定禁止複製內容，不能轉成 DOCX、ODT 或 Markdown")
             }
             Self::Damaged(problem) | Self::Unsupported(problem) | Self::LimitExceeded(problem) => {
                 problem.fmt(f)
