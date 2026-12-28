@@ -78,6 +78,7 @@ mod testing;
 mod writer;
 
 pub use error::{Error, Problem, Progress, Result};
+pub use stardust_sea_pdf_engine::{Password, PasswordTooLong};
 
 /// 編譯 README 的範例。
 #[cfg(doctest)]

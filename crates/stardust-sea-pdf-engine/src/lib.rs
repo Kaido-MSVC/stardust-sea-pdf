@@ -17,11 +17,13 @@ mod jbig2;
 mod jpeg;
 mod jpx;
 mod lzw;
+mod password;
 mod render;
 pub mod syntax;
 
 pub use buffers::{Buffer, BufferUsage, MAX_MANAGED_BYTES};
 pub use font::installed::{FontScan, FontSubstitution, InstalledFonts};
+pub use password::{Access, Password, PasswordTooLong};
 
 /// 可接受的輸入檔案上限（512 MiB）。
 pub const MAX_INPUT_BYTES: usize = 512 << 20;
@@ -31,6 +33,8 @@ pub const MAX_INPUT_BYTES: usize = 512 << 20;
 pub enum Error {
     /// 文件需要密碼才能開啟。
     Password,
+    /// 輸入的密碼不正確，不輸入密碼也不能開啟。
+    IncorrectPassword,
     /// 加密方式尚未支援，例如公開金鑰加密。
     Encryption,
     /// 呼叫端要求取消。

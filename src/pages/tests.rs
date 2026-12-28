@@ -84,6 +84,107 @@ fn cancellation_and_missing_folders_write_nothing() {
     assert_eq!(error.to_string(), "輸出資料夾不存在");
 }
 
+/// 輸入正確的密碼即可輸出所有格式。以使用者密碼開啟而設有限制時警告。
+#[test]
+fn passwords_allow_every_format() {
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_bytes!(concat!(
+                "../../crates/stardust-sea-pdf-engine/tests/fixtures/encrypted/",
+                $name,
+                ".pdf"
+            ))
+            .as_slice()
+        };
+    }
+    let folder = Folder::new("password");
+    let cancel = AtomicBool::new(false);
+    let secret = |text: Option<&str>| text.map(|text| crate::Password::new(text).expect("密碼"));
+    let jpg = |pdf: &[u8], stem: &str, password: Option<&str>| {
+        let options = Options {
+            password: secret(password),
+            ..Options::default()
+        };
+        export(pdf, &folder.0, stem.as_ref(), &options, &cancel, |_, _| {})
+            .map(|mut reports| reports.swap_remove(0))
+    };
+    let prepare = |pdf: &[u8], password: Option<&str>| {
+        let options = crate::convert::Options {
+            password: secret(password),
+            ..crate::convert::Options::default()
+        };
+        assert!(
+            !format!("{options:?}")
+                .contains(password.filter(|text| !text.is_empty()).unwrap_or("密碼"))
+        );
+        crate::convert::prepare(pdf, &options, &cancel, |_| {})
+    };
+    let files = |document: &crate::convert::Prepared| {
+        let docx = output::write_docx(document, Vec::new(), &cancel).expect("DOCX");
+        let odt = output::write_odt(document, Vec::new(), &cancel).expect("ODT");
+        let markdown = output::write_markdown(document, Vec::new(), "", &cancel).expect("MD");
+        [docx, odt, markdown]
+    };
+    let original = jpg(TEXT, "original", None).expect("原始檔").result;
+    let original = fs::read(original.expect("頁面").path).expect("JPG");
+    let expected = files(&prepare(TEXT, None).expect("原始檔"));
+
+    let limited = "此檔案設有使用限制，請確認你有權使用其內容";
+    for (index, (pdf, password, warning)) in [
+        (fixture!("locked-rc4-40"), "user", Some(limited)),
+        (fixture!("locked-rc4"), "user", Some(limited)),
+        (fixture!("locked-aes"), "user", Some(limited)),
+        (fixture!("locked-aes-256-r5"), "user", Some(limited)),
+        (fixture!("locked-aes-256"), "user", Some(limited)),
+        (fixture!("locked-aes"), "owner", None),
+        (fixture!("locked-aes-256"), "owner", None),
+        (fixture!("same-aes"), "same", None),
+        (fixture!("text-no-copy-256"), "owner", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let report = jpg(pdf, &format!("p{index}"), Some(password)).expect("JPG");
+        assert!(fs::read(report.result.expect("頁面").path).expect("JPG") == original);
+        let shown: Vec<_> = report.warnings.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, Vec::from_iter(warning));
+        assert!(report.warnings.iter().all(|w| w.cause.is_document_wide()));
+
+        let document = prepare(pdf, Some(password)).expect("版面");
+        let shown: Vec<_> = document.warnings.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, Vec::from_iter(warning));
+        assert!(document.warnings.iter().all(|warning| warning.page == 0));
+        assert!(files(&document) == expected, "內容不受密碼影響");
+    }
+
+    // 錯誤的密碼不能解除沒有密碼的檔案的限制，JPG 照常輸出並警告。
+    let copy = fixture!("text-no-copy-256");
+    assert!(matches!(
+        prepare(copy, Some("wrong")),
+        Err(Error::CopyingProhibited)
+    ));
+    let report = jpg(copy, "wrong", Some("wrong")).expect("JPG");
+    assert_eq!(report.warnings[0].cause, WarningCause::CopyingProhibited);
+    assert!(report.result.is_ok());
+
+    let locked = fixture!("locked-aes-256");
+    assert!(matches!(
+        prepare(locked, None),
+        Err(Error::PasswordRequired)
+    ));
+    assert!(matches!(
+        prepare(locked, Some("")),
+        Err(Error::PasswordRequired)
+    ));
+    let error = prepare(locked, Some("wrong")).expect_err("密碼不符");
+    assert!(matches!(error, Error::IncorrectPassword));
+    assert_eq!(error.to_string(), "密碼不正確，無法開啟 PDF");
+    assert!(matches!(
+        jpg(locked, "x", Some("wrong")),
+        Err(Error::IncorrectPassword)
+    ));
+}
+
 /// 加密檔案的 JPG 與原始檔相同。禁止複製時警告，並拒絕輸出 DOCX 與 ODT。
 #[test]
 fn encrypted_files_follow_their_permissions() {
@@ -230,6 +331,7 @@ fn style(dpi: Dpi, quality: u8) -> Options {
         dpi,
         quality: Quality::new(quality).expect("品質"),
         installed_fonts: None,
+        password: None,
     }
 }
 

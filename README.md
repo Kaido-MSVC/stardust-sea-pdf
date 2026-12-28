@@ -7,14 +7,14 @@ This is an early version for personal use: APIs may change, and content that can
 ## 現況
 
 - 用途：供其他 Rust 專案引用的函式庫，另附命令列程式。
-- 早期版本（0.10.0），介面仍可能變動。沒有發佈到 crates.io。
+- 早期版本（0.11.0），介面仍可能變動。沒有發佈到 crates.io。
 - JPG：可處理多數含文字、向量圖與圖片的 PDF，未支援的項目見下方清單。
 - 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。沒有外觀而畫不出來的欄位會列為警告。
 - DOCX 與 ODT：文字與表格保留為可編輯內容，圖形、漸層與圖表轉成圖片並列為警告。版面只求接近原稿，不保證相同。
 - Markdown：供離線閱讀與編輯，只保留文字、結構、表格與圖片，不保留版面。
 - 只在 Windows 11 x64（MSVC）建置與測試過。
 
-檔案的小瑕疵只影響該處，其餘內容照常輸出，有遺漏時會警告。無法讀取的頁面以空白頁保留位置，所有頁面都無法讀取時才報錯。需要密碼、禁止複製（JPG 以外的格式）與超過資源上限的檔案仍會報錯。
+檔案的小瑕疵只影響該處，其餘內容照常輸出，有遺漏時會警告。無法讀取的頁面以空白頁保留位置，所有頁面都無法讀取時才報錯。密碼不符、禁止複製（JPG 以外的格式）與超過資源上限的檔案仍會報錯。
 
 ## 整合到 Rust 專案
 
@@ -22,7 +22,7 @@ This is an early version for personal use: APIs may change, and content that can
 
 ```toml
 [dependencies]
-stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.10.0" }
+stardust-sea-pdf = { git = "https://github.com/Kaido-MSVC/stardust-sea-pdf", tag = "v0.11.0" }
 ```
 
 倉庫為私人時，本機的 Git 必須已能存取它。若 Cargo 內建的 Git 無法使用你的登入資訊，在專案的 `.cargo/config.toml` 加上：
@@ -122,7 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 目標檔案已存在時報錯，不覆寫。無法讀取的頁面以空白頁保留位置並警告，所有頁面都無法讀取或超過資源上限時才不輸出。
 - 警告的 `page` 為 0 時屬於整份文件，例如檔案結構損壞而重建。
 - `document.picture_pages()` 列出整頁改為圖片的頁碼。
-- `convert::Options` 可設定圖形轉成圖片的解析度（預設 200 DPI），以及是否使用已安裝的字型。
+- `convert::Options` 可設定圖形轉成圖片的解析度（預設 200 DPI），是否使用已安裝的字型，以及開啟加密檔案的密碼。
 - 不寫入檔案時，可用 `output::write_docx`、`output::write_odt` 與 `output::write_markdown` 寫到任何 `Write`。
 
 Markdown 的圖片存到旁邊的「`<檔名>.files`」，例如 `output.files/image-001.png`，搬移檔案時請一起帶走。沒有圖片時不建立資料夾。`.md` 或這個資料夾已存在時報錯，兩者都不改動。自行決定存放位置時，由 `write_markdown` 指定圖片的相對路徑，再以 `output::markdown_pictures` 取得檔名與內容。
@@ -131,7 +131,7 @@ Markdown 的圖片存到旁邊的「`<檔名>.files`」，例如 `output.files/i
 
 處理途中可由其他執行緒把 `cancel` 設為 `true` 來取消，函式會回傳 `Error::Cancelled`。已寫出的頁面會保留。
 
-錯誤的型別是 `stardust_sea_pdf::Error`，可區分取消、需要密碼、尚不支援的加密方式、禁止複製內容、檔案損壞、未支援、超過上限、檔案已存在與寫入失敗：
+錯誤的型別是 `stardust_sea_pdf::Error`，可區分取消、需要密碼、密碼不正確、尚不支援的加密方式、禁止複製內容、檔案損壞、未支援、超過上限、檔案已存在與寫入失敗：
 
 ```rust
 use stardust_sea_pdf::Error;
@@ -139,7 +139,8 @@ use stardust_sea_pdf::Error;
 fn explain(error: &Error) -> String {
     match error {
         Error::Cancelled => "使用者取消".into(),
-        Error::PasswordRequired => "請先移除檔案的密碼".into(),
+        Error::PasswordRequired => "請輸入密碼".into(),
+        Error::IncorrectPassword => "密碼不正確，請重新輸入".into(),
         Error::CopyingProhibited => "檔案禁止複製內容，只能輸出 JPG".into(),
         Error::Unsupported(problem) if problem.try_installed_fonts => {
             format!("{problem}。可改用電腦上的字型重試")
@@ -158,39 +159,74 @@ fn explain(error: &Error) -> String {
 |---|---|---|
 | RC4（40 至 128 位元）、AES-128 或 AES-256（R5、R6），不需密碼 | 輸出 | 輸出 |
 | 同上，但權限設定禁止複製內容 | 輸出並警告 | `Error::CopyingProhibited` |
-| 需要密碼 | `Error::PasswordRequired` | `Error::PasswordRequired` |
+| 需要密碼，已輸入正確的擁有者密碼 | 輸出 | 輸出 |
+| 需要密碼，已輸入正確的使用者密碼 | 輸出，設有限制時警告 | 輸出，設有限制時警告 |
+| 需要密碼，沒有輸入 | `Error::PasswordRequired` | `Error::PasswordRequired` |
+| 需要密碼，輸入的不正確 | `Error::IncorrectPassword` | `Error::IncorrectPassword` |
 | 公開金鑰加密與自訂的安全處理程式 | `Error::UnsupportedEncryption` | `Error::UnsupportedEncryption` |
 | 已加密且交叉引用損壞 | `Error::Damaged` | `Error::Damaged` |
 
 AES-256 檔案的權限會與加密的副本（`Perms`）核對。兩者不一致時採較嚴格的設定，並附上 `WarningCause::PermissionsMismatch` 警告。
 
-不能輸入密碼，也沒有略過權限的選項。直接使用引擎時，請以 `PdfDocument::allows_copying` 判斷能否輸出可編輯的內容。
+輸入密碼：
+
+```rust,no_run
+use std::sync::atomic::AtomicBool;
+use stardust_sea_pdf::{Password, convert::{self, Options}};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let pdf = std::fs::read("input.pdf")?;
+let options = Options {
+    password: Some(Password::new("使用者輸入的密碼")?),
+    ..Options::default()
+};
+let document = convert::prepare(&pdf, &options, &AtomicBool::new(false), |_| {})?;
+# Ok(())
+# }
+```
+
+- 擁有者密碼與使用者密碼都可以。`pages::Options` 也有相同的欄位。
+- 本軟體信任輸入正確密碼的人。以使用者密碼開啟而檔案設有限制時，仍會輸出並警告「此檔案設有使用限制，請確認你有權使用其內容」，請把警告顯示給使用者。
+- 不需密碼就能開啟、但禁止複製的檔案，只有輸入正確的擁有者密碼才能轉成 DOCX、ODT 與 Markdown。沒有略過權限的選項。
+- `Password` 不會在 `Debug`、錯誤或警告中顯示內容。長度上限為 1,024 位元組。
+- 只用於開啟與轉換，不能輸出解密後的 PDF。
+
+直接使用引擎時，以 `PdfDocument::open_with_password` 開啟，並以 `PdfDocument::allows_copying` 判斷能否輸出可編輯的內容。規則與理由見 [ADR-030](docs/adr/ADR-030.md)。
 
 ## 命令列
 
 ```text
-stardust-sea-pdf --inspect <PDF 路徑>
-stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts]
-stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts]
-stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts]
-stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts]
-stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts]
+stardust-sea-pdf --inspect <PDF 路徑> [--password-stdin]
+stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]
+stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]
+stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]
+stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts] [--password-stdin]
+stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts] [--password-stdin]
 ```
 
 - `--inspect` 檢查結構與內容串流，列出版本與頁數。
 - `--convert`、`--odt` 與 `--markdown` 的 `--dpi` 只影響由圖形轉成的圖片，預設 200。
 - `--jpg` 預設 144 DPI、品質 90。
 - `--render-candidate` 輸出 PNG，供驗收比對。
+- `--password-stdin` 由標準輸入讀取一行 UTF-8 文字作為密碼，前後空白會保留。
 - `--system-fonts` 以已安裝的同名字型繪製未嵌入的字型，並列出替代的字型。預設關閉。
 - 每頁的警告會列在結果中，例如沒有畫出的表單欄位。警告不影響結束代碼。
 - 任何一頁未能輸出時，結束代碼不是 0。
+
+在 PowerShell 7 輸入密碼：
+
+```powershell
+Read-Host '密碼' -MaskInput | & $ssp --markdown 輸入.pdf 輸出.md --password-stdin
+```
+
+`$ssp` 是執行檔的路徑。不提供把密碼寫在參數裡的選項，因為參數會留在命令記錄與行程清單。
 
 ## 支援範圍
 
 | 項目 | 支援 | 未支援 |
 |---|---|---|
 | 檔案結構 | 傳統與串流 xref、物件串流、混合與增量更新。交叉引用損壞時由物件重建一次並警告。常見的瑕疵只略過該處，不存在的頁面物件不算頁面 | 所有頁面都損壞的檔案 |
-| 加密 | 不需密碼的 RC4（40 至 128 位元）、AES-128 與 AES-256（R5、R6） | 需要密碼的檔案、公開金鑰加密、自訂的安全處理程式 |
+| 加密 | RC4（40 至 128 位元）、AES-128 與 AES-256（R5、R6），可輸入密碼 | 公開金鑰加密、自訂的安全處理程式 |
 | 字型 | 內嵌的 TrueType、CFF、OpenType、Type 1、Type 3，以及 Identity-H 與 Identity-V。未嵌入的字型可選用已安裝的字型 | 只有 CID 而沒有 Unicode 對照的未嵌入字型、合成粗體與斜體、其他預先定義的 CMap |
 | 色彩空間 | Device 系列、ICCBased（只依通道數）、CalGray、CalRGB、Indexed、Separation、DeviceN、Lab | |
 | 圖片壓縮 | Flate、LZW、JPEG、CCITT G3 與 G4、JBIG2、JPEG 2000、RunLength、ASCII85、ASCIIHex | JPEG 2000 的高通量編碼、第 2 部分延伸與超過 16 位元的樣本，JBIG2 的 12 個 AT 像素範本與色彩延伸（保留空白的位置並警告） |
@@ -215,7 +251,7 @@ Markdown 的內容（CommonMark 加上 GFM 表格）：
 |---|---|---|
 | 文字 | 標題、段落、清單、連結、粗體、斜體、刪除線，底線與上下標使用 HTML 標籤 | 顏色、字級、字型、對齊、縮排 |
 | 表格 | 簡單的表格用 GFM 語法，有合併儲存格、圖片或一格多段時用 HTML | 沒有框線的表格不會變成表格，欄位以全形空白分開 |
-| 圖片 | 存成 PNG 或 JPG，相同圖片只存一份 | 掃描檔只有圖片，沒有文字 |
+| 圖片 | 存成 PNG 或 JPG，相同圖片只存一份。文字之間的圖片以 `<img>` 指定原稿的寬度 | 掃描檔只有圖片，沒有文字 |
 | 版面 | 側欄與固定位置的圖片插在最接近的段落之間 | 頁首、頁尾、頁碼與分頁 |
 
 已知限制：
@@ -230,11 +266,14 @@ Markdown 的內容（CommonMark 加上 GFM 表格）：
 - 頁面長邊超過 2,048 pt 時，JPG 低於 144 DPI。`--render-candidate` 的 PNG 不降低解析度，仍會報錯。
 - 齊右的窄欄字距拉得很開時，該行可能被當成以定位點分開的欄位，段落因此切開。
 - 段落之間沒有間距與縮排，而且上一段的末行接近寫滿時，可能與下一段合併。
+- 手動換行後才接說明的清單項目可能自成一段。
+- 跨頁的儲存格只在能確定文字未完時才合併成一列，否則維持兩列。
+- 密碼不做 SASLprep 正規化。以 Big5 等編碼加密的 RC4 與 AES-128 檔案可能無法以密碼開啟。
 - 側欄依文字的位置判斷，不明確時仍與正文接成單欄。側欄內不建立標題與清單格式。
 - 掃描的 PDF 只會得到圖片，沒有文字辨識。
 - 很多層整頁半透明群組重疊時會很慢。
 
-完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md)、[ADR-026](docs/adr/ADR-026.md)、[ADR-027](docs/adr/ADR-027.md)、[ADR-028](docs/adr/ADR-028.md) 與 [ADR-029](docs/adr/ADR-029.md)。
+完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md)、[ADR-026](docs/adr/ADR-026.md)、[ADR-027](docs/adr/ADR-027.md)、[ADR-028](docs/adr/ADR-028.md)、[ADR-029](docs/adr/ADR-029.md) 與 [ADR-030](docs/adr/ADR-030.md)。
 
 ## 資源上限
 

@@ -12,6 +12,7 @@ use crate::content::{Interpreter, Scene, Warning, WarningCause};
 use crate::filters::Decoded;
 use crate::font::installed::InstalledFonts;
 use crate::font::name;
+use crate::password::{Access, Password};
 use crate::render::numeric::Trace;
 use crate::syntax::number::Decimal;
 use crate::syntax::object::{Dict, Value, field, push, required};
@@ -49,6 +50,7 @@ impl fmt::Display for ReadError {
         }
         let reason = match self.code {
             Error::Password => "PDF 需要密碼才能開啟",
+            Error::IncorrectPassword => "密碼不正確，無法開啟 PDF",
             Error::Encryption => "尚不支援此加密方式",
             Error::Cancelled => "已取消",
             Error::Malformed => "PDF 結構或串流無效",
@@ -190,6 +192,7 @@ impl<'a> PdfDocument<'a> {
     /// 交叉引用損壞時，由檔案內的物件重建一次，並列於 [`Self::warnings`]。加密的檔案不重建。
     ///
     /// 不需密碼的 RC4 與 AES 檔案自動解密，權限見 [`Self::allows_copying`]。
+    /// 需要密碼的檔案請用 [`Self::open_with_password`]。
     ///
     /// # Errors
     ///
@@ -199,15 +202,33 @@ impl<'a> PdfDocument<'a> {
         limits: Limits,
         cancel: &'a AtomicBool,
     ) -> std::result::Result<Self, ReadError> {
+        Self::open_with_password(input, limits, cancel, None)
+    }
+
+    /// 與 [`Self::open`] 相同，並以 `password` 開啟加密的檔案。
+    ///
+    /// 密碼先當擁有者密碼，再當使用者密碼，都不符時再試空密碼。採用的是哪一種見
+    /// [`Self::access`]。沒有加密的檔案不使用密碼。
+    ///
+    /// # Errors
+    ///
+    /// 與 [`Self::open`] 相同。密碼不符，而且空密碼也不能開啟時為
+    /// [`Error::IncorrectPassword`]。
+    pub fn open_with_password(
+        input: &'a [u8],
+        limits: Limits,
+        cancel: &'a AtomicBool,
+        password: Option<&Password>,
+    ) -> std::result::Result<Self, ReadError> {
         // 標頭之前有多餘位元組時，位移可能由標頭或檔案開頭起算。
         let lead = syntax::header(input).map_or(0, |(lead, _)| lead);
-        let first = Self::attempt(input, lead, limits, cancel);
+        let first = Self::attempt(input, lead, limits, cancel, password);
         let mut failed = match first {
             Ok(document) => return Ok(document),
             Err(failed) => failed,
         };
         if lead > 0 && failed.usable.is_none() && failed.error.code == Error::Malformed {
-            match Self::attempt(input, 0, limits, cancel) {
+            match Self::attempt(input, 0, limits, cancel, password) {
                 Ok(document) => return Ok(document),
                 Err(other) if other.usable.is_some() => failed = other,
                 Err(_) => {}
@@ -246,6 +267,7 @@ impl<'a> PdfDocument<'a> {
         base: usize,
         limits: Limits,
         cancel: &'a AtomicBool,
+        password: Option<&Password>,
     ) -> std::result::Result<Self, Failed<'a>> {
         let failed = |error, structure| Failed {
             error: Box::new(error),
@@ -270,7 +292,7 @@ impl<'a> PdfDocument<'a> {
         })?;
         let start = structure.startxref;
         let mut resolver =
-            Resolver::new(&input[base..], start, limits, cancel).map_err(|code| {
+            Resolver::new(&input[base..], start, limits, cancel, password).map_err(|code| {
                 let again = (code == Error::Malformed).then_some(structure);
                 failed(read_error(code, start), again)
             })?;
@@ -329,12 +351,19 @@ impl<'a> PdfDocument<'a> {
         &self.warnings
     }
 
-    /// 權限允許複製文字與圖形。未加密的檔案一律允許。
+    /// 可以輸出可編輯或可擷取的內容。
     ///
-    /// 為 `false` 時，請不要輸出可編輯或可擷取的內容。
+    /// 只有以空密碼開啟，而且權限設定禁止複製時為 `false`。以輸入的密碼開啟時一律為
+    /// `true`，不代表檔案沒有限制，請顯示 [`Self::warnings`]。
     #[must_use]
     pub fn allows_copying(&self) -> bool {
         self.resolver.allows_copying()
+    }
+
+    /// 以擁有者密碼、使用者密碼或空密碼開啟。
+    #[must_use]
+    pub fn access(&self) -> Access {
+        self.resolver.access()
     }
 
     /// 檔案版本與 `startxref` 位移。
@@ -705,6 +734,8 @@ impl<'a> PageTree<'a> {
         let mismatched = mismatched.then(|| Warning::of(WarningCause::PermissionsMismatch));
         let prohibited = !self.resolver.allows_copying();
         let prohibited = prohibited.then(Warning::copying_prohibited);
+        let restricted = self.resolver.is_restricted();
+        let restricted = restricted.then(|| Warning::of(WarningCause::UsageRestricted));
         PdfDocument {
             structure,
             resolver: self.resolver,
@@ -712,7 +743,7 @@ impl<'a> PageTree<'a> {
             shared_contents,
             cached_content_bytes: 0,
             limits: self.limits,
-            warnings: [rebuilt, mismatched, prohibited]
+            warnings: [rebuilt, mismatched, prohibited, restricted]
                 .into_iter()
                 .flatten()
                 .collect(),

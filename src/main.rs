@@ -4,7 +4,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -13,12 +13,15 @@ use std::time::Duration;
 
 use stardust_sea_pdf::jpg::Quality;
 use stardust_sea_pdf::pages::{self, PageReport};
-use stardust_sea_pdf::{Result, convert, output};
+use stardust_sea_pdf::{Password, PasswordTooLong, Result, convert, output};
 use stardust_sea_pdf_engine::candidate::Dpi;
 use stardust_sea_pdf_engine::document::{PdfDocument, ReadError};
 use stardust_sea_pdf_engine::{InstalledFonts, Limits, MAX_INPUT_BYTES};
 
-const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑>\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts]\n      stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts]\n      stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts]（--dpi 為圖形轉成圖片的解析度，預設 200）\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts]（逐頁輸出 JPG，預設 144 DPI、品質 90。--system-fonts 以已安裝的同名字型繪製未嵌入的字型）";
+const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑> [--password-stdin]\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（--dpi 為圖形轉成圖片的解析度，預設 200）\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts] [--password-stdin]（逐頁輸出 JPG，預設 144 DPI、品質 90。--system-fonts 以已安裝的同名字型繪製未嵌入的字型）\n--password-stdin 由標準輸入讀取一行作為密碼";
+
+/// 由標準輸入讀取密碼。參數會留在命令記錄與行程清單，因此不接受直接寫出的密碼。
+const PASSWORD: &str = "--password-stdin";
 
 /// 輸出資料夾之後的參數。
 #[derive(Debug, PartialEq, Eq)]
@@ -26,15 +29,21 @@ struct Options {
     dpi: Option<Dpi>,
     quality: Option<Quality>,
     system_fonts: bool,
+    password: bool,
 }
 
 /// 沒有指定的參數為 `None` 或預設值。重複、缺值或無法辨識時整體為 `None`。
 fn options(rest: &[OsString]) -> Option<Options> {
-    let (mut dpi, mut quality, mut system_fonts) = (None, None, false);
+    let (mut dpi, mut quality) = (None, None);
+    let (mut system_fonts, mut password) = (false, false);
     let mut rest = rest.iter();
     while let Some(name) = rest.next() {
         if name == "--system-fonts" && !system_fonts {
             system_fonts = true;
+            continue;
+        }
+        if name == PASSWORD && !password {
+            password = true;
             continue;
         }
         let value = rest.next()?;
@@ -59,7 +68,30 @@ fn options(rest: &[OsString]) -> Option<Options> {
         dpi,
         quality,
         system_fonts,
+        password,
     })
+}
+
+/// 讀取一行作為密碼，只去掉結尾的換行。
+fn read_password(input: impl BufRead) -> std::result::Result<Password, String> {
+    // 多讀換行與一個位元組，才能分辨剛好到達上限的密碼。
+    let limit = u64::try_from(Password::MAX_BYTES + 3).unwrap_or(u64::MAX);
+    let mut line = Vec::new();
+    input
+        .take(limit)
+        .read_until(b'\n', &mut line)
+        .map_err(|error| format!("無法讀取標準輸入（{:?}）", error.kind()))?;
+    let text = line.strip_suffix(b"\n").unwrap_or(&line);
+    let text = text.strip_suffix(b"\r").unwrap_or(text);
+    if text.is_empty() {
+        return Err("標準輸入沒有密碼".into());
+    }
+    // 截斷可能落在字元中間，因此先檢查長度。
+    if text.len() > Password::MAX_BYTES {
+        return Err(PasswordTooLong.to_string());
+    }
+    let text = std::str::from_utf8(text).map_err(|_| "標準輸入的密碼不是 UTF-8")?;
+    Password::new(text).map_err(|error| error.to_string())
 }
 
 fn milliseconds(time: Duration) -> f64 {
@@ -147,8 +179,12 @@ fn convert(
 }
 
 /// 檢查結構與每頁內容串流能否解讀。
-fn inspect(input: &[u8], cancel: &AtomicBool) -> std::result::Result<(), ReadError> {
-    let mut document = PdfDocument::open(input, Limits::default(), cancel)?;
+fn inspect(
+    input: &[u8],
+    password: Option<&Password>,
+    cancel: &AtomicBool,
+) -> std::result::Result<(), ReadError> {
+    let mut document = PdfDocument::open_with_password(input, Limits::default(), cancel, password)?;
     let count = document.pages().len();
     for index in 0..count {
         document.visit_page_contents(index, |_| {})?;
@@ -166,12 +202,30 @@ fn inspect(input: &[u8], cancel: &AtomicBool) -> std::result::Result<(), ReadErr
     Ok(())
 }
 
+/// 最多讀取上限加一個位元組，超過時由解析器拒絕。
+fn read_pdf(path: &Path) -> io::Result<Vec<u8>> {
+    let read_limit = u64::try_from(MAX_INPUT_BYTES + 1).expect("上限加一可表示為 u64");
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "需要一般檔案"));
+    }
+    let mut input = Vec::new();
+    // 先配置所需的大小，讀取大檔時不必反覆搬移。
+    let size = usize::try_from(metadata.len().min(read_limit)).unwrap_or(0);
+    input.try_reserve_exact(size.saturating_add(1))?;
+    file.take(read_limit).read_to_end(&mut input)?;
+    Ok(input)
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    let (Some(command), Some(path), output) = (args.next(), args.next(), args.next()) else {
+    let (Some(command), Some(path)) = (args.next(), args.next()) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    let inspects = command == "--inspect";
+    let output = if inspects { None } else { args.next() };
     let rest: Vec<_> = args.collect();
     let render = command == "--render-candidate" && output.is_some();
     let export = command == "--jpg" && output.is_some();
@@ -182,7 +236,7 @@ fn main() -> ExitCode {
         _ => None,
     };
     let options = options(&rest);
-    if !((command == "--inspect" && output.is_none())
+    if !((inspects && (rest.is_empty() || rest == [PASSWORD]))
         || ((render || format.is_some()) && options.as_ref().is_some_and(|o| o.quality.is_none()))
         || (export && options.is_some()))
     {
@@ -190,21 +244,23 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let mut input = Vec::new();
-    let read_limit = u64::try_from(MAX_INPUT_BYTES + 1).expect("上限加一可表示為 u64");
-    if let Err(error) = File::open(&path).and_then(|file| {
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "需要一般檔案"));
+    let wanted = options.as_ref().filter(|options| options.password);
+    let password = wanted.map(|_| read_password(io::stdin().lock()));
+    let password = match password.transpose() {
+        Ok(password) => password,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
         }
-        // 先配置所需的大小，讀取大檔時不必反覆搬移。
-        let size = usize::try_from(metadata.len().min(read_limit)).unwrap_or(0);
-        input.try_reserve_exact(size.saturating_add(1))?;
-        file.take(read_limit).read_to_end(&mut input)
-    }) {
-        eprintln!("無法讀取 PDF（{:?}）", error.kind());
-        return ExitCode::FAILURE;
-    }
+    };
+
+    let input = match read_pdf(Path::new(&path)) {
+        Ok(input) => input,
+        Err(error) => {
+            eprintln!("無法讀取 PDF（{:?}）", error.kind());
+            return ExitCode::FAILURE;
+        }
+    };
 
     let cancel = AtomicBool::new(false);
     if let Some(output) = output {
@@ -220,6 +276,7 @@ fn main() -> ExitCode {
                 dpi: options.dpi.unwrap_or_default(),
                 quality: options.quality.unwrap_or_default(),
                 installed_fonts,
+                password,
             };
             let mut out = io::stdout().lock();
             // 沒有人讀取結果時停止處理。
@@ -249,6 +306,7 @@ fn main() -> ExitCode {
                 .dpi
                 .unwrap_or(convert::Options::default().picture_dpi),
             installed_fonts,
+            password,
         };
         return match convert(&input, folder, format, &options, &cancel) {
             Ok(()) => ExitCode::SUCCESS,
@@ -258,7 +316,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    match inspect(&input, &cancel) {
+    match inspect(&input, password.as_ref(), &cancel) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -270,6 +328,37 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passwords_come_from_one_line_of_standard_input() {
+        let read = |bytes: &[u8]| read_password(bytes);
+        for bytes in [&b""[..], b"\n", b"\r\n", b"\nsecret\n"] {
+            assert_eq!(read(bytes).err().as_deref(), Some("標準輸入沒有密碼"));
+        }
+        for ending in ["", "\n", "\r\n", "\nother"] {
+            for length in [1, 9, Password::MAX_BYTES] {
+                assert!(read(format!("{}{ending}", "x".repeat(length)).as_bytes()).is_ok());
+            }
+            let long = format!("{}{ending}", "密".repeat(342));
+            let message = read(long.as_bytes()).expect_err("太長");
+            assert!(message.starts_with("密碼太長"), "{message}");
+        }
+        let message = read(b"secret\xff\n").expect_err("不是 UTF-8");
+        assert!(!message.contains("secret"), "{message}");
+
+        let parse = |rest: &[&str]| {
+            let rest: Vec<_> = rest.iter().map(OsString::from).collect();
+            options(&rest).map(|options| options.password)
+        };
+        assert_eq!(parse(&[]), Some(false));
+        assert_eq!(parse(&[PASSWORD]), Some(true));
+        assert_eq!(
+            parse(&["--dpi", "200", PASSWORD, "--system-fonts"]),
+            Some(true)
+        );
+        assert_eq!(parse(&[PASSWORD, PASSWORD]), None);
+        assert_eq!(parse(&["--password", "secret"]), None);
+    }
 
     #[test]
     fn options_accept_only_listed_values() {

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use stardust_sea_pdf_engine::candidate::{Dpi, Failure, Image, Page};
 use stardust_sea_pdf_engine::content::Warning;
 use stardust_sea_pdf_engine::document::PdfDocument;
-use stardust_sea_pdf_engine::{self as engine, FontSubstitution, InstalledFonts, Limits};
+use stardust_sea_pdf_engine::{self as engine, FontSubstitution, InstalledFonts, Limits, Password};
 
 use crate::error::{Error, Progress, Result};
 use crate::jpg::{self, Quality};
@@ -28,7 +28,7 @@ pub struct PageReport {
     /// 檔案的瑕疵、沒有畫出或可能與預期不同的內容，以及 [`export`] 因頁面太大而降低的解析度。
     ///
     /// 整份文件的警告列在第一頁，以 [`WarningCause::is_document_wide`] 分辨，
-    /// 例如檔案經過重建，或權限設定禁止複製內容。
+    /// 例如檔案經過重建，或檔案設有使用限制。
     ///
     /// [`WarningCause::is_document_wide`]: stardust_sea_pdf_engine::content::WarningCause::is_document_wide
     pub warnings: Vec<Warning>,
@@ -69,6 +69,8 @@ pub struct Options {
     pub quality: Quality,
     /// 未嵌入的字型改用已安裝的字型。預設不使用，遇到未嵌入的字型即回報錯誤。
     pub installed_fonts: Option<Arc<InstalledFonts>>,
+    /// 開啟加密檔案的密碼，擁有者或使用者密碼皆可。沒有加密的檔案不使用。
+    pub password: Option<Password>,
 }
 
 /// 將每頁寫成 `page-0001.png` 等檔案。
@@ -174,7 +176,12 @@ fn each(
         let missing = io::ErrorKind::NotFound.into();
         return Err(Error::write(folder, missing));
     }
-    let mut pdf = PdfDocument::open(bytes, Limits::default(), cancel)?;
+    let mut pdf = PdfDocument::open_with_password(
+        bytes,
+        Limits::default(),
+        cancel,
+        options.password.as_ref(),
+    )?;
     if let Some(fonts) = &options.installed_fonts {
         pdf.use_installed_fonts(Arc::clone(fonts));
     }

@@ -17,6 +17,7 @@ use crate::buffers::{BufferPool, BufferUsage, ManagedVec};
 use crate::content::Layers;
 use crate::filters::Decoded;
 use crate::font::installed::{self, InstalledFonts};
+use crate::password::{Access, Password};
 use crate::{Budget, Error, Limits, Result, filters, jpx};
 
 const MAX_CACHED_STREAM_BYTES: usize = 64 << 20;
@@ -112,6 +113,7 @@ impl<'a> Resolver<'a> {
         start: usize,
         limits: Limits,
         cancel: &'a AtomicBool,
+        password: Option<&Password>,
     ) -> Result<Self> {
         let mut resolver = Self::with(input, limits, cancel, |meter, budget, pool| {
             Xref::read(input, start, meter, budget, pool)
@@ -120,13 +122,27 @@ impl<'a> Resolver<'a> {
             // 此時還沒有金鑰，因此加密字典本身的字串保持原樣。
             let object = resolver.direct_value(&value)?;
             let dict = object.as_deref().unwrap_or(&value).dict()?;
-            let cipher = Cipher::open(dict, &id, |value| resolver.direct_value(value))?;
+            let cipher = Cipher::open(dict, &id, password, |value| resolver.direct_value(value))?;
             resolver.cipher = Some(Rc::new(cipher));
         }
         Ok(resolver)
     }
 
-    /// 權限允許複製內容。未加密的文件一律允許。
+    /// 文件以哪一種密碼開啟。
+    pub(crate) fn access(&self) -> Access {
+        self.cipher
+            .as_ref()
+            .map_or(Access::Unencrypted, |cipher| cipher.access())
+    }
+
+    /// 以使用者密碼開啟，而且檔案設有限制。
+    pub(crate) fn is_restricted(&self) -> bool {
+        self.cipher
+            .as_ref()
+            .is_some_and(|cipher| cipher.access() == Access::User && cipher.is_restricted())
+    }
+
+    /// 可以輸出能複製的內容。未加密的文件一律允許。
     pub(crate) fn allows_copying(&self) -> bool {
         self.cipher
             .as_ref()

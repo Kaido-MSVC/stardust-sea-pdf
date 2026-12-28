@@ -1,4 +1,4 @@
-//! 標準安全處理程式（ISO 32000-2 §7.6），只支援空的密碼。
+//! 標準安全處理程式（ISO 32000-2 §7.6）。密碼的規則見 ADR-030。
 //!
 //! 支援 V1 與 V2 的 RC4（40 至 128 位元）、V4 的 RC4 與 AES-128，以及 V5 的 AES-256。
 
@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use super::object::{Dict, ObjectRef, Value, cancelled, field};
 use crate::buffers::{BufferPool, ManagedVec};
 use crate::crypto::{Aes, Rc4, md5, sha256, sha384, sha512};
+use crate::password::{Access, Password};
 use crate::{Error, Result};
 
 /// 演算法 2 補足密碼的固定字串。
@@ -18,6 +19,10 @@ const PAD: [u8; 32] = [
 ];
 /// 權限第 5 位元：複製或擷取文字與圖形。
 const COPY: u32 = 1 << 4;
+/// 列印、修改、複製與註解。
+const BASIC: u32 = 0b11_1100;
+/// R3 以後的填寫表單、組合頁面與高品質列印。
+const EXTENDED: u32 = 1 << 8 | 1 << 10 | 1 << 11;
 /// 檢查取消旗標的間隔，單位為位元組，是 AES 區塊的倍數。
 const INTERVAL: usize = 1 << 16;
 const BLOCK: usize = 16;
@@ -40,9 +45,13 @@ pub(super) struct Cipher {
     /// 串流以 `Crypt` 濾鏡指名的方式。
     named: HashMap<Vec<u8>, Method>,
     metadata: bool,
+    /// 以擁有者密碼開啟時為全部允許。
     permissions: u32,
     /// `Perms` 與加密字典一致。只有 AES-256 需要核對，其餘的權限參與金鑰推導。
     confirmed: bool,
+    access: Access,
+    /// 這個版本有定義的權限位元。
+    defined: u32,
 }
 
 /// 不顯示金鑰。
@@ -57,12 +66,16 @@ impl std::fmt::Debug for Cipher {
 }
 
 impl Cipher {
-    /// 由加密字典推導金鑰，並以 `U` 驗證空密碼。`id` 是檔案識別碼的第一個字串。
+    /// 由加密字典推導並驗證金鑰。`id` 是檔案識別碼的第一個字串。
+    ///
+    /// 輸入的密碼先當擁有者密碼，再當使用者密碼，都不符時再試空密碼。
     pub(super) fn open(
         dict: &Dict,
         id: &[u8],
+        password: Option<&Password>,
         resolve: impl FnMut(&Value) -> Result<Option<Rc<Value>>>,
     ) -> Result<Self> {
+        let password = password.filter(|password| !password.is_empty());
         let mut reader = Reader(resolve);
         let mut entry = |key: &[u8]| reader.entry(dict, key);
         let handler = entry(b"Filter")?.ok_or(Error::Malformed)?;
@@ -103,57 +116,37 @@ impl Cipher {
             Some(Value::False) => false,
             _ => return Err(Error::Malformed),
         };
+        let defined = if revision == 2 {
+            BASIC
+        } else {
+            BASIC | EXTENDED
+        };
         if version == 5 {
-            let (key, permissions, confirmed) = {
-                let flag = if metadata { b'T' } else { b'F' };
-                open_256(revision, flag, entry)?
-            };
+            let flag = if metadata { b'T' } else { b'F' };
+            let opened = open_256(revision, flag, password, entry)?;
             return Ok(Self {
-                key,
+                key: opened.key,
                 length,
                 strings,
                 streams,
                 named,
                 metadata,
-                permissions,
-                confirmed,
+                permissions: opened.permissions,
+                confirmed: opened.confirmed,
+                access: opened.access,
+                defined,
             });
         }
-        let (owner, user) = (
-            proof::<32>(entry(b"O")?.as_ref())?,
-            proof::<32>(entry(b"U")?.as_ref())?,
-        );
-        let permissions = permissions(entry(b"P")?.ok_or(Error::Malformed)?.int()?)?;
-
-        // 演算法 2。
-        let marker: &[u8] = if revision >= 4 && !metadata {
-            &[0xff; 4]
-        } else {
-            &[]
+        let sealed = Sealed {
+            revision,
+            length,
+            owner: proof(entry(b"O")?.as_ref())?,
+            user: proof(entry(b"U")?.as_ref())?,
+            permissions: permissions(entry(b"P")?.ok_or(Error::Malformed)?.int()?)?,
+            id,
+            metadata,
         };
-        let mut key = md5(&[&PAD, &owner, &permissions.to_le_bytes(), id, marker]);
-        if revision >= 3 {
-            for _ in 0..50 {
-                key = md5(&[&key[..length]]);
-            }
-        }
-        let valid = if revision == 2 {
-            // 演算法 4。
-            let mut check = PAD;
-            Rc4::new(&key[..length]).apply(&mut check);
-            check == user
-        } else {
-            // 演算法 5，只比較前 16 位元組。
-            let mut check = md5(&[&PAD, id]);
-            for turn in 0..20 {
-                let key = key.map(|byte| byte ^ turn);
-                Rc4::new(&key[..length]).apply(&mut check);
-            }
-            check == user[..16]
-        };
-        if !valid {
-            return Err(Error::Password);
-        }
+        let (key, access) = sealed.open(password)?;
         Ok(Self {
             key: widened(key),
             length,
@@ -161,13 +154,29 @@ impl Cipher {
             streams,
             named,
             metadata,
-            permissions,
+            permissions: match access {
+                Access::Owner => u32::MAX,
+                _ => sealed.permissions,
+            },
             confirmed: true,
+            access,
+            defined,
         })
     }
 
+    /// 文件以哪一種密碼開啟。
+    pub(super) fn access(&self) -> Access {
+        self.access
+    }
+
+    /// 信任輸入密碼的人，只有以空密碼開啟時依權限決定。
     pub(super) fn allows_copying(&self) -> bool {
-        self.permissions & COPY != 0
+        self.access != Access::Empty || self.permissions & COPY != 0
+    }
+
+    /// 有任何一項操作不允許。
+    pub(super) fn is_restricted(&self) -> bool {
+        self.permissions & self.defined != self.defined
     }
 
     /// 權限設定沒有互相矛盾。
@@ -299,6 +308,107 @@ impl Cipher {
     }
 }
 
+/// V1、V2 與 V4 的加密字典中，驗證密碼所需的值。
+struct Sealed<'a> {
+    revision: i64,
+    /// 金鑰的位元組數。
+    length: usize,
+    owner: [u8; 32],
+    user: [u8; 32],
+    permissions: u32,
+    id: &'a [u8],
+    metadata: bool,
+}
+
+impl Sealed<'_> {
+    fn open(&self, password: Option<&Password>) -> Result<([u8; 16], Access)> {
+        let encodings = password.into_iter().flat_map(Password::encodings);
+        // 內容等於補足字串的密碼就是空密碼，不能視為輸入了密碼。
+        let typed: Vec<_> = encodings
+            .map(|bytes| padded(&bytes))
+            .filter(|bytes| *bytes != PAD)
+            .collect();
+        for bytes in &typed {
+            if let Some(key) = self.key(&self.recovered(bytes)) {
+                return Ok((key, Access::Owner));
+            }
+        }
+        for bytes in &typed {
+            if let Some(key) = self.key(bytes) {
+                return Ok((key, Access::User));
+            }
+        }
+        let key = self.key(&PAD).ok_or(refused(password))?;
+        Ok((key, Access::Empty))
+    }
+
+    /// 演算法 2，並以演算法 4 或 5 驗證補足後的使用者密碼。
+    fn key(&self, password: &[u8; 32]) -> Option<[u8; 16]> {
+        let marker: &[u8] = if self.revision >= 4 && !self.metadata {
+            &[0xff; 4]
+        } else {
+            &[]
+        };
+        let permissions = self.permissions.to_le_bytes();
+        let mut key = md5(&[password, &self.owner, &permissions, self.id, marker]);
+        if self.revision >= 3 {
+            for _ in 0..50 {
+                key = md5(&[&key[..self.length]]);
+            }
+        }
+        let valid = if self.revision == 2 {
+            let mut check = PAD;
+            Rc4::new(&key[..self.length]).apply(&mut check);
+            check == self.user
+        } else {
+            // 只比較前 16 位元組。
+            let mut check = md5(&[&PAD, self.id]);
+            for turn in 0..20 {
+                self.layer(&key, turn, &mut check);
+            }
+            check == self.user[..16]
+        };
+        valid.then_some(key)
+    }
+
+    /// 演算法 7：以擁有者密碼解開 `O`，得到補足後的使用者密碼。
+    fn recovered(&self, owner: &[u8; 32]) -> [u8; 32] {
+        let mut key = md5(&[owner]);
+        let mut output = self.owner;
+        if self.revision == 2 {
+            Rc4::new(&key[..self.length]).apply(&mut output);
+            return output;
+        }
+        for _ in 0..50 {
+            key = md5(&[&key]);
+        }
+        for turn in (0..20).rev() {
+            self.layer(&key, turn, &mut output);
+        }
+        output
+    }
+
+    /// 以金鑰的各位元組與 `turn` 互斥或之後加密一次。
+    fn layer(&self, key: &[u8; 16], turn: u8, data: &mut [u8]) {
+        let key = key.map(|byte| byte ^ turn);
+        Rc4::new(&key[..self.length]).apply(data);
+    }
+}
+
+/// 取前 32 位元組，不足時以固定字串補足。
+fn padded(password: &[u8]) -> [u8; 32] {
+    let mut output = PAD;
+    let count = password.len().min(output.len());
+    output[..count].copy_from_slice(&password[..count]);
+    output[count..].copy_from_slice(&PAD[..PAD.len() - count]);
+    output
+}
+
+/// 所有密碼都不符時的錯誤。
+fn refused(password: Option<&Password>) -> Error {
+    password.map_or(Error::Password, |_| Error::IncorrectPassword)
+}
+
 /// 後半部補零。
 fn widened(key: [u8; 16]) -> [u8; 32] {
     let mut output = [0; 32];
@@ -320,30 +430,62 @@ fn proof<const N: usize>(value: Option<&Value>) -> Result<[u8; N]> {
     bytes.first_chunk().copied().ok_or(Error::Malformed)
 }
 
-/// 演算法 2.A：以空密碼取得 AES-256 的檔案金鑰、可採用的權限，以及 `Perms` 是否相符。
+/// 開啟 AES-256 文件的結果。
+struct Opened {
+    key: [u8; 32],
+    permissions: u32,
+    confirmed: bool,
+    access: Access,
+}
+
+/// 演算法 2.A：取得 AES-256 的檔案金鑰、可採用的權限，以及 `Perms` 是否相符。
 /// `metadata` 是 `Perms` 內應有的中繼資料旗標。
 fn open_256(
     revision: i64,
     metadata: u8,
+    password: Option<&Password>,
     mut entry: impl FnMut(&[u8]) -> Result<Option<Value>>,
-) -> Result<([u8; 32], u32, bool)> {
+) -> Result<Opened> {
     let owner = proof::<48>(entry(b"O")?.as_ref())?;
     let user = proof::<48>(entry(b"U")?.as_ref())?;
     let stated = permissions(entry(b"P")?.ok_or(Error::Malformed)?.int()?)?;
-    let hash = |salt: &[u8], user: &[u8]| match revision {
-        5 => sha256(&[salt, user]),
-        _ => hardened(salt, user),
+    let hash = |password: &[u8], salt: &[u8], user: &[u8]| match revision {
+        5 => sha256(&[password, salt, user]),
+        _ => hardened(password, salt, user),
     };
     // 前 32 位元組是驗證值，之後是驗證與金鑰用的兩段鹽。擁有者的雜湊另含 `U`。
-    let (sealed, context, name): (_, &[u8], &[u8]) = if hash(&user[32..40], b"") == user[..32] {
-        (user, b"", b"UE")
-    } else if hash(&owner[32..40], &user) == owner[..32] {
+    let is_owner = |password: &&[u8]| hash(password, &owner[32..40], &user) == owner[..32];
+    let is_user = |password: &&[u8]| hash(password, &user[32..40], b"") == user[..32];
+    let typed = || password.into_iter().flat_map(Password::utf8);
+    let empty: &[u8] = b"";
+    let (password, by_owner, access) = if let Some(found) = typed().find(is_owner) {
+        (found, true, Access::Owner)
+    } else if let Some(found) = typed().find(is_user) {
+        (found, false, Access::User)
+    } else if is_user(&empty) {
+        (empty, false, Access::Empty)
+    } else if is_owner(&empty) {
+        (empty, true, Access::Empty)
+    } else {
+        return Err(refused(password));
+    };
+    let (sealed, context, name): (_, &[u8], &[u8]) = if by_owner {
         (owner, &user, b"OE")
     } else {
-        return Err(Error::Password);
+        (user, b"", b"UE")
     };
     let mut key = proof::<32>(entry(name)?.as_ref())?;
-    Aes::aes256(&hash(&sealed[40..], context)).decrypt_cbc(&mut [0; BLOCK], &mut key);
+    Aes::aes256(&hash(password, &sealed[40..], context)).decrypt_cbc(&mut [0; BLOCK], &mut key);
+
+    let opened = |permissions, confirmed| Opened {
+        key,
+        permissions,
+        confirmed,
+        access,
+    };
+    if access == Access::Owner {
+        return Ok(opened(u32::MAX, true));
+    }
 
     // 演算法 13。無法核對時不採信 `P`，否則同時竄改兩者就能取得權限。
     let record = match entry(b"Perms")? {
@@ -352,27 +494,28 @@ fn open_256(
     };
     let record = record.map(|record| Aes::aes256(&key).decrypt_block(record));
     let Some([a, b, c, d, _, _, _, _, flag, b'a', b'd', b'b', ..]) = record else {
-        return Ok((key, 0, false));
+        return Ok(opened(0, false));
     };
     let recorded = u32::from_le_bytes([a, b, c, d]);
     let confirmed = recorded == stated && flag == metadata;
-    Ok((key, stated & recorded, confirmed))
+    Ok(opened(stated & recorded, confirmed))
 }
 
-/// 演算法 2.B：R6 的雜湊，密碼為空。
-fn hardened(salt: &[u8], user: &[u8]) -> [u8; 32] {
+/// 演算法 2.B：R6 的雜湊。
+fn hardened(password: &[u8], salt: &[u8], user: &[u8]) -> [u8; 32] {
     /// 每回合重複輸入的次數。
     const REPEATS: usize = 64;
     let mut state = [0; 64];
     let mut length = 32;
-    state[..length].copy_from_slice(&sha256(&[salt, user]));
-    // 最多 64 × (64 + 48) 位元組。
-    let mut data = Vec::with_capacity(REPEATS * (state.len() + user.len()));
+    state[..length].copy_from_slice(&sha256(&[password, salt, user]));
+    // 密碼的長度有上限，因此最多 64 × (1,024 + 64 + 48) 位元組。
+    let mut data = Vec::with_capacity(REPEATS * (password.len() + state.len() + user.len()));
     let mut round = 0;
     loop {
         round += 1;
         data.clear();
         for _ in 0..REPEATS {
+            data.extend_from_slice(password);
             data.extend_from_slice(&state[..length]);
             data.extend_from_slice(user);
         }
@@ -504,6 +647,8 @@ mod tests {
             metadata: true,
             permissions: u32::MAX,
             confirmed: true,
+            access: Access::Empty,
+            defined: BASIC,
         }
     }
 

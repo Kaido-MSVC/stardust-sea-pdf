@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use stardust_sea_pdf_engine::candidate::Dpi;
 use stardust_sea_pdf_engine::content::{self, Scene};
 use stardust_sea_pdf_engine::document::PdfDocument;
-use stardust_sea_pdf_engine::{self as engine, InstalledFonts, Limits, Request};
+use stardust_sea_pdf_engine::{self as engine, InstalledFonts, Limits, Password, Request};
 
 use crate::error::{Error, Progress, Result};
 use crate::model::{Figure, PageData, PageLayout, Picture, Placement, Rect};
@@ -25,6 +25,8 @@ pub struct Options {
     pub picture_dpi: Dpi,
     /// 圖形內未嵌入的字型，以同名的已安裝字型繪製。預設不使用。
     pub installed_fonts: Option<Arc<InstalledFonts>>,
+    /// 開啟加密檔案的密碼，擁有者或使用者密碼皆可。沒有加密的檔案不使用。
+    pub password: Option<Password>,
 }
 
 impl Default for Options {
@@ -32,6 +34,7 @@ impl Default for Options {
         Self {
             picture_dpi: Dpi::D200,
             installed_fonts: None,
+            password: None,
         }
     }
 }
@@ -75,7 +78,7 @@ pub struct Warning {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WarningCause {
-    /// 檔案的交叉引用損壞，索引由物件重建。屬於整份文件，內容可能有缺漏。
+    /// 整份文件的問題。檔案的交叉引用損壞而由物件重建，或與權限設定有關。
     Rebuilt(content::Warning),
     /// 註解或表單欄位的外觀缺少、過時或無法解譯。
     Appearance(content::Warning),
@@ -129,8 +132,9 @@ impl fmt::Display for Warning {
 ///
 /// # Errors
 ///
-/// 解析失敗、所有頁面都無法讀取、超過資源上限或取消。檔案的權限設定禁止複製內容時為
-/// [`Error::CopyingProhibited`]。
+/// 解析失敗、所有頁面都無法讀取、超過資源上限或取消。需要密碼時為
+/// [`Error::PasswordRequired`]，密碼不符時為 [`Error::IncorrectPassword`]。不需密碼就能開啟，
+/// 但權限設定禁止複製內容時為 [`Error::CopyingProhibited`]。
 pub fn prepare(
     bytes: &[u8],
     options: &Options,
@@ -148,7 +152,12 @@ pub(crate) fn prepare_within(
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Prepared> {
-    let mut pdf = PdfDocument::open(bytes, Limits::default(), cancel)?;
+    let mut pdf = PdfDocument::open_with_password(
+        bytes,
+        Limits::default(),
+        cancel,
+        options.password.as_ref(),
+    )?;
     if !pdf.allows_copying() {
         return Err(Error::CopyingProhibited);
     }

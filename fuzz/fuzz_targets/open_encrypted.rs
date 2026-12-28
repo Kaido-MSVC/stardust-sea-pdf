@@ -4,8 +4,8 @@
 use std::sync::atomic::AtomicBool;
 
 use libfuzzer_sys::fuzz_target;
-use stardust_sea_pdf_engine::Limits;
 use stardust_sea_pdf_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::{Access, Error, Limits, Password};
 
 const ID: &str = "<000102030405060708090a0b0c0d0e0f>";
 const OWNER: &str = "<000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f>";
@@ -106,6 +106,20 @@ fn build(mode: u8, text: &[u8], data: &[u8]) -> Vec<u8> {
     pdf
 }
 
+/// 沒有密碼、測資 `aes-256` 與 `aes-256-r5` 的擁有者密碼，或任意文字。
+fn password(mode: u8, text: &[u8], data: &[u8]) -> Option<Password> {
+    let text = match mode / 28 % 4 {
+        0 => return None,
+        1 => "owner".to_owned(),
+        2 => String::from_utf8_lossy(text).into_owned(),
+        _ => String::from_utf8_lossy(data).into_owned(),
+    };
+    let valid = text.len() <= Password::MAX_BYTES;
+    let password = Password::new(text);
+    assert_eq!(password.is_ok(), valid);
+    password.ok()
+}
+
 fuzz_target!(|data: &[u8]| {
     let [mode, split, rest @ ..] = data else {
         return;
@@ -113,17 +127,21 @@ fuzz_target!(|data: &[u8]| {
     let (text, data) = rest.split_at(rest.len().min(usize::from(*split)));
     let pdf = build(*mode, text, data);
     let cancel = AtomicBool::new(false);
-    let mut doc = match PdfDocument::open(&pdf, limits(), &cancel) {
+    let password = password(*mode, text, data);
+    let opened = PdfDocument::open_with_password(&pdf, limits(), &cancel, password.as_ref());
+    let mut doc = match opened {
         Ok(doc) => doc,
-        // 固定的加密字典必須能以空密碼開啟。
+        // 固定的加密字典必須能以空密碼開啟，輸入錯誤的密碼也一樣。
         Err(error) => {
-            assert!(
-                mode % 7 == 4 || error.code != stardust_sea_pdf_engine::Error::Password,
-                "{error}"
-            );
+            let refused = matches!(error.code, Error::Password | Error::IncorrectPassword);
+            assert!(mode % 7 == 4 || !refused, "{error}");
             return;
         }
     };
+    if mode % 7 > 4 && mode / 28 % 4 == 1 {
+        assert_eq!(doc.access(), Access::Owner);
+        assert_eq!(doc.warnings(), []);
+    }
     let _ = doc.read_scene(0);
     let usage = doc.buffer_usage();
     assert!(

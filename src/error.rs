@@ -18,11 +18,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// 呼叫端要求取消。
     Cancelled,
-    /// PDF 需要密碼才能開啟。不需密碼的加密檔案會直接處理。
+    /// PDF 需要密碼才能開啟，但沒有輸入。不需密碼的加密檔案會直接處理。
     PasswordRequired,
-    /// 尚不支援此加密方式，例如 AES-256。無法得知是否需要密碼。
+    /// 輸入的密碼不正確，不輸入密碼也不能開啟。
+    IncorrectPassword,
+    /// 尚不支援此加密方式，例如公開金鑰加密。無法得知是否需要密碼。
     UnsupportedEncryption,
-    /// 檔案的權限設定禁止複製內容，因此不輸出 DOCX、ODT 與 Markdown。
+    /// 檔案不需密碼即可開啟，但權限設定禁止複製內容，因此不輸出 DOCX、ODT 與 Markdown。
     CopyingProhibited,
     /// PDF 損壞或不符合規格。
     Damaged(Problem),
@@ -88,6 +90,7 @@ impl Error {
         match code {
             engine::Error::Cancelled => Self::Cancelled,
             engine::Error::Password => Self::PasswordRequired,
+            engine::Error::IncorrectPassword => Self::IncorrectPassword,
             engine::Error::Encryption => Self::UnsupportedEncryption,
             engine::Error::Limit | engine::Error::Allocation(_) => Self::LimitExceeded(problem),
             engine::Error::Unsupported | engine::Error::Render => Self::Unsupported(problem),
@@ -162,6 +165,7 @@ impl fmt::Display for Error {
         match self {
             Self::Cancelled => f.write_str("已取消"),
             Self::PasswordRequired => f.write_str("PDF 需要密碼才能開啟"),
+            Self::IncorrectPassword => f.write_str("密碼不正確，無法開啟 PDF"),
             Self::UnsupportedEncryption => f.write_str("尚不支援此加密方式"),
             Self::CopyingProhibited => {
                 f.write_str("檔案的權限設定禁止複製內容，不能轉成 DOCX、ODT 或 Markdown")

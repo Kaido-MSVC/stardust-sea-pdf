@@ -1,4 +1,6 @@
-"""以 qpdf 產生加密測資。用法：python fixtures.py <qpdf 路徑>
+"""以 qpdf 產生加密測資。用法：python fixtures.py <qpdf 路徑> [檔名（不含副檔名）…]
+
+指定檔名時只產生這些檔案，否則全部重新產生。
 
 原始檔 plain.pdf 為合成內容，涵蓋需要解密的字串（連結位址、索引色表）
 與串流（內容、JPEG、樣本、中繼資料）。固定 ID 與 IV，因此除 AES-256 外，重跑得到相同檔案。
@@ -121,7 +123,7 @@ q 80 0 0 4 10 60 cm /J Do Q
 
 
 def main() -> None:
-    qpdf = sys.argv[1]
+    qpdf, *chosen = sys.argv[1:]
     TARGET.mkdir(exist_ok=True)
     source = TARGET / "plain.pdf"
     source.write_bytes(plain())
@@ -130,13 +132,19 @@ def main() -> None:
         ("rc4-104", Sealed(104, 2), False),
         ("rc4-crypt", Sealed(128, 4), True),
     ):
+        if chosen and name not in chosen:
+            continue
         target = TARGET / f"{name}.pdf"
         target.write_bytes(plain(sealed, crypt))
         subprocess.run([qpdf, "--check", str(target)], check=True, stdout=subprocess.DEVNULL)
     text = FIXTURES / "p3-font/vertical.pdf"
 
     def encrypt(name: str, base: Path, bits: int, *options: str, user: str = "", owner: str = "owner", extra: tuple[str, ...] = ()) -> None:
-        command = [qpdf, "--allow-weak-crypto", "--static-id", "--static-aes-iv", *extra, "--encrypt"]
+        if chosen and name not in chosen:
+            return
+        # 中文密碼沒有對應的 PDFDocEncoding，直接採用 UTF-8。
+        mode = "bytes" if name.startswith("chinese") else "auto"
+        command = [qpdf, f"--password-mode={mode}", "--allow-weak-crypto", "--static-id", "--static-aes-iv", *extra, "--encrypt"]
         command += [f"--user-password={user}", f"--owner-password={owner}", f"--bits={bits}", *options, "--"]
         subprocess.run([*command, str(base), str(TARGET / f"{name}.pdf")], check=True)
 
@@ -158,6 +166,23 @@ def main() -> None:
     encrypt("password-aes-256-r5", source, 256, "--force-R5", user="user")
     encrypt("password-rc4", source, 128, "--use-aes=n", user="user")
     encrypt("password-aes", source, 128, "--use-aes=y", user="user")
+    encrypt("password-rc4-40", source, 40, user="user")
+    methods = (
+        ("rc4-40", 40, ()),
+        ("rc4", 128, ("--use-aes=n",)),
+        ("aes", 128, ("--use-aes=y",)),
+        ("aes-256-r5", 256, ("--force-R5",)),
+        ("aes-256", 256, ()),
+    )
+    for name, bits, options in methods:
+        # 使用者密碼超過 32 位元組，RC4 與 AES-128 只採用前面的部分。
+        encrypt(f"chinese-{name}", source, bits, *options, user="這是一個用來測試的使用者密碼", owner="擁有者密碼")
+        encrypt(f"locked-{name}", text, bits, *options, "--extract=n", user="user")
+        encrypt(f"same-{name}", text, bits, *options, "--extract=n", user="same", owner="same")
+    encrypt("latin-aes", source, 128, "--use-aes=y", user="café", owner="propriété")
+    # 180 位元組。qpdf 使用完整內容，不截斷為 127 位元組。
+    for name, bits, options in methods[3:]:
+        encrypt(f"long-{name}", source, bits, *options, user="長密碼" * 20, owner="擁有者" * 20)
     encrypt("text", text, 128, "--use-aes=y")
     encrypt("text-no-copy", text, 128, "--use-aes=y", "--extract=n")
     encrypt("text-no-copy-40", text, 40, "--extract=n")

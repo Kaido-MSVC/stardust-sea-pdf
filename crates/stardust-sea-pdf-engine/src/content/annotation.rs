@@ -151,6 +151,8 @@ pub enum WarningCause {
     ReducedDpi { requested: u16, actual: u16 },
     /// 檔案的權限設定禁止複製內容。屬於整份文件，沒有註解類型與數量。
     CopyingProhibited,
+    /// 以使用者密碼開啟，而檔案設有使用限制。內容照常輸出。屬於整份文件。
+    UsageRestricted,
     /// 檔案的權限設定前後不一致或無法驗證，採用較嚴格的設定。屬於整份文件。
     PermissionsMismatch,
     /// 內容無法解讀，該處已略過。
@@ -190,7 +192,10 @@ impl WarningCause {
     pub fn is_document_wide(self) -> bool {
         matches!(
             self,
-            Self::Rebuilt | Self::CopyingProhibited | Self::PermissionsMismatch
+            Self::Rebuilt
+                | Self::CopyingProhibited
+                | Self::UsageRestricted
+                | Self::PermissionsMismatch
         )
     }
 }
@@ -238,6 +243,9 @@ impl fmt::Display for Warning {
             }
             WarningCause::CopyingProhibited => {
                 return f.write_str("檔案的權限設定禁止複製內容，使用輸出的圖片前請確認已獲授權");
+            }
+            WarningCause::UsageRestricted => {
+                return f.write_str("此檔案設有使用限制，請確認你有權使用其內容");
             }
             WarningCause::PermissionsMismatch => {
                 return f.write_str("檔案的權限設定前後不一致或無法驗證，採用較嚴格的設定");
