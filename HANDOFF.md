@@ -1,12 +1,65 @@
 # 交接紀錄
 
-2026-12-28，版本 0.11.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-28，版本 0.12.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
-- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，支援範圍見 [README](README.md)。
+- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，輸出解密後的 PDF 見 [ADR-031](docs/adr/ADR-031.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.1.0 至 v0.11.0 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.1.0 至 v0.12.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.12.0 的變更
+
+還原圖片遮罩的 Matte，並新增輸出解密後的 PDF。規則見 ADR-019 與 [ADR-031](docs/adr/ADR-031.md)。
+
+| 項目 | 0.11.0 | 0.12.0 |
+|---|---|---|
+| 圖片的軟遮罩含 `Matte` | 遮罩沒有套用，透明處變黑 | 還原顏色並套用遮罩。無法還原時仍套用遮罩並警告 |
+| 加密檔案 | 只能轉換 | 可另存為沒有加密的 PDF |
+
+27 份測試檔都沒有 `Matte`，DOCX、ODT、Markdown 與 JPG 與 0.11.0 逐位元組相同。
+
+### 公開介面的變化
+
+主套件 `stardust-sea-pdf`，都在 `output`：
+
+```rust
+pub fn commit_decrypted(
+    target: &Path, input: &[u8], password: Option<&Password>, cancel: &AtomicBool,
+    on_progress: impl FnMut(Progress),
+) -> crate::Result<Vec<DecryptWarning>>;
+
+pub fn write_decrypted<W: Write>(
+    input: &[u8], out: W, password: Option<&Password>, cancel: &AtomicBool,
+    on_progress: impl FnMut(Progress),
+) -> crate::Result<(W, Vec<DecryptWarning>)>;
+```
+
+- `Error` 新增 `NotEncrypted` 與 `RestrictionsNeedPassword`（`non_exhaustive`）。
+- 新增 `DecryptWarning::{RestrictionsRemoved, SignaturesInvalidated}`（`non_exhaustive`）。
+- `Progress` 在輸出解密檔時計算物件數。
+- 命令列新增 `--decrypt <PDF 路徑> <輸出 PDF 路徑> [--password-stdin]`。
+
+引擎新增 `PdfDocument::check_decryptable`、`PdfDocument::decrypt`、`DecryptError`、`DecryptWarning` 與 `MAX_DECRYPTED_BYTES`。沒有移除或改變既有的函式。
+
+### pdfword 升級時要改的地方
+
+1. 標籤改為 `v0.12.0`。既有的轉換程式不必修改。
+2. 要提供解密功能時，呼叫 `output::commit_decrypted`。收到 `PasswordRequired`、`IncorrectPassword` 或 `RestrictionsNeedPassword` 時詢問密碼後重試。後者在輸入錯誤的密碼時也相同。
+3. 顯示回傳的警告。使用者密碼輸出設有限制的檔案靠它提醒。
+4. 能轉成 DOCX 的檔案不一定能輸出解密檔：以空密碼開啟時，任何一項限制都會拒絕，不只是禁止複製。
+
+### 效能
+
+合成檔，含 40 萬個小物件與合計 400 MiB 的串流，輸入 490 MiB，輸出 498 MiB。峰值工作集約為輸入加上最大的單一串流（100 MiB）。
+
+| 加密方式 | 時間 | 峰值工作集 |
+|---|---|---|
+| AES-256 | 8.9 s | 608 MiB |
+| AES-128 | 7.1 s | 608 MiB |
+| RC4 | 4.0 s | 608 MiB |
+
+工具：`scripts/encryption/compare.py` 逐物件比較兩份 PDF，`measure.py` 產生大型檔案並量測。qpdf 12.4.2 不處理 `EFF`，只加密附件的檔案不能用它比較。
 
 ## 0.11.0 的變更
 
@@ -331,6 +384,7 @@ cargo fmt --all --check
 pwsh -File scripts/fuzz.ps1 -Target convert -Seconds 240
 pwsh -File scripts/fuzz.ps1 -Target jbig2 -Seconds 180
 pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
+pwsh -File scripts/fuzz.ps1 -Target decrypt -Seconds 180
 ```
 
 比較版本速度時，請用程式印出的階段耗時或處理器週期。剛建立的執行檔每次啟動可能多出約 60 ms，與程式碼無關。
@@ -339,6 +393,8 @@ pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
 
 ## 已知限制
 
+- 輸出解密檔時，不保留增量更新的舊版本、trailer 的自訂項目與無法到達的物件。數位簽章會失效。可到達的物件有任何一個無法讀取時整份失敗。
+- 只加密附件的檔案，開啟時仍要求密碼。
 - 重建的檔案可能缺內容。
 - JPEG 2000 不支援高通量編碼（HTJ2K）、第 2 部分延伸與超過 16 位元的樣本，只保留空白的位置。
 - 600 DPI 的 A4 漸進式 JPEG 沒有色度縮減（4:4:4）時，需要的記憶體超過 256 MiB，整份失敗。基線式與 4:2:0 可以轉換。
