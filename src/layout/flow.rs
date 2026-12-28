@@ -295,7 +295,8 @@ fn join_row(last: &mut Row, first: &mut Row, top: f32, open: &[bool]) -> bool {
         }
         a.paragraphs.extend(rest);
     }
-    last.height += first.height;
+    // 列高由文字決定。有最小列高時，Word 會把整列移到下一頁，或在最後一頁留下空白。
+    last.height = 0.;
     true
 }
 
@@ -460,7 +461,7 @@ mod tests {
         assert_eq!(cell.paragraphs.len(), 1);
         assert_eq!(cell.paragraphs[0].text().matches("fills").count(), 30);
         assert!(cell.paragraphs[0].text().ends_with("the next page."));
-        assert!((table.rows[1].height - (28. + 700. + 16.)).abs() < 0.1);
+        assert!(table.rows[1].height.abs() < 0.1, "列高由文字決定");
     }
 
     #[test]
