@@ -45,9 +45,12 @@ pub fn write_decrypted<W: Write>(
 ### pdfword 升級時要改的地方
 
 1. 標籤改為 `v0.12.0`。既有的轉換程式不必修改。
-2. 要提供解密功能時，呼叫 `output::commit_decrypted`。收到 `PasswordRequired`、`IncorrectPassword` 或 `RestrictionsNeedPassword` 時詢問密碼後重試。後者在輸入錯誤的密碼時也相同。
-3. 顯示回傳的警告。使用者密碼輸出設有限制的檔案靠它提醒。
-4. 能轉成 DOCX 的檔案不一定能輸出解密檔：以空密碼開啟時，任何一項限制都會拒絕，不只是禁止複製。
+2. 要提供解密功能時，使用 `output::write_decrypted`，由 pdfword 以自己的暫存檔流程寫入。不要用 `output::commit_decrypted`：它以硬連結提交，而 exFAT 不支援硬連結，輸出到這類磁碟會失敗。
+   - 拒絕、失敗或取消時，暫存檔可能是空的或只有部分內容，須由 pdfword 刪除。函式成功後才能改成正式檔名，而且不可覆寫既有檔案。
+   - `Error::Write` 的路徑是空的，錯誤訊息要顯示的路徑由 pdfword 提供。
+3. 收到 `PasswordRequired`、`IncorrectPassword` 或 `RestrictionsNeedPassword` 時詢問密碼後重試。後者在輸入錯誤的密碼時也相同。
+4. 顯示回傳的警告。使用者密碼輸出設有限制的檔案靠它提醒。
+5. 能轉成 DOCX 的檔案不一定能輸出解密檔：以空密碼開啟時，任何一項限制都會拒絕，不只是禁止複製。
 
 ### 效能
 
