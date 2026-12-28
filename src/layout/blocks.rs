@@ -164,7 +164,6 @@ fn enumerates(text: &str) -> bool {
     let label = &inner[..end];
     let all = |found: fn(char) -> bool| label.chars().all(found);
     match label.chars().count() {
-        0 => false,
         1 => all(|c| c.is_ascii_alphanumeric() || CHINESE_ORDER.contains(c)),
         2..=4 => {
             all(|c| c.is_ascii_digit())
