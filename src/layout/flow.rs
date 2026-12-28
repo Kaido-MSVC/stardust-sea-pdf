@@ -1,7 +1,7 @@
 //! 依 PDF 座標決定區塊的垂直間距，並接續跨頁的段落與表格。
 
 use super::blocks;
-use crate::model::{Align, Block, PageLayout, Paragraph, Table, VMerge};
+use crate::model::{Align, Block, Cell, PageLayout, Paragraph, Row, RunKind, Table, VMerge};
 
 /// 固定行高中基線以上的比例。Word 與 `LibreOffice` 相同。
 const ASCENT: f32 = 0.8;
@@ -125,16 +125,21 @@ pub fn arrange(blocks: &mut [Block], start: f32, flow: Flow) {
 pub fn merge_across_pages(pages: &mut [PageLayout]) {
     let mut target = 0;
     let mut endings: Vec<Option<f32>> = pages.iter().map(ending).collect();
+    let mut tails: Vec<Vec<bool>> = (0..pages.len())
+        .map(|index| tail(&pages[index], pages.get(index + 1)))
+        .collect();
     for i in 1..pages.len() {
         let (before, after) = pages.split_at_mut(i);
         let (previous, next) = (&mut before[target], &mut after[0]);
         // 固定位置的圖片必須留在原本的頁面。
         if next.floats.is_empty()
-            && (join_paragraph(previous, next, endings[target]) || join_table(previous, next))
+            && (join_paragraph(previous, next, endings[target])
+                || join_table(previous, next, &tails[target]))
         {
             next.continues = true;
-            // 整頁都屬於同一段時，由這一頁的結尾決定是否繼續。
+            // 整頁都屬於同一段或同一表格時，由這一頁的結尾決定是否繼續。
             endings[target] = endings[i];
+            tails[target] = std::mem::take(&mut tails[i]);
         }
         if !next.blocks.is_empty() || !next.continues {
             target = i;
@@ -197,14 +202,105 @@ fn join_paragraph(previous: &mut PageLayout, next: &mut PageLayout, slack: Optio
     let Block::Paragraph(first) = next.blocks.remove(0) else {
         return false;
     };
+    append(prev, &first);
+    true
+}
+
+/// 把下一頁開頭的文字接到段落後面。
+fn append(prev: &mut Paragraph, first: &Paragraph) {
     blocks::append_runs(&mut prev.runs, &first.runs);
     prev.align = first.align;
     prev.lines += first.lines;
     prev.reach = first.reach;
+}
+
+/// 頁面最後的表格到達內文區底部時，末列各格的文字是否可能在下一頁繼續。
+/// 沒有任何依據時為空。
+fn tail(page: &PageLayout, next: Option<&PageLayout>) -> Vec<bool> {
+    let (Some(Block::Table(table)), Some(next)) = (page.blocks.last(), next) else {
+        return Vec::new();
+    };
+    let Some(row) = table.rows.last() else {
+        return Vec::new();
+    };
+    let lowest = page.content.y1.max(next.content.y1);
+    let open = |p: &Paragraph| {
+        let bottom = table.bbox.y1 + 2. * line_height(p);
+        p.lines >= 2
+            && bottom >= lowest
+            && p.baselines[1] + 2. * line_height(p) >= table.bbox.y1
+            && p.right - p.origin >= 8. * p.size
+            && p.reach.last_width >= 0.8 * p.reach.widest
+            && !blocks::ends_sentence(&p.runs)
+            && plain(p)
+    };
+    if table.bbox.y1 < level(page, 0.85) {
+        return Vec::new();
+    }
+    let cells = row.cells.iter();
+    cells
+        .map(|cell| cell.paragraphs.last().is_some_and(open))
+        .collect()
+}
+
+/// 靠左或左右對齊的文字，沒有定位點與圖片，而且不只有數字與符號。
+fn plain(p: &Paragraph) -> bool {
+    matches!(p.align, Align::Left | Align::Justify)
+        && p.runs.iter().all(|run| run.kind == RunKind::Text)
+        && p.text().chars().any(char::is_alphabetic)
+}
+
+/// 下一頁首列接續上一頁末列時，接上各格的文字並回傳 `true`。規則見 ADR-030。
+/// `top` 是首列的上緣，`open` 見 [`tail`]。
+fn join_row(last: &mut Row, first: &mut Row, top: f32, open: &[bool]) -> bool {
+    let blank = |cell: &Cell| cell.paragraphs.iter().all(Paragraph::is_blank);
+    let continues = |(a, b): (&Cell, &Cell), open: bool| {
+        let (Some(prev), Some(first)) = (a.paragraphs.last(), b.paragraphs.first()) else {
+            return false;
+        };
+        let text = first.text();
+        let left = first.indent_left + first.indent_first;
+        let word = first.reach.first_word + 0.5 * first.size;
+        open && plain(first)
+            && (prev.size - first.size).abs() < 0.5
+            && (left - prev.indent_left).abs() <= 2.
+            && first.baselines[0] <= top + 2. * line_height(first)
+            && prev.right - prev.reach.last_right < word
+            && blocks::opens_with_text(&text)
+            && !text.starts_with(|c: char| c.is_ascii_uppercase())
+    };
+    let same = last.cells.len() == first.cells.len()
+        && open.len() == last.cells.len()
+        && last.cells.iter().zip(&first.cells).all(|(a, b)| {
+            a.col_span == b.col_span
+                && a.shading == b.shading
+                && a.vmerge == VMerge::None
+                && b.vmerge == VMerge::None
+        });
+    let mut cells = last.cells.iter().zip(&first.cells).zip(open);
+    let joins = same
+        && !first.cells.iter().all(blank)
+        && cells.all(|(pair, &open)| blank(pair.1) || (!blank(pair.0) && continues(pair, open)));
+    if !joins {
+        return false;
+    }
+    for (a, b) in last.cells.iter_mut().zip(&mut first.cells) {
+        a.borders.bottom = b.borders.bottom;
+        if blank(b) {
+            continue;
+        }
+        let mut rest = b.paragraphs.drain(..);
+        if let (Some(prev), Some(first)) = (a.paragraphs.last_mut(), rest.next()) {
+            append(prev, &first);
+        }
+        a.paragraphs.extend(rest);
+    }
+    last.height += first.height;
     true
 }
 
-fn join_table(previous: &mut PageLayout, next: &mut PageLayout) -> bool {
+/// `open` 見 [`tail`]。
+fn join_table(previous: &mut PageLayout, next: &mut PageLayout, open: &[bool]) -> bool {
     let (bottom, top) = (0.75 * previous.height, 0.25 * next.height);
     let (Some(Block::Table(table)), Some(Block::Table(rest))) =
         (previous.blocks.last_mut(), next.blocks.first())
@@ -224,9 +320,17 @@ fn join_table(previous: &mut PageLayout, next: &mut PageLayout) -> bool {
     let Block::Table(mut rest) = next.blocks.remove(0) else {
         return false;
     };
+    let mut top = rest.bbox.y0;
     if same_header(table, &rest) {
         table.header_rows = 1;
-        rest.rows.remove(0);
+        top += rest.rows.remove(0).height;
+    }
+    if table.rows.len() > table.header_rows {
+        if let (Some(last), Some(first)) = (table.rows.last_mut(), rest.rows.first_mut()) {
+            if join_row(last, first, top, open) {
+                rest.rows.remove(0);
+            }
+        }
     }
     table.rows.append(&mut rest.rows);
     true
@@ -237,25 +341,187 @@ fn same_header(table: &Table, rest: &Table) -> bool {
     let (Some(a), Some(b)) = (table.rows.first(), rest.rows.first()) else {
         return false;
     };
-    let words = |cell: &crate::model::Cell| -> String {
-        cell.paragraphs.iter().map(Paragraph::text).collect()
-    };
+    let words = |cell: &Cell| -> String { cell.paragraphs.iter().map(Paragraph::text).collect() };
     table.rows.len() > 1
         && rest.rows.len() > 1
         && a.cells.len() == b.cells.len()
         && a.cells.iter().any(|cell| !words(cell).trim().is_empty())
         && a.cells.iter().zip(&b.cells).all(|(a, b)| {
             a.col_span == b.col_span
-                && a.vmerge == crate::model::VMerge::None
-                && b.vmerge == crate::model::VMerge::None
+                && a.vmerge == VMerge::None
+                && b.vmerge == VMerge::None
                 && words(a) == words(b)
         })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::lines::tests::glyphs_at;
     use super::*;
-    use crate::model::{Cell, Rect, Row};
+    use crate::model::{PageData, Rect, Ruling};
+
+    /// 儲存格的左右框線。中間一欄剛好放得下 [`OPEN`] 的各行。
+    const XS: [f32; 4] = [50., 110., 296., 400.];
+    /// 剛好寫滿中間一欄的兩行，句子未完。
+    const OPEN: &[&str] = &[
+        "the first line of the cell fills it all",
+        "and the second one has no room for more",
+    ];
+
+    type Texts<'a> = [&'a [&'a str]; 3];
+
+    /// 以 `top` 為上緣的表格，每列依行數決定高度，文字由格子頂端排起。
+    fn page(top: f32, rows: &[Texts<'_>]) -> PageData {
+        let mut page = PageData {
+            width: 450.,
+            height: 800.,
+            ..PageData::default()
+        };
+        let mut y = top;
+        page.rulings.push(Ruling::horizontal(y, XS[0], XS[3]));
+        for row in rows {
+            let count = row.iter().map(|cell| cell.len()).max().unwrap_or(0).max(1);
+            for (cell, x) in row.iter().zip(XS) {
+                let mut baseline = y;
+                for line in *cell {
+                    baseline += 12.;
+                    page.glyphs.extend(glyphs_at(line, x + 2., baseline, 10.));
+                }
+            }
+            y += 12. * f32::from(u8::try_from(count).expect("行數")) + 4.;
+            page.rulings.push(Ruling::horizontal(y, XS[0], XS[3]));
+        }
+        for x in XS {
+            page.rulings.push(Ruling::vertical(x, top, y));
+        }
+        page
+    }
+
+    /// 上緣使表格剛好到達內文區底部。
+    fn bottom(rows: &[Texts<'_>]) -> PageData {
+        let end = page(0., rows)
+            .rulings
+            .iter()
+            .map(|r| r.y1)
+            .fold(0., f32::max);
+        page(750. - end, rows)
+    }
+
+    /// 各列的文字，格子以 `|`、段落以 `/` 分開。
+    fn joined(pages: Vec<PageData>) -> Vec<String> {
+        let layouts = super::super::document(pages, 10.);
+        let Block::Table(table) = &layouts[0].blocks[0] else {
+            panic!("表格");
+        };
+        assert!(layouts[1..].iter().all(|page| page.continues));
+        let text = |cell: &Cell| -> String {
+            let paragraphs: Vec<_> = cell.paragraphs.iter().map(Paragraph::text).collect();
+            paragraphs.join("/")
+        };
+        let row = |row: &Row| row.cells.iter().map(text).collect::<Vec<_>>().join("|");
+        table.rows.iter().map(row).collect()
+    }
+
+    const FIRST: Texts<'_> = [&["A-1"], &["opening."], &["100"]];
+
+    #[test]
+    fn a_cell_split_by_the_page_becomes_one_row() {
+        let whole = "the first line of the cell fills it all and the second one has no room \
+                     for more words on the next page.";
+        let rest: Texts<'_> = [&[], &["words on the next page."], &[]];
+        let next: Texts<'_> = [&["A-3"], &["closing."], &["300"]];
+        let first = bottom(&[FIRST, [&["A-2"], OPEN, &["200"]]]);
+        let rows = joined(vec![first.clone(), page(50., &[rest, next])]);
+        let expected = [
+            "A-1|opening.|100".to_owned(),
+            format!("A-2|{whole}|200"),
+            "A-3|closing.|300".to_owned(),
+        ];
+        assert_eq!(rows, expected);
+
+        // 重複的標題列先移除。
+        let title: Texts<'_> = [&["No."], &["Text"], &["Sum"]];
+        let start = bottom(&[title, FIRST, [&["A-2"], OPEN, &["200"]]]);
+        let rows = joined(vec![start, page(50., &[title, rest, next])]);
+        assert_eq!(rows[1..], expected);
+
+        // 一列跨三頁。
+        let lines: Vec<&str> = (0..58).map(|index| OPEN[index % 2]).collect();
+        let middle: Texts<'_> = [&[], &lines, &[]];
+        let layouts = super::super::document(
+            vec![first, page(50., &[middle]), page(50., &[rest, next])],
+            10.,
+        );
+        let Block::Table(table) = &layouts[0].blocks[0] else {
+            panic!("表格");
+        };
+        assert_eq!(table.rows.len(), 3);
+        let cell = &table.rows[1].cells[1];
+        assert_eq!(cell.paragraphs.len(), 1);
+        assert_eq!(cell.paragraphs[0].text().matches("fills").count(), 30);
+        assert!(cell.paragraphs[0].text().ends_with("the next page."));
+        assert!((table.rows[1].height - (28. + 700. + 16.)).abs() < 0.1);
+    }
+
+    #[test]
+    fn records_are_never_merged() {
+        let rest: Texts<'_> = [&[], &["words on the next page."], &[]];
+        let open: Texts<'_> = [&["A-2"], OPEN, &["200"]];
+        let count =
+            |first: PageData, next: &[Texts<'_>]| joined(vec![first, page(50., next)]).len();
+        assert_eq!(count(bottom(&[FIRST, open]), &[rest]), 2, "對照組");
+        // 編號或金額也有值時是另一筆資料。
+        for next in [
+            [&["A-3"][..], &["words on the next page."], &["300"]],
+            [&["A-3"], &["words on the next page."], &[]],
+            [&[], &["words on the next page."], &["300"]],
+        ] {
+            assert_eq!(count(bottom(&[FIRST, open]), &[next]), 3, "{next:?}");
+        }
+        // 句子已結束、末行沒有寫滿、只有一行，或上一頁的同一格沒有內容。
+        let ended = [
+            "the first line of the cell fills it all",
+            "and the second one has room for no more.",
+        ];
+        let short = ["the first line of the cell fills it all", "and ends early"];
+        for text in [&ended[..], &short, &OPEN[..1]] {
+            assert_eq!(
+                count(bottom(&[FIRST, [&["A-2"], text, &["200"]]]), &[rest]),
+                3
+            );
+        }
+        let extra: Texts<'_> = [&["x"], &["words on the next page."], &[]];
+        assert_eq!(count(bottom(&[FIRST, [&[], OPEN, &["200"]]]), &[extra]), 3);
+        // 下一頁是新的項目或句子。
+        for text in [
+            "1. words on the page",
+            "(2) words",
+            "Words on the next page",
+        ] {
+            assert_eq!(
+                count(bottom(&[FIRST, open]), &[[&[], &[text], &[]]]),
+                3,
+                "{text}"
+            );
+        }
+        // 只有數字的欄位，即使寫滿也不接續。
+        let digits = [
+            "1234567890 1234567890 1234567890 123456",
+            "1234567890 1234567890 1234567890 123456",
+        ];
+        let amounts: Texts<'_> = [&[], &["1234567890"], &[]];
+        assert_eq!(
+            count(bottom(&[FIRST, [&["A-2"], &digits, &["200"]]]), &[amounts]),
+            3
+        );
+        // 全部沒有內容。
+        assert_eq!(count(bottom(&[FIRST, open]), &[[&[], &[], &[]], FIRST]), 4);
+        // 表格沒有到達內文區底部，或下一頁的內容更低。
+        assert_eq!(count(page(600., &[FIRST, open]), &[rest]), 3);
+        let long: Vec<&str> = (0..58).map(|_| "words").collect();
+        let next: Texts<'_> = [&[], &long, &[]];
+        assert_eq!(count(page(660., &[FIRST, open]), &[next]), 3);
+    }
 
     /// 儲存格的內容撐高表格時，下一段仍落在原本的高度。
     #[test]

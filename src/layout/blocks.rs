@@ -114,7 +114,7 @@ fn continues_item(item: &[&Line], next: &Line, after: Option<&Line>, right: f32)
     // 標記之後最多一個定位點，其他行沒有。
     let tabs = head.runs.iter().filter(|run| run.is_tab()).count();
     let separate = tabs == 0 || (tabs == 1 && head.text().chars().nth(found.chars) == Some('\t'));
-    if !separate || next.has_tab() || !opens_with_text(next) {
+    if !separate || next.has_tab() || !opens_with_text(&next.text()) {
         return false;
     }
     let size = last.size.max(next.size);
@@ -140,7 +140,7 @@ fn continues_item(item: &[&Line], next: &Line, after: Option<&Line>, right: f32)
     let outdented = after.is_some_and(|after| {
         (0. ..=1.75 * size).contains(&pitch(next, after))
             && after.bbox.x0 < next.bbox.x0 - 0.5 * size
-            && opens_with_text(after)
+            && opens_with_text(&after.text())
     });
     next.bbox.x0 > head.bbox.x0 + ALIGNED
         && offset <= 2. * size
@@ -149,14 +149,13 @@ fn continues_item(item: &[&Line], next: &Line, after: Option<&Line>, right: f32)
 }
 
 /// 行首是文字、左括號或左引號，而且不是標記或編號。
-fn opens_with_text(line: &Line) -> bool {
-    let text = line.text();
+pub(super) fn opens_with_text(text: &str) -> bool {
     text.starts_with(|c: char| c.is_alphanumeric() || "(（[［〔【「『《〈“‘\"'".contains(c))
-        && !enumerates(&text)
+        && !enumerates(text)
 }
 
 /// 以編號開頭，例如 `1.`、`(a)`、`二、` 與 `（三）`。
-pub(super) fn enumerates(text: &str) -> bool {
+fn enumerates(text: &str) -> bool {
     let inner = text.trim_start_matches(['(', '（', '[', '［', '〔', '【']);
     let Some(end) = inner.find(['.', '．', ')', '）', '、', ']', '］', '〕', '】', ':', '：'])
     else {
