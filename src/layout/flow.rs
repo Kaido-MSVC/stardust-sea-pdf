@@ -179,19 +179,13 @@ fn join_paragraph(previous: &mut PageLayout, next: &mut PageLayout, slack: Optio
     else {
         return false;
     };
-    let ends_sentence = prev
-        .runs
-        .iter()
-        .rev()
-        .find_map(|r| r.text.trim_end().chars().last())
-        .is_none_or(|c| "。．.！!？?：:；;」』）)".contains(c));
     let flows = |p: &Paragraph| {
         p.heading.is_none() && p.lines > 0 && matches!(p.align, Align::Left | Align::Justify)
     };
     let continues = flows(prev)
         && flows(first)
         && first.list.is_none()
-        && !ends_sentence
+        && !blocks::ends_sentence(&prev.runs)
         && (prev.size - first.size).abs() < 0.5
         && first.indent_first <= 1.0
         && first.baselines[0] <= opening

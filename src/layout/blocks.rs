@@ -3,6 +3,9 @@
 use super::lines::{Line, is_cjk};
 use crate::model::{Align, ListItem, Marker, Paragraph, Reach, Rect, Run, RunKind};
 
+/// 視為對齊的左緣差距（pt）。
+const ALIGNED: f32 = 2.;
+
 fn is_bullet_start(l: &Line) -> bool {
     let t = l.text();
     let mut cs = t.chars();
@@ -93,8 +96,95 @@ fn hangs(item: &Line, next: &Line) -> bool {
         && marker(item).is_some_and(|found| {
             let follow = if tabs == 1 { '\t' } else { ' ' };
             item.text().chars().nth(found.chars) == Some(follow)
-                && found.text_x.is_some_and(|x| (x - next.bbox.x0).abs() <= 2.)
+                && found
+                    .text_x
+                    .is_some_and(|x| (x - next.bbox.x0).abs() <= ALIGNED)
         })
+}
+
+/// `next` 接續清單項目 `item` 已寫滿的末行。左緣不必對齊項目文字，見 ADR-030。
+/// `after` 是 `next` 的下一行，`right` 是欄位的右緣。
+fn continues_item(item: &[&Line], next: &Line, after: Option<&Line>, right: f32) -> bool {
+    let (Some(head), Some(last)) = (item.first(), item.last()) else {
+        return false;
+    };
+    let Some((found, text_x)) = marker(head).and_then(|found| Some((found, found.text_x?))) else {
+        return false;
+    };
+    // 標記之後最多一個定位點，其他行沒有。
+    let tabs = head.runs.iter().filter(|run| run.is_tab()).count();
+    let separate = tabs == 0 || (tabs == 1 && head.text().chars().nth(found.chars) == Some('\t'));
+    if !separate || next.has_tab() || !opens_with_text(next) {
+        return false;
+    }
+    let size = last.size.max(next.size);
+    let pitch = |a: &Line, b: &Line| b.baseline - a.baseline;
+    let usual = item
+        .windows(2)
+        .map(|pair| pitch(pair[0], pair[1]))
+        .reduce(f32::min)
+        .map_or(1.75 * size, |gap| gap + 0.2 * size);
+    let regular = (0. ..=usual.min(1.75 * size)).contains(&pitch(last, next));
+    let filled = last.bbox.x1 + 0.3 * size + next.first_word > right;
+    if (next.size - last.size).abs() > 0.2 * last.size || !regular || !filled {
+        return false;
+    }
+    if item.len() > 1 {
+        return (next.bbox.x0 - last.bbox.x0).abs() <= ALIGNED;
+    }
+    let offset = next.bbox.x0 - text_x;
+    if offset.abs() <= ALIGNED {
+        return true;
+    }
+    // 沒有對齊時，也可能是清單之後首行縮排的段落。
+    let outdented = after.is_some_and(|after| {
+        (0. ..=1.75 * size).contains(&pitch(next, after))
+            && after.bbox.x0 < next.bbox.x0 - 0.5 * size
+            && opens_with_text(after)
+    });
+    next.bbox.x0 > head.bbox.x0 + ALIGNED
+        && offset <= 2. * size
+        && !ends_sentence(&last.runs)
+        && !outdented
+}
+
+/// 行首是文字、左括號或左引號，而且不是標記或編號。
+fn opens_with_text(line: &Line) -> bool {
+    let text = line.text();
+    text.starts_with(|c: char| c.is_alphanumeric() || "(（[［〔【「『《〈“‘\"'".contains(c))
+        && !enumerates(&text)
+}
+
+/// 以編號開頭，例如 `1.`、`(a)`、`二、` 與 `（三）`。
+pub(super) fn enumerates(text: &str) -> bool {
+    let inner = text.trim_start_matches(['(', '（', '[', '［', '〔', '【']);
+    let Some(end) = inner.find(['.', '．', ')', '）', '、', ']', '］', '〕', '】', ':', '：'])
+    else {
+        return false;
+    };
+    let label = &inner[..end];
+    let all = |found: fn(char) -> bool| label.chars().all(found);
+    match label.chars().count() {
+        0 => false,
+        1 => all(|c| c.is_ascii_alphanumeric() || CHINESE_ORDER.contains(c)),
+        2..=4 => {
+            all(|c| c.is_ascii_digit())
+                || all(|c| CHINESE_ORDER.contains(c))
+                || all(|c| "ivxIVX".contains(c))
+        }
+        _ => false,
+    }
+}
+
+/// 中文編號使用的數字與天干。
+const CHINESE_ORDER: &str = "〇一二三四五六七八九十百壹貳參肆伍陸柒捌玖拾甲乙丙丁戊己庚辛壬癸";
+
+/// 沒有文字，或以句末標點結尾。
+pub(super) fn ends_sentence(runs: &[Run]) -> bool {
+    runs.iter()
+        .rev()
+        .find_map(|r| r.text.trim_end().chars().last())
+        .is_none_or(|c| "。．.！!？?：:；;」』）)".contains(c))
 }
 
 fn push_runs(dst: &mut Vec<Run>, src: &[Run]) {
@@ -225,9 +315,13 @@ pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
     let mut groups: Vec<Vec<&Line>> = Vec::new();
     let mut insets = Vec::new();
     let wraps = wraps(&lines, col);
-    for (l, [wrapped, within]) in lines.iter().zip(wraps) {
+    for (index, (l, [wrapped, within])) in lines.iter().zip(wraps).enumerate() {
+        let continues = groups
+            .last()
+            .is_some_and(|item| continues_item(item, l, lines.get(index + 1), col.x1));
         let new_para = match groups.last().and_then(|g| g.first().zip(g.last())) {
             None => true,
+            Some(_) if continues => false,
             Some((head, p)) => {
                 let hanging = hangs(head, l);
                 let size = p.size.max(l.size);
@@ -679,6 +773,111 @@ mod tests {
             ]
         );
         assert_eq!((found[0].indent_left, found[0].indent_first), (12., -12.));
+    }
+
+    /// 以標記在 50、項目文字在 62 的兩個項目夾住 `rows`，回傳各段的文字。
+    fn between_items(rows: &[(&str, f32)]) -> Vec<String> {
+        let mut placed = vec![
+            ("1.", 50., 100.),
+            ("The committee published its", 62., 100.),
+        ];
+        let mut baseline = 100.;
+        for &(row, x) in rows {
+            baseline += 12.;
+            placed.push((row, x, baseline));
+        }
+        baseline += 12.;
+        placed.extend([("2.", 50., baseline), ("Second item", 62., baseline)]);
+        // 第一行的右緣為 197，放不下超過 5 pt 的詞。
+        let col = Rect::new(50., 90., 202., baseline + 4.);
+        paragraphs(&lines_of(&placed, 10.), col, 10.)
+            .iter()
+            .map(Paragraph::text)
+            .collect()
+    }
+
+    #[test]
+    fn continuations_need_not_align_with_the_item_text() {
+        let joined = "1. The committee published its findings after a year";
+        for x in [58., 62., 66., 80.] {
+            let found = between_items(&[("findings after a year", x)]);
+            assert_eq!(found, [joined, "2. Second item"], "{x}");
+        }
+        // 後續各行與上一行對齊，不必再與項目文字比較。
+        let found = between_items(&[
+            ("findings after a very long", 80.),
+            ("difficult year.", 80.),
+        ]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        // 括號內不是編號時，不是新的標記。
+        for row in ["(draft) findings.", "（草案）內容"] {
+            let found = between_items(&[(row, 62.)]);
+            assert_eq!(found.len(), 2, "{found:?}");
+        }
+        let found = between_items(&[("findings", 62.), ("(draft) work.", 62.)]);
+        assert_eq!(found.len(), 3, "上一行沒有寫滿：{found:?}");
+    }
+
+    #[test]
+    fn lines_with_their_own_meaning_do_not_join_an_item() {
+        for row in [
+            "(1) nested entry here",
+            "（二）下一層的項目",
+            "(a) nested entry here",
+            "1) nested entry here",
+            "a. nested entry here",
+            "- nested entry here",
+            "• nested entry here",
+            "□ option on the form",
+        ] {
+            for x in [66., 80.] {
+                let found = between_items(&[(row, x)]);
+                assert_eq!(found.len(), 3, "{row} {x}：{found:?}");
+            }
+        }
+        // 縮排很多，例如置中的一行。
+        assert_eq!(between_items(&[("findings", 100.)]).len(), 3);
+        let col = Rect::new(50., 90., 202., 126.);
+        let count = |rows: &[(&str, f32, f32)]| {
+            let item = [
+                ("1.", 50., 100.),
+                ("The committee published its", 62., 100.),
+            ];
+            let rows = [&item, rows].concat();
+            paragraphs(&lines_of(&rows, 10.), col, 10.).len()
+        };
+        // 以定位點分欄的列，以及行距變大。
+        assert_eq!(count(&[("findings", 66., 112.), ("value", 150., 112.)]), 2);
+        assert_eq!(count(&[("findings after a year.", 66., 120.)]), 2);
+    }
+
+    /// 清單之後首行縮排的段落，即使最後一項剛好寫滿也不併入。
+    #[test]
+    fn indented_paragraph_after_a_list_stays_apart() {
+        let after = |item: &str, rows: &[(&str, f32, f32)]| {
+            let rows = [&[("1.", 50., 100.), (item, 62., 100.)], rows].concat();
+            let col = Rect::new(50., 90., 202., 128.);
+            paragraphs(&lines_of(&rows, 10.), col, 10.).len()
+        };
+        let next = ("Another paragraph begins", 80., 112.);
+        let margin = ("and returns to the margin.", 50., 124.);
+        assert_eq!(after("The committee published it.", &[next]), 2);
+        assert!(after("The committee published its", &[next, margin]) >= 2);
+        assert_eq!(after("The committee published its", &[next]), 1);
+    }
+
+    /// 手動換行後的說明沒有寫滿的依據，而且模型不能表達換行，因此不併入。
+    #[test]
+    fn explanation_after_a_manual_break_is_not_glued() {
+        let rows = [
+            ("1.", 50., 100.),
+            ("Title", 62., 100.),
+            ("The explanation follows.", 62., 112.),
+            ("2.", 50., 124.),
+            ("Other", 62., 124.),
+        ];
+        let col = Rect::new(50., 90., 202., 130.);
+        assert_eq!(paragraphs(&lines_of(&rows, 10.), col, 10.).len(), 3);
     }
 
     #[test]
