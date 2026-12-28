@@ -103,6 +103,12 @@ impl<'a> Pictures<'a> {
         let path = format!("{}{}", self.folder, file_name(name, picture));
         Ok((name, path))
     }
+
+    /// 自成一段的圖片。
+    fn standing(&self, index: usize) -> io::Result<String> {
+        let (name, path) = self.find(index)?;
+        Ok(format!("![{name}]({path})"))
+    }
 }
 
 fn file_name(name: &str, picture: &Picture) -> String {
@@ -210,8 +216,7 @@ impl<W: Write> Body<'_, W> {
     /// 自成一段的圖片、圖上的文字與側欄。
     fn figure(&mut self, figure: &Figure) -> io::Result<()> {
         if let Some(picture) = figure.picture {
-            let (name, path) = self.pictures.find(picture)?;
-            let text = format!("![{name}]({path})");
+            let text = self.pictures.standing(picture)?;
             self.put(Last::Block, &text)?;
         }
         self.inline(&Inline::labels(&figure.labels)?)?;

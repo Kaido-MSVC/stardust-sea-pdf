@@ -446,7 +446,7 @@ fn other_tables_use_html_with_spans_and_no_blank_lines() {
          <tr><td colspan=\"2\">&lt;甲&gt; &amp; *乙*</td><td>欄</td></tr>\n\
          <tr><td rowspan=\"2\">丙</td><td>1</td><td><strong>一</strong>\
          <a href=\"https://e.com/?a&amp;b\">網</a><br>二\
-         <img src=\"文%20%281%29%25.files/image-001.jpg\" alt=\"image-001\"></td></tr>\n\
+         <img src=\"文%20%281%29%25.files/image-001.jpg\" alt=\"image-001\" width=\"67\"></td></tr>\n\
          <tr><td>2</td><td></td></tr>\n\
          <tr><td rowspan=\"2\">丙</td><td>3</td><td></td></tr>\n\
          <tr><td>4</td><td></td></tr>\n\
@@ -461,6 +461,70 @@ fn other_tables_use_html_with_spans_and_no_blank_lines() {
     assert!(
         text.contains("</thead>\n<tbody>\n<tr><td rowspan")
             && text.ends_with("</tbody>\n</table>\n")
+    );
+}
+
+/// 行內圖片依每次出現的寬度顯示，自成一段的圖片維持 Markdown 語法。
+#[test]
+fn inline_pictures_carry_their_width() {
+    let sized = |width: f32| Run {
+        kind: RunKind::Figure(Box::new(Figure {
+            bbox: Rect::new(50., 0., 50. + width, 9.),
+            ..figure(Some(1), 0.)
+        })),
+        ..Run::default()
+    };
+    let img = |width: &str| {
+        format!(
+            "<img src=\"文%20%281%29%25.files/image-001.jpg\" alt=\"image-001\" width=\"{width}\">"
+        )
+    };
+    let alone = "![image-001](文%20%281%29%25.files/image-001.jpg)";
+    let link = "https://e.com/";
+    for (runs, expected) in [
+        (vec![sized(12.), run("文字")], format!("{}文字", img("16"))),
+        // 同一張圖以不同尺寸出現。72 pt 為 96 像素，極小的圖至少 1 像素。
+        (
+            vec![run("甲"), sized(72.), run("乙"), sized(0.1)],
+            format!("甲{}乙{}", img("96"), img("1")),
+        ),
+        (vec![sized(10.), sized(11.)], img("13") + &img("15")),
+        (
+            vec![bold("甲"), sized(12.), bold("乙")],
+            format!("**甲**{}**乙**", img("16")),
+        ),
+        (
+            vec![linked("甲", link), sized(12.), linked("乙", link)],
+            format!("[甲]({link}){}[乙]({link})", img("16")),
+        ),
+        // 圖片前的符號不會與標籤合成別的語法。
+        (
+            vec![run("a\\"), sized(12.), run("!"), sized(12.), run("[x]")],
+            format!("a\\\\{0}!{0}[x]", img("16")),
+        ),
+        (vec![sized(12.)], alone.to_owned()),
+        (vec![sized(12.), run(" ")], alone.to_owned()),
+    ] {
+        assert_eq!(line(runs), expected);
+    }
+    let mut first = item(0, Marker::Bullet('•'), "一");
+    let Block::Paragraph(p) = &mut first else {
+        panic!("清單");
+    };
+    p.runs.insert(0, sized(12.));
+    let only = Block::Paragraph(Paragraph {
+        runs: vec![sized(12.)],
+        ..p.clone()
+    });
+    let title = heading(2, vec![sized(24.), run("標題")]);
+    assert_eq!(
+        blocks(vec![title, first, only]),
+        format!(
+            "## {}標題\n\n- {}一\n- {}\n",
+            img("32"),
+            img("16"),
+            img("16")
+        )
     );
 }
 

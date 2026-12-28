@@ -67,7 +67,8 @@ impl Style {
 #[derive(Debug, Clone, PartialEq)]
 enum Piece {
     Text(String, Style),
-    Picture(usize),
+    /// 圖片的索引與顯示寬度（像素）。
+    Picture(usize, f32),
 }
 
 /// 文字所在的位置，決定需要跳脫的字元。
@@ -118,9 +119,8 @@ impl Inline {
         let mut out = String::new();
         for piece in &self.0 {
             match piece {
-                Piece::Picture(index) => {
-                    let (name, path) = pictures.find(*index)?;
-                    out.extend(["<img src=\"", &path, "\" alt=\"", name, "\">"]);
+                Piece::Picture(index, width) => {
+                    out.push_str(&image(pictures, *index, *width)?);
                 }
                 Piece::Text(text, style) => {
                     let link = style.link.as_deref().map(|link| {
@@ -147,6 +147,9 @@ impl Inline {
     }
 
     pub(super) fn markdown(&self, place: Place, pictures: &Pictures<'_>) -> io::Result<String> {
+        if let ([Piece::Picture(index, _)], Place::Paragraph) = (self.0.as_slice(), place) {
+            return pictures.standing(*index);
+        }
         let line = Line::new(&self.0, place);
         let mut out = String::new();
         let mut open: Option<&Arc<str>> = None;
@@ -159,9 +162,8 @@ impl Inline {
                 }
                 open = current;
             }
-            if let Some(picture) = span.picture {
-                let (name, path) = pictures.find(picture)?;
-                out.extend(["![", name, "](", &path, ")"]);
+            if let Some((picture, width)) = span.picture {
+                out.push_str(&image(pictures, picture, width)?);
             } else {
                 line.span(&mut out, index);
             }
@@ -169,6 +171,19 @@ impl Inline {
         close(&mut out, open);
         Ok(out)
     }
+}
+
+/// 文字之間的圖片。Markdown 的語法不能指定寬度，因此使用標籤。
+fn image(pictures: &Pictures<'_>, index: usize, width: f32) -> io::Result<String> {
+    let (name, path) = pictures.find(index)?;
+    Ok(format!(
+        "<img src=\"{path}\" alt=\"{name}\" width=\"{width:.0}\">"
+    ))
+}
+
+/// 圖片在頁面上的寬度，以每吋 96 像素換算。
+fn pixels(figure: &Figure) -> f32 {
+    (figure.bbox.width() * 96. / 72.).round().clamp(1., 1e6)
 }
 
 fn close(out: &mut String, link: Option<&Arc<str>>) {
@@ -242,7 +257,8 @@ fn collect(pieces: &mut Vec<Piece>, runs: &[Run], weight: Weight) -> io::Result<
 
 /// 行內圖片與圖上的文字。
 fn figure(pieces: &mut Vec<Piece>, figure: &Figure, weight: Weight) -> io::Result<()> {
-    pieces.extend(figure.picture.map(Piece::Picture));
+    let picture = |index| Piece::Picture(index, pixels(figure));
+    pieces.extend(figure.picture.map(picture));
     for label in &figure.labels {
         push(pieces, " ", Style::default());
         collect(pieces, &label.runs, weight)?;
@@ -267,7 +283,7 @@ fn after_marker(pieces: &[Piece]) -> bool {
     for piece in pieces {
         match piece {
             Piece::Text(part, _) => text.push_str(part),
-            Piece::Picture(_) => return false,
+            Piece::Picture(..) => return false,
         }
     }
     let text = text.trim();
@@ -358,7 +374,7 @@ fn tidy(pieces: Vec<Piece>) -> Vec<Piece> {
 fn link(piece: &Piece) -> Option<Arc<str>> {
     match piece {
         Piece::Text(_, style) => style.link.clone(),
-        Piece::Picture(_) => None,
+        Piece::Picture(..) => None,
     }
 }
 
@@ -384,7 +400,7 @@ fn unlink_edges(pieces: &mut Vec<Piece>) {
     for piece in old {
         match piece {
             Piece::Text(text, style) => push(pieces, &text, style),
-            picture @ Piece::Picture(_) => pieces.push(picture),
+            picture @ Piece::Picture(..) => pieces.push(picture),
         }
     }
 }
@@ -417,7 +433,8 @@ fn loose(piece: &Piece) -> bool {
 struct Span {
     range: Range<usize>,
     style: Style,
-    picture: Option<usize>,
+    /// 見 [`Piece::Picture`]。
+    picture: Option<(usize, f32)>,
 }
 
 /// 一段文字，以及各字元是否需要跳脫。
@@ -440,9 +457,9 @@ impl Line {
                     chars.extend(text.chars());
                     (style.clone(), None)
                 }
-                Piece::Picture(index) => {
+                Piece::Picture(index, width) => {
                     chars.push('\u{fffc}');
-                    (Style::default(), Some(*index))
+                    (Style::default(), Some((*index, *width)))
                 }
             };
             spans.push(Span {
