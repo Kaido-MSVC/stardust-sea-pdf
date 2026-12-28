@@ -488,7 +488,10 @@ fn inline_pictures_carry_their_width() {
             vec![run("甲"), sized(72.), run("乙"), sized(0.1)],
             format!("甲{}乙{}", img("96"), img("1")),
         ),
-        (vec![sized(10.), sized(11.)], img("13") + &img("15")),
+        (
+            vec![sized(10.), sized(11.)],
+            [img("13"), img("15")].concat(),
+        ),
         (
             vec![bold("甲"), sized(12.), bold("乙")],
             format!("**甲**{}**乙**", img("16")),
