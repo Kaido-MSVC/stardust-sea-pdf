@@ -1336,7 +1336,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         graphics: &Graphics,
         source: Source,
     ) -> Result<()> {
-        use crate::image::MAX_PAGE_PIXELS;
+        use crate::image::{MAX_PAGE_PIXELS, Masking};
         let remaining = MAX_PAGE_PIXELS
             .checked_sub(self.image_pixels)
             .ok_or(Error::Limit)?;
@@ -1357,12 +1357,14 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             let loaded =
                 crate::image::load(self.resolver, object, resources, graphics.fill, remaining);
             let asset = match loaded {
-                Ok((asset, masked)) => {
-                    if !masked {
-                        self.lose(
-                            WarningCause::ApproximatedContent,
-                            Some("無法解讀的圖片遮罩".to_owned()),
-                        )?;
+                Ok((asset, masking)) => {
+                    let feature = match masking {
+                        Masking::Complete => None,
+                        Masking::Missing => Some("無法解讀的圖片遮罩"),
+                        Masking::Preblended => Some("圖片遮罩的 Matte"),
+                    };
+                    if let Some(feature) = feature {
+                        self.lose(WarningCause::ApproximatedContent, Some(feature.to_owned()))?;
                     }
                     Rc::new(asset)
                 }

@@ -42,6 +42,7 @@ pub struct ImageAsset {
     pub(crate) stencil: bool,
     /// 見 [`Self::is_lossy`]。
     lossy: bool,
+    samples: Samples,
     /// 輸入檔案中可直接取用的 JPEG 位置。
     encoded: Option<Range<usize>>,
     /// 解密後的 JPEG。與 `encoded` 至多提供一項。
@@ -72,6 +73,7 @@ impl ImageAsset {
             opaque: false,
             stencil: false,
             lossy: false,
+            samples: Samples::Native,
             encoded: None,
             decrypted: None,
             rgba,
@@ -156,6 +158,67 @@ enum Kind {
     Color,
     Stencil,
     SoftMask,
+}
+
+/// 解碼後的格位與來源的關係。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Samples {
+    Native,
+    /// 解碼時縮小，格數少於來源。
+    Reduced,
+    /// 格數相同，並已還原預先混入的 `Matte`。
+    Restored,
+}
+
+/// 樣本的用途與換算方式。
+#[derive(Clone, Copy)]
+struct Usage<'m> {
+    kind: Kind,
+    /// 模板的顏色。
+    paint: [f64; 3],
+    /// 圖片的顏色已預先混入 `Matte`，以這份遮罩還原。
+    preblended: Option<&'m Opacity>,
+}
+
+impl Usage<'_> {
+    fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            paint: [0.; 3],
+            preblended: None,
+        }
+    }
+}
+
+/// `SMask` 或 `Mask` 指定的不透明度。
+struct Opacity {
+    size: [usize; 2],
+    levels: ManagedVec<u8>,
+    interpolation: Interpolation,
+    /// 遮罩解碼時縮小，不能與圖片逐格對應。
+    reduced: bool,
+    /// 有 `Matte`。內容無效時是空的。
+    matte: Option<Vec<f64>>,
+}
+
+/// 遮罩的套用結果。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Masking {
+    /// 沒有遮罩，或已完整套用。
+    Complete,
+    /// 遮罩或色鍵不存在或損壞，沒有套用。
+    Missing,
+    /// 遮罩已套用，但不能還原預先混入的 `Matte`。
+    Preblended,
+}
+
+/// 還原預先混入 `matte` 的分量（ISO 32000-2 的軟遮罩圖片），限制在分量的範圍內。
+fn restore(value: f64, matte: f64, alpha: u8, [low, high]: [f64; 2]) -> f64 {
+    // 完全透明時沒有原本的顏色可還原，也不會畫出。
+    if matches!(alpha, 0 | 255) {
+        return value;
+    }
+    (matte + (value - matte) * 255. / f64::from(alpha)).clamp(low, high)
 }
 
 /// 8 位元、預設 `Decode` 的一列。結果與逐樣本的浮點換算相同。
@@ -405,6 +468,7 @@ impl ImageSpec {
         resolver: &mut Resolver<'_>,
         bytes: &[u8],
         boundary: crate::jpeg::Boundary,
+        mut usage: Usage<'_>,
         available: usize,
     ) -> Result<(ImageAsset, crate::jpeg::Pixels)> {
         let mut pixels = crate::jpeg::decode(
@@ -422,9 +486,16 @@ impl ImageSpec {
         if pixels.shape != self.target()? {
             return Err(Error::Malformed);
         }
+        let reduced = pixels.shape != [self.width, self.height];
+        if reduced {
+            usage.preblended = None;
+        }
         [self.width, self.height] = pixels.shape;
         let data = std::mem::replace(&mut pixels.data, ManagedVec::new(&resolver.pool()));
-        let asset = self.unpack(&data, resolver, Kind::Color, [0.; 3])?;
+        let mut asset = self.unpack(&data, resolver, usage)?;
+        if reduced {
+            asset.samples = Samples::Reduced;
+        }
         Ok((asset, pixels))
     }
 
@@ -432,8 +503,7 @@ impl ImageSpec {
         self,
         resolver: &mut Resolver<'a>,
         object: &Object<'a>,
-        kind: Kind,
-        paint: [f64; 3],
+        usage: Usage<'_>,
         available: usize,
     ) -> Result<ImageAsset> {
         if self.encoding == Encoding::Jpeg {
@@ -448,8 +518,9 @@ impl ImageSpec {
             if spec.target_pixels()? > available {
                 return Err(Error::Limit);
             }
+            let boundary = crate::jpeg::Boundary::Exact;
             let (mut asset, pixels) =
-                spec.unpack_jpeg(resolver, &data, crate::jpeg::Boundary::Exact, available)?;
+                spec.unpack_jpeg(resolver, &data, boundary, usage, available)?;
             if pixels.is_partial {
                 resolver.note_partial();
                 return Ok(asset);
@@ -470,20 +541,27 @@ impl ImageSpec {
             return Err(Error::Limit);
         }
         let raw = resolver.decode_samples(object, self.stride() * self.height, self.height)?;
-        self.unpack(&raw, resolver, kind, paint)
+        self.unpack(&raw, resolver, usage)
     }
 
     fn stride(&self) -> usize {
         (self.width * self.color.count() * self.bpc).div_ceil(8)
     }
 
-    fn unpack(
-        &self,
-        raw: &[u8],
-        resolver: &Resolver<'_>,
-        kind: Kind,
-        paint: [f64; 3],
-    ) -> Result<ImageAsset> {
+    /// 可以在這個色彩空間還原的 `Matte` 與對應的遮罩。
+    fn preblended<'m>(&self, usage: &Usage<'m>) -> Option<(&'m [f64], &'m Opacity)> {
+        let opacity = usage.preblended?;
+        let matte = opacity.matte.as_deref()?;
+        // 索引色的樣本不是色彩分量。
+        let suits = matte.len() == self.color.count()
+            && !matches!(self.color, ColorSpace::Indexed { .. })
+            && opacity.size == [self.width, self.height]
+            && !opacity.reduced;
+        suits.then_some((matte, opacity))
+    }
+
+    fn unpack(&self, raw: &[u8], resolver: &Resolver<'_>, usage: Usage<'_>) -> Result<ImageAsset> {
+        let kind = usage.kind;
         let stride = self.stride();
         let whole = stride.checked_mul(self.height).ok_or(Error::Limit)?;
         // 資料較短的圖片只有前面幾列。
@@ -492,6 +570,7 @@ impl ImageSpec {
         }
         let d = reduction([self.width, self.height])?;
         let [width, height] = self.target()?;
+        let preblended = self.preblended(&usage).filter(|_| d == 1);
         let count = width * height * 4;
         let mut rgba = ManagedVec::new(&resolver.pool());
         rgba.resize(count, 0)?;
@@ -506,6 +585,7 @@ impl ImageSpec {
                     && self.max == 255
                     && self.unit_decode
                     && self.mask_key.is_none()
+                    && preblended.is_none()
                     && !matches!(kind, Kind::Stencil) =>
             {
                 Some(*space)
@@ -519,18 +599,22 @@ impl ImageSpec {
             }
         }
         let mut last = None;
-        let mut convert = |source: &[u8], target: &mut [u8]| {
+        let mut convert = |source: &[u8], target: &mut [u8], row: usize| {
             resolver.check_cancel()?;
             if let Some(space) = plain {
                 copy_row(space, source, target);
                 return Ok(());
             }
-            self.convert_row(source, target, (kind, paint), &mut last)
+            let behind = preblended.map(|(matte, opacity)| {
+                let start = row * width;
+                (matte, &opacity.levels[start..start + width])
+            });
+            self.convert_row(source, target, &usage, behind, &mut last)
         };
         let targets = rgba.chunks_exact_mut(width * 4);
         if d == 1 {
-            for (source, target) in raw.chunks_exact(stride).zip(targets) {
-                convert(source, target)?;
+            for (row, (source, target)) in raw.chunks_exact(stride).zip(targets).enumerate() {
+                convert(source, target, row)?;
             }
         } else {
             let mut line = ManagedVec::new(&resolver.pool());
@@ -542,7 +626,7 @@ impl ImageSpec {
                 let sources = sources.chunks_exact(stride);
                 let rows = sources.len();
                 for source in sources {
-                    convert(source, &mut line)?;
+                    convert(source, &mut line, 0)?;
                     for (sum, pixels) in sums.iter_mut().zip(line.chunks(d * 4)) {
                         gather(sum, pixels);
                     }
@@ -565,19 +649,26 @@ impl ImageSpec {
             stencil: matches!(kind, Kind::Stencil),
             external: None,
             lossy: false,
+            samples: match preblended {
+                Some(_) => Samples::Restored,
+                None if d > 1 => Samples::Reduced,
+                None => Samples::Native,
+            },
             encoded: None,
             decrypted: None,
             rgba,
         })
     }
 
-    /// 把一列樣本換算成 RGBA。`last` 是上一個換算過的樣本。
+    /// 把一列樣本換算成 RGBA。`behind` 是預先混入的 `Matte` 與這一列的不透明度，`last` 是
+    /// 上一個換算過的樣本與不透明度。
     fn convert_row(
         &self,
         source: &[u8],
         target: &mut [u8],
-        (kind, paint): (Kind, [f64; 3]),
-        last: &mut Option<([u16; 4], [u8; 3])>,
+        usage: &Usage<'_>,
+        behind: Option<(&[f64], &[u8])>,
+        last: &mut Option<([u16; 4], u8, [u8; 3])>,
     ) -> Result<()> {
         let channels = self.color.count();
         for (column, pixel) in target.chunks_exact_mut(4).enumerate() {
@@ -590,23 +681,28 @@ impl ImageSpec {
                     u16::from(source[offset / 8] >> (8 - self.bpc - offset % 8)) & self.max
                 };
             }
+            let cover = behind.map_or(255, |(_, levels)| levels[column]);
             let decoded = std::array::from_fn::<_, 4, _>(|i| {
                 let ratio = f64::from(sample[i]) / f64::from(self.max);
                 let [low, high] = self.decode[i];
-                low * (1. - ratio) + high * ratio
+                let value = low * (1. - ratio) + high * ratio;
+                match behind.and_then(|(matte, _)| matte.get(i)) {
+                    Some(&matte) => restore(value, matte, cover, self.color.sample_range(i)),
+                    None => value,
+                }
             });
             let clear = self.mask_key.is_some_and(|key| {
                 (0..channels).all(|i| (key[i][0]..=key[i][1]).contains(&sample[i]))
             });
-            let (rgb, alpha) = if matches!(kind, Kind::Stencil) {
-                (paint.map(byte), byte(1. - decoded[0]))
+            let (rgb, alpha) = if matches!(usage.kind, Kind::Stencil) {
+                (usage.paint.map(byte), byte(1. - decoded[0]))
             } else {
                 // 相鄰像素多半相同，且分色函式的換算較慢。
                 let rgb = match *last {
-                    Some((before, rgb)) if before == sample => rgb,
+                    Some((before, over, rgb)) if (before, over) == (sample, cover) => rgb,
                     _ => self.color.rgb(&decoded[..channels])?.map(byte),
                 };
-                *last = Some((sample, rgb));
+                *last = Some((sample, cover, rgb));
                 (rgb, if clear { 0 } else { 255 })
             };
             let [red, green, blue] = if alpha == 0 { [0; 3] } else { rgb };
@@ -724,12 +820,18 @@ pub(crate) fn load_inline(
     }
     if spec.encoding == Encoding::Jpeg {
         let boundary = crate::jpeg::Boundary::Inline;
-        let (asset, pixels) = spec.unpack_jpeg(resolver, bytes, boundary, remaining_pixels)?;
+        let usage = Usage::new(Kind::Color);
+        let (asset, pixels) =
+            spec.unpack_jpeg(resolver, bytes, boundary, usage, remaining_pixels)?;
         return Ok((asset, pixels.consumed));
     }
     let expected = spec.stride().checked_mul(spec.height).ok_or(Error::Limit)?;
     let (raw, consumed) = resolver.decode_inline_image(dict, bytes, expected, spec.height)?;
-    Ok((spec.unpack(&raw, resolver, kind, paint)?, consumed))
+    let usage = Usage {
+        paint,
+        ..Usage::new(kind)
+    };
+    Ok((spec.unpack(&raw, resolver, usage)?, consumed))
 }
 
 #[derive(Debug, Hash, PartialEq, Eq)]
@@ -764,14 +866,14 @@ impl CacheKey {
     }
 }
 
-/// 載入圖片。第二項為假時，遮罩不存在或損壞，沒有套用。
+/// 載入圖片，並套用 `SMask` 或 `Mask` 指定的圖片。
 pub(crate) fn load<'a>(
     resolver: &mut Resolver<'a>,
     object: &Object<'a>,
     resources: &Dict,
     paint: [f64; 3],
     remaining_pixels: usize,
-) -> Result<(ImageAsset, bool)> {
+) -> Result<(ImageAsset, Masking)> {
     let dict = object.value.dict()?;
     let image_mask = stencil(resolver, dict)?;
     let kind = if image_mask {
@@ -779,15 +881,53 @@ pub(crate) fn load<'a>(
     } else {
         Kind::Color
     };
-    let (mut asset, broken_key) =
-        load_plain(resolver, object, resources, (kind, paint), remaining_pixels)?;
-    let remaining = remaining_pixels
+    // 還原 `Matte` 需要遮罩，因此先於圖片解碼。
+    let early = if matches!(kind, Kind::Color) && tolerate(has_matte(resolver, dict))? == Some(true)
+    {
+        tolerate(read_mask(
+            resolver,
+            object,
+            resources,
+            kind,
+            remaining_pixels,
+        ))?
+        .flatten()
+    } else {
+        None
+    };
+    // 有瑕疵的遮罩在圖片之後重讀一次，由下方處理。
+    let mut partial = resolver.take_partial() && early.is_some();
+    resolver.take_feature();
+    let taken = early.as_ref().map_or(0, |mask| mask.levels.len());
+    let available = remaining_pixels.checked_sub(taken).ok_or(Error::Limit)?;
+    let usage = Usage {
+        paint,
+        preblended: early.as_ref(),
+        ..Usage::new(kind)
+    };
+    let (mut asset, broken_key) = load_plain(resolver, object, resources, usage, available)?;
+    let remaining = available
         .checked_sub(asset.width * asset.height)
         .ok_or(Error::Limit)?;
-    let partial = resolver.take_partial();
-    let masked = tolerate(apply_mask(
-        resolver, object, resources, &mut asset, kind, remaining,
-    ))?;
+    partial |= resolver.take_partial();
+    let mask = match early {
+        Some(mask) => Ok(Some(mask)),
+        None => read_mask(resolver, object, resources, kind, remaining),
+    };
+    let mut preblended = false;
+    let masked = tolerate(mask.and_then(|mask| {
+        let Some(mask) = mask else {
+            return Ok(());
+        };
+        preblended = mask.matte.is_some() && asset.samples != Samples::Restored;
+        attach(
+            resolver,
+            &mut asset,
+            mask.size,
+            mask.levels,
+            mask.interpolation,
+        )
+    }))?;
     if masked.is_none() {
         // 遮罩本身的瑕疵已由呼叫端警告。
         resolver.take_partial();
@@ -797,7 +937,14 @@ pub(crate) fn load<'a>(
         resolver.note_partial();
     }
     resolver.check_cancel()?;
-    Ok((asset, masked.is_some() && !broken_key))
+    let masking = if masked.is_none() || broken_key {
+        Masking::Missing
+    } else if preblended {
+        Masking::Preblended
+    } else {
+        Masking::Complete
+    };
+    Ok((asset, masking))
 }
 
 /// 圖片的大小與種類，不解碼。不是圖片，或沒有壓縮而無法由大小估計內容時為 `None`。
@@ -855,16 +1002,16 @@ fn load_plain<'a>(
     resolver: &mut Resolver<'a>,
     object: &Object<'a>,
     resources: &Dict,
-    (kind, paint): (Kind, [f64; 3]),
+    usage: Usage<'_>,
     available: usize,
 ) -> Result<(ImageAsset, bool)> {
     let dict = object.value.dict()?;
     if encoding(resolver, dict)? == Encoding::Jpx {
-        return load_jpx(resolver, object, resources, kind, available);
+        return load_jpx(resolver, object, resources, usage, available);
     }
-    let spec = ImageSpec::read(resolver, dict, resources, kind, None)?;
+    let spec = ImageSpec::read(resolver, dict, resources, usage.kind, None)?;
     let broken_key = spec.broken_key;
-    let asset = spec.decode_object(resolver, object, kind, paint, available)?;
+    let asset = spec.decode_object(resolver, object, usage, available)?;
     Ok((asset, broken_key))
 }
 
@@ -873,10 +1020,11 @@ fn load_jpx<'a>(
     resolver: &mut Resolver<'a>,
     object: &Object<'a>,
     resources: &Dict,
-    kind: Kind,
+    usage: Usage<'_>,
     available: usize,
 ) -> Result<(ImageAsset, bool)> {
     let dict = object.value.dict()?;
+    let kind = usage.kind;
     if matches!(kind, Kind::Stencil) {
         return Err(resolver.unsupported("JPEG 2000 的模板遮罩"));
     }
@@ -912,7 +1060,7 @@ fn load_jpx<'a>(
     if width * height > available {
         return Err(Error::Limit);
     }
-    let mut asset = spec.unpack(&picture.samples, resolver, kind, [0.; 3])?;
+    let mut asset = spec.unpack(&picture.samples, resolver, usage)?;
     asset.lossy = picture.is_lossy && picture.depth == 8 && wanted != jpx::Wanted::Indexed;
     drop(picture.samples);
     let scale = reduction(picture.size)?;
@@ -941,17 +1089,25 @@ fn load_jpx<'a>(
     Ok((asset, spec.broken_key))
 }
 
-/// 套用 `SMask` 或 `Mask` 指定的圖片。遮罩無法使用時不改變 `asset`。
-fn apply_mask<'a>(
+/// `SMask` 指定的圖片有 `Matte`。
+fn has_matte(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<bool> {
+    let Some(Value::Ref(id)) = field(dict, b"SMask") else {
+        return Ok(false);
+    };
+    let mask = resolver.dereference(*id)?;
+    Ok(field(mask.value.dict()?, b"Matte").is_some_and(|value| !matches!(value, Value::Null)))
+}
+
+/// 解碼 `SMask` 或 `Mask` 指定的圖片。
+fn read_mask<'a>(
     resolver: &mut Resolver<'a>,
     object: &Object<'a>,
     resources: &Dict,
-    asset: &mut ImageAsset,
     kind: Kind,
     remaining: usize,
-) -> Result<()> {
+) -> Result<Option<Opacity>> {
     let Some((reference, mask_kind)) = mask(resolver, object.value.dict()?)? else {
-        return Ok(());
+        return Ok(None);
     };
     let mask = resolver.dereference(reference)?;
     if matches!(kind, Kind::Stencil) || mask.id == object.id {
@@ -961,30 +1117,47 @@ fn apply_mask<'a>(
     if name(resolver, mask_dict, b"Subtype")?.as_deref() != Some(b"Image")
         || field(mask_dict, b"Mask").is_some()
         || field(mask_dict, b"SMask").is_some()
-        || field(mask_dict, b"Matte").is_some()
         || matches!(mask_kind, Kind::Stencil) != stencil(resolver, mask_dict)?
     {
         return Err(Error::Unsupported);
     }
     let interpolation = interpolate(resolver, mask_dict)?;
-    let (mask, _) = load_plain(resolver, &mask, resources, (mask_kind, [1.; 3]), remaining)?;
+    // 明確遮罩沒有半透明，`Matte` 只對軟遮罩有意義。
+    let matte = if matches!(mask_kind, Kind::SoftMask) && field(mask_dict, b"Matte").is_some() {
+        let levels = tolerate(lookup(resolver, mask_dict, b"Matte", |value| {
+            value.array()?.iter().map(Value::number).collect()
+        }))?;
+        // 值為 null 時等同沒有。
+        levels.unwrap_or(Some(Vec::new()))
+    } else {
+        None
+    };
+    let usage = Usage {
+        paint: [1.; 3],
+        ..Usage::new(mask_kind)
+    };
+    let (mask, _) = load_plain(resolver, &mask, resources, usage, remaining)?;
     let channel = if matches!(mask_kind, Kind::Stencil) {
         3
     } else {
         0
     };
     let pool = resolver.pool();
-    let mut opacity = ManagedVec::new(&pool);
-    opacity.reserve_total(mask.width.checked_mul(mask.height).ok_or(Error::Limit)?)?;
+    let mut levels = ManagedVec::new(&pool);
+    levels.reserve_total(mask.width.checked_mul(mask.height).ok_or(Error::Limit)?)?;
     for row in mask.rgba.chunks_exact(mask.width * 4) {
         resolver.check_cancel()?;
         for pixel in row.chunks_exact(4) {
-            opacity.push(pixel[channel])?;
+            levels.push(pixel[channel])?;
         }
     }
-    let [width, height] = [mask.width, mask.height];
-    drop(mask);
-    attach(resolver, asset, [width, height], opacity, interpolation)
+    Ok(Some(Opacity {
+        size: [mask.width, mask.height],
+        levels,
+        interpolation,
+        reduced: mask.samples == Samples::Reduced,
+        matte,
+    }))
 }
 
 /// 加上不透明度。`opacity` 可以和圖片的尺寸不同。
