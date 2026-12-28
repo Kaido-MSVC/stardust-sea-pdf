@@ -1,12 +1,67 @@
 # 交接紀錄
 
-2026-12-27，版本 0.10.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-28，版本 0.11.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
-- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，支援範圍見 [README](README.md)。
+- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.1.0 至 v0.10.0 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.1.0 至 v0.11.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.11.0 的變更
+
+修正三項版面問題，並新增輸入密碼開啟 PDF。規則見 ADR-030。
+
+| 項目 | 0.10.0 | 0.11.0 |
+|---|---|---|
+| 清單項目的續行與項目文字沒有對齊，或以括號開頭 | 自成一段，整份清單因此放棄 | 併入同一項 |
+| 一個儲存格跨頁，句子未完 | 兩列 | 能確定時合併為一列，否則維持兩列 |
+| Markdown 文字之間的圖片 | `![名稱](路徑)`，以原始像素顯示 | `<img … width="N">`，依原稿的寬度 |
+| 需要密碼的檔案 | `PasswordRequired` | 可輸入使用者或擁有者密碼 |
+
+沒有輸入密碼時，加密檔案的行為與 0.10.0 相同。
+
+### 公開介面的變化
+
+主套件 `stardust-sea-pdf`：
+
+```rust
+pub struct Password; // Clone，Debug 只顯示遮蔽文字
+impl Password {
+    pub const MAX_BYTES: usize = 1_024;
+    pub fn new(text: impl Into<String>) -> Result<Self, PasswordTooLong>;
+}
+
+// convert::Options 與 pages::Options 各新增
+pub password: Option<Password>,
+```
+
+- `Error` 新增 `IncorrectPassword`（`non_exhaustive`）。`PasswordRequired` 改為只表示沒有輸入密碼。
+- 命令列的所有模式新增 `--password-stdin`。
+
+引擎 `stardust-sea-pdf-engine`：
+
+```rust
+pub fn open_with_password(
+    input: &[u8], limits: Limits, cancel: &AtomicBool, password: Option<&Password>,
+) -> Result<PdfDocument, ReadError>;
+pub fn access(&self) -> Access; // Unencrypted、Owner、User、Empty
+```
+
+- `PdfDocument::open` 的簽章不變，等同沒有輸入密碼。
+- `Error` 新增 `IncorrectPassword`。這個列舉不是 `non_exhaustive`，完整列出所有情況的 `match` 需要補上。
+- `content::WarningCause` 新增 `UsageRestricted`（`non_exhaustive`），屬於整份文件。
+- `PdfDocument::allows_copying` 的意義改變：由「權限位元允許複製」改為「可以輸出可編輯的內容」。以輸入的密碼開啟時一律為 `true`，即使檔案禁止複製。只有空密碼開啟的檔案仍依權限位元。要得知檔案有沒有限制，請看 `warnings`。
+
+### pdfword 升級時要改的地方
+
+1. 標籤改為 `v0.11.0`。
+2. 完整列出欄位來建立 `convert::Options` 或 `pages::Options` 的程式，補上 `password`，或改用 `..Options::default()`。
+3. 收到 `Error::PasswordRequired` 時詢問密碼，以 `Password::new` 建立後重試。收到 `Error::IncorrectPassword` 時請使用者重新輸入。`Password::new` 本身也可能因為太長而失敗。
+4. 收到 `Error::CopyingProhibited` 時，也可以詢問擁有者密碼後重試。密碼不正確時仍回傳 `CopyingProhibited`，不會是 `IncorrectPassword`。
+5. 顯示文件層級的警告。轉換結果是 `convert::Warning` 的 `page` 為 0，JPG 在第一頁的 `warnings`。以使用者密碼開啟而設有限制的檔案靠它提醒。
+6. 不要記錄或儲存密碼。密碼以標準輸入傳給命令列程式，不寫在參數裡。
+7. 顯示 Markdown 的元件須支援 `<img>` 標籤。
 
 ## 0.10.0 的變更
 
@@ -290,7 +345,10 @@ pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
 - 單張圖片超過 3,600 萬像素時整份失敗，例如 600 DPI 的 A3 掃描。
 - 疊加超過 16 種不同的非矩形裁切時失敗。
 - 掃描檔上看不見的辨識文字不納入 DOCX 與 ODT。
-- 不能輸入密碼。
+- 以 Big5 等編碼加密的 RC4 與 AES-128 檔案可能無法以密碼開啟，也不做 SASLprep 正規化。
+- 手動換行後才接說明的清單項目仍會切開。版面模型不能表達段落內的換行。
+- 跨頁的儲存格在句子結束處分頁、只有一行或無法確定時，維持兩列。
+- 圖片的軟遮罩含 `Matte` 時不套用遮罩並警告，透明的部分會變成底色。Word 匯出的 PDF 會使用它。
 - 側欄的判定不明確時仍與正文接成單欄，例如正文不到 3 行、側欄基線與正文逐行對齊且沒有底色。側欄內不建立標題與清單格式。
 - 齊右的窄欄字距拉得很開時，該行可能被當成以定位點分開的欄位，段落因此切開。
 - 段落之間沒有間距與縮排，而且上一段的末行接近寫滿時，可能與下一段合併。

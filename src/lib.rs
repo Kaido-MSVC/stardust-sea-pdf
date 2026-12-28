@@ -2,6 +2,8 @@
 //!
 //! 早期版本，介面仍可能變動。支援範圍與限制見專案的 README。
 //!
+//! 加密的檔案以 [`convert::Options::password`] 或 [`pages::Options::password`] 傳入 [`Password`]。
+//!
 //! # 範例
 //!
 //! 將每頁寫成「`photo-001.jpg`」等檔案：
