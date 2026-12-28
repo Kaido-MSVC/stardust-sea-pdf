@@ -11,7 +11,7 @@ use super::object::{
     Dict, Meter, ObjectRef, Parser, Value, cancelled, digits, field, push, required, stream_bytes,
 };
 use super::rebuild::{self, Found};
-use super::security::{Cipher, Method};
+use super::security::{Cipher, Method, Usage};
 use super::xref::{Entry, MAX_ENTRIES, Xref};
 use crate::buffers::{BufferPool, BufferUsage, ManagedVec};
 use crate::content::Layers;
@@ -87,6 +87,10 @@ pub(crate) struct Resolver<'a> {
     endless: usize,
     /// 加密文件的金鑰。未加密時為 `None`。
     cipher: Option<Rc<Cipher>>,
+    /// 加密字典本身的物件。其中的字串沒有加密。
+    pub(crate) encryption: Option<ObjectRef>,
+    /// 物件串流的快取已滿時清空，而不是失敗。只用於逐一寫出物件。
+    recycles: bool,
 }
 
 /// 重建索引的文件才需要的資料。
@@ -124,6 +128,7 @@ impl<'a> Resolver<'a> {
             let dict = object.as_deref().unwrap_or(&value).dict()?;
             let cipher = Cipher::open(dict, &id, password, |value| resolver.direct_value(value))?;
             resolver.cipher = Some(Rc::new(cipher));
+            resolver.encryption = value.reference().ok();
         }
         Ok(resolver)
     }
@@ -140,6 +145,20 @@ impl<'a> Resolver<'a> {
         self.cipher
             .as_ref()
             .is_some_and(|cipher| cipher.access() == Access::User && cipher.is_restricted())
+    }
+
+    /// 目前的開啟方式仍受限制，不論使用哪一種密碼。權限設定互相矛盾時視為有限制。
+    pub(crate) fn has_restrictions(&self) -> bool {
+        self.cipher
+            .as_ref()
+            .is_some_and(|cipher| cipher.is_restricted() || !cipher.is_confirmed())
+    }
+
+    /// 附件的加密方式與其他串流不同。
+    pub(crate) fn separates_attachments(&self) -> bool {
+        self.cipher
+            .as_ref()
+            .is_some_and(|cipher| cipher.separates_attachments())
     }
 
     /// 可以輸出能複製的內容。未加密的文件一律允許。
@@ -165,6 +184,8 @@ impl<'a> Resolver<'a> {
                 entries: std::mem::take(&mut found.entries),
                 root: *found.roots.last().ok_or(Error::Malformed)?,
                 encryption: None,
+                info: None,
+                id: None,
             })
         })?;
         resolver.rebuilt = Some(Rebuilt {
@@ -251,6 +272,8 @@ impl<'a> Resolver<'a> {
             search: MAX_SEARCH,
             endless: usize::MAX,
             cipher: None,
+            encryption: None,
+            recycles: false,
         })
     }
 
@@ -313,6 +336,41 @@ impl<'a> Resolver<'a> {
 
     pub(crate) fn root(&self) -> ObjectRef {
         self.xref.root
+    }
+
+    pub(crate) fn info(&self) -> Option<&Value> {
+        self.xref.info.as_ref()
+    }
+
+    pub(crate) fn file_id(&self) -> Option<&[Vec<u8>; 2]> {
+        self.xref.id.as_ref()
+    }
+
+    /// 索引列出的物件數。
+    pub(crate) fn listed(&self) -> usize {
+        let entries = self.xref.entries.values();
+        entries
+            .filter(|entry| !matches!(entry, Entry::Absent))
+            .count()
+    }
+
+    /// 存放這個物件的物件串流。
+    pub(crate) fn container(&self, id: ObjectRef) -> Option<u32> {
+        match self.xref.entries.get(&id.number) {
+            Some(Entry::Compressed { stream, .. }) => Some(*stream),
+            _ => None,
+        }
+    }
+
+    /// 開始處理下一個物件：釋放已讀取的物件，並重新計算語法與解碼的用量。
+    ///
+    /// 整份文件的解碼總量仍然累計。只用於處理完即捨棄的文件。
+    pub(crate) fn next_object(&mut self) {
+        self.recycles = true;
+        // 清空既有的表仍要走訪全部容量，因此換成新的。
+        self.objects = HashMap::new();
+        self.meter.renew();
+        self.next_page();
     }
 
     pub(crate) fn resolve(&mut self, id: ObjectRef) -> Result<Object<'a>> {
@@ -478,6 +536,13 @@ impl<'a> Resolver<'a> {
         if count > bytes.len().div_ceil(4) {
             return Err(Error::Malformed);
         }
+        let is_full = self.cached_bytes.saturating_add(bytes.charged()) > MAX_CACHED_STREAM_BYTES
+            || count > self.slots_left;
+        if self.recycles && is_full {
+            self.streams.clear();
+            self.cached_bytes = 0;
+            self.slots_left = MAX_ENTRIES;
+        }
         self.slots_left = self.slots_left.checked_sub(count).ok_or(Error::Limit)?;
         let cached = self
             .cached_bytes
@@ -584,13 +649,18 @@ impl<'a> Resolver<'a> {
 
     /// 串流的原始資料，已解密但尚未套用濾鏡。未加密時借用輸入。
     pub(crate) fn data(&mut self, object: &Object<'a>) -> Result<Decoded<'a>> {
+        self.opened(object, Usage::Content)
+    }
+
+    /// 與 [`Self::data`] 相同。`usage` 表示檔案規格字典是否把這個串流列為附件。
+    pub(crate) fn opened(&mut self, object: &Object<'a>, usage: Usage) -> Result<Decoded<'a>> {
         let raw = object.raw.ok_or(Error::Malformed)?;
         let Some(cipher) = self.cipher.clone() else {
             return Ok(Decoded::Borrowed(raw));
         };
         let dict = object.value.dict()?;
         let crypt = filters::crypt(dict, |value| self.direct_value(value))?;
-        let method = cipher.method(dict, crypt.as_deref())?;
+        let method = cipher.method(dict, crypt.as_deref(), usage)?;
         if method == Method::Identity {
             return Ok(Decoded::Borrowed(raw));
         }

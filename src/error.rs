@@ -5,7 +5,7 @@ use std::{fmt, io};
 
 use stardust_sea_pdf_engine::candidate::Failure;
 use stardust_sea_pdf_engine::document::ReadError;
-use stardust_sea_pdf_engine::{self as engine};
+use stardust_sea_pdf_engine::{self as engine, DecryptError};
 
 /// 本函式庫的結果型別。
 pub type Result<T> = std::result::Result<T, Error>;
@@ -26,6 +26,10 @@ pub enum Error {
     UnsupportedEncryption,
     /// 檔案不需密碼即可開啟，但權限設定禁止複製內容，因此不輸出 DOCX、ODT 與 Markdown。
     CopyingProhibited,
+    /// 檔案沒有加密，不需要輸出解密後的 PDF。
+    NotEncrypted,
+    /// 檔案設有使用限制，需要輸入正確的密碼才能輸出解密後的 PDF。輸入錯誤的密碼時也相同。
+    RestrictionsNeedPassword,
     /// PDF 損壞或不符合規格。
     Damaged(Problem),
     /// 內容有效，但使用尚未支援的功能。
@@ -134,6 +138,17 @@ impl Error {
         Self::classify(code, problem)
     }
 
+    /// 輸出解密檔到 `path` 的結果。
+    pub(crate) fn decrypt(path: &Path, error: DecryptError) -> Self {
+        match error {
+            DecryptError::NotEncrypted => Self::NotEncrypted,
+            DecryptError::Restricted => Self::RestrictionsNeedPassword,
+            DecryptError::Read(error) => error.into(),
+            DecryptError::Write(error) => Self::write(path, error),
+            error => Self::write(path, io::Error::other(error)),
+        }
+    }
+
     /// 依寫入 `path` 的結果分類。
     pub(crate) fn write(path: &Path, source: io::Error) -> Self {
         match source.kind() {
@@ -170,6 +185,8 @@ impl fmt::Display for Error {
             Self::CopyingProhibited => {
                 f.write_str("檔案的權限設定禁止複製內容，不能轉成 DOCX、ODT 或 Markdown")
             }
+            Self::NotEncrypted => DecryptError::NotEncrypted.fmt(f),
+            Self::RestrictionsNeedPassword => DecryptError::Restricted.fmt(f),
             Self::Damaged(problem) | Self::Unsupported(problem) | Self::LimitExceeded(problem) => {
                 problem.fmt(f)
             }
@@ -192,7 +209,7 @@ impl std::error::Error for Error {
     }
 }
 
-/// 已完成的頁數。
+/// 已完成的頁數。輸出解密檔時為物件數。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Progress {
@@ -208,10 +225,13 @@ impl Progress {
     /// 0 至 1 的完成比例。
     #[must_use]
     pub fn fraction(self) -> f32 {
-        let value = |count| u16::try_from(count).map_or(f32::from(u16::MAX), f32::from);
         if self.total == 0 {
             return 1.;
         }
+        // 縮小到 16 位元以內，才能精確轉換。
+        let bits = usize::BITS - self.total.leading_zeros();
+        let shift = bits.saturating_sub(u16::BITS);
+        let value = |count: usize| u16::try_from(count >> shift).map_or(f32::MAX, f32::from);
         (value(self.completed) / value(self.total)).min(1.)
     }
 }
@@ -228,6 +248,20 @@ mod tests {
         check::<crate::pages::PageReport>();
         check::<crate::pages::Options>();
         check::<crate::convert::Prepared>();
+    }
+
+    #[test]
+    fn large_counts_keep_their_proportion() {
+        for (completed, total, expected) in [
+            (0, 0, 1.),
+            (1, 4, 0.25),
+            (100_000, 200_000, 0.5),
+            (1 << 40, 1 << 41, 0.5),
+            (9, 3, 1.),
+        ] {
+            let found = Progress::new(completed, total).fraction();
+            assert!((found - expected).abs() < 1e-3, "{completed}/{total}");
+        }
     }
 
     #[test]

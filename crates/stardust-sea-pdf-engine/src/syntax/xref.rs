@@ -25,6 +25,9 @@ pub(super) struct Xref {
     pub(super) root: ObjectRef,
     /// 最新修訂的加密字典或其參照，以及檔案識別碼的第一個字串。
     pub(super) encryption: Option<(Value, Vec<u8>)>,
+    /// 最新修訂的 `Info`。
+    pub(super) info: Option<Value>,
+    pub(super) id: Option<[Vec<u8>; 2]>,
 }
 
 #[derive(Debug)]
@@ -44,7 +47,8 @@ impl Xref {
         let mut entries = HashMap::new();
         let mut root = None;
         let mut encryption = None;
-        let mut id = None;
+        let mut id: Option<[Vec<u8>; 2]> = None;
+        let mut info = None;
         let mut visited = HashSet::new();
         let mut next = Some(start);
         let mut remaining = MAX_ENTRIES;
@@ -59,10 +63,12 @@ impl Xref {
                 stream(data, offset, meter, budget, pool, &mut remaining, None)?
             };
             let trailer = section.trailer.dict()?;
+            let found = file_id(trailer)?;
             if id.is_none() {
-                id = file_id(trailer)?.map(<[u8]>::to_vec);
-            } else {
-                file_id(trailer)?;
+                id = found.map(|id| id.map(<[u8]>::to_vec));
+            }
+            if offset == start {
+                info = field(trailer, b"Info").cloned();
             }
             if encryption.is_none() {
                 encryption = field(trailer, b"Encrypt").cloned();
@@ -104,7 +110,12 @@ impl Xref {
             entries,
             root: root.ok_or(Error::Malformed)?,
             // 規格要求加密的檔案提供識別碼。缺少時以空字串推導，不符即視為需要密碼。
-            encryption: encryption.map(|value| (value, id.unwrap_or_default())),
+            encryption: encryption.map(|value| {
+                let first = id.as_ref().map(|[first, _]| first.clone());
+                (value, first.unwrap_or_default())
+            }),
+            info,
+            id,
         })
     }
 }
@@ -270,16 +281,15 @@ fn range_end(start: usize, count: usize, remaining: &mut usize) -> Result<usize>
     start.checked_add(count).ok_or(Error::Malformed)
 }
 
-/// 檔案識別碼的第一個字串。
-fn file_id(dict: &Dict) -> Result<Option<&[u8]>> {
+/// 檔案識別碼的兩個字串。
+fn file_id(dict: &Dict) -> Result<Option<[&[u8]; 2]>> {
     let Some(id) = field(dict, b"ID") else {
         return Ok(None);
     };
     let [original, latest] = id.array()? else {
         return Err(Error::Malformed);
     };
-    latest.bytes()?;
-    original.bytes().map(Some)
+    Ok(Some([original.bytes()?, latest.bytes()?]))
 }
 
 fn size(dict: &Dict) -> Result<u64> {

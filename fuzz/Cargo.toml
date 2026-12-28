@@ -78,3 +78,10 @@ path = "fuzz_targets/jpx.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "decrypt"
+path = "fuzz_targets/decrypt.rs"
+test = false
+doc = false
+bench = false

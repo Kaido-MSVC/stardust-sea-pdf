@@ -109,6 +109,22 @@ fn read_error(code: Error, offset: usize) -> ReadError {
     }
 }
 
+/// 物件無法讀取，不屬於特定頁面。
+pub(crate) fn object_error(resolver: &mut Resolver<'_>, id: ObjectRef, code: Error) -> ReadError {
+    let feature = resolver.take_feature();
+    ReadError {
+        stage: Stage::Contents,
+        object: Some(id),
+        offset: resolver.offset(id),
+        feature: match code {
+            Error::Unsupported => feature,
+            Error::Limit => resolver.take_exceeded(),
+            _ => None,
+        },
+        ..read_error(code, 0)
+    }
+}
+
 /// 一頁的頁框、資源與內容串流。
 #[derive(Debug)]
 pub struct PageSpec {
@@ -393,6 +409,15 @@ impl<'a> PdfDocument<'a> {
     #[must_use]
     pub fn cancel_flag(&self) -> &'a AtomicBool {
         self.resolver.cancel_flag()
+    }
+
+    pub(crate) fn resolver(&self) -> &Resolver<'a> {
+        &self.resolver
+    }
+
+    /// 釋放頁面資料，只保留物件的讀取。
+    pub(crate) fn into_resolver(self) -> Resolver<'a> {
+        self.resolver
     }
 
     pub(crate) fn pool(&self) -> Rc<BufferPool> {

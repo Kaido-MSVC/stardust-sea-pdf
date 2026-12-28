@@ -19,3 +19,5 @@
 | text-no-copy、text-no-copy-40、text-no-copy-256、text-no-copy-256-r5 | 同一份內容，禁止複製 |
 | locked-* | 同一份內容，五種加密方式，需要密碼而且禁止複製 |
 | same-* | 同上，使用者與擁有者密碼都是 `same` |
+| rich、rich-rc4、rich-attachments | 附件、書籤、表單、中文字串、簽章、特殊的值與增量更新。依序為未加密、V4 的 RC4，以及只加密附件（`EFF`）。由腳本自行加密 |
+| rich-aes、rich-aes-256-r5、rich-aes-256 | 同一份內容，含物件串流，使用者密碼為 `user` |

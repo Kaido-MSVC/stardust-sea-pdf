@@ -8,6 +8,7 @@ mod ccitt;
 mod color;
 pub mod content;
 mod crypto;
+mod decrypt;
 pub mod document;
 mod filters;
 mod font;
@@ -22,6 +23,7 @@ mod render;
 pub mod syntax;
 
 pub use buffers::{Buffer, BufferUsage, MAX_MANAGED_BYTES};
+pub use decrypt::{DecryptError, DecryptWarning, MAX_DECRYPTED_BYTES};
 pub use font::installed::{FontScan, FontSubstitution, InstalledFonts};
 pub use password::{Access, Password, PasswordTooLong};
 

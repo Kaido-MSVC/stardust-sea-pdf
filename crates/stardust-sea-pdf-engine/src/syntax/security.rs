@@ -35,6 +35,13 @@ pub(super) enum Method {
     Aes256,
 }
 
+/// 串流的用途。附件可以使用不同的加密方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Usage {
+    Content,
+    Attachment,
+}
+
 /// 已驗證的檔案金鑰與各類資料的加密方式。
 pub(super) struct Cipher {
     key: [u8; 32],
@@ -42,6 +49,8 @@ pub(super) struct Cipher {
     length: usize,
     strings: Method,
     streams: Method,
+    /// 附件的方式。指名的方式不支援時為 `None`，用到時才回報。
+    attachments: Option<Method>,
     /// 串流以 `Crypt` 濾鏡指名的方式。
     named: HashMap<Vec<u8>, Method>,
     metadata: bool,
@@ -110,6 +119,10 @@ impl Cipher {
             streams = chosen(b"StmF")?;
             strings = chosen(b"StrF")?;
         }
+        let attachments = match reader.entry(dict, b"EFF")? {
+            Some(name) if version >= 4 => find(&named, name.name()?).ok(),
+            _ => Some(streams),
+        };
         let mut entry = |key: &[u8]| reader.entry(dict, key);
         let metadata = match entry(b"EncryptMetadata")? {
             None | Some(Value::True) => true,
@@ -129,6 +142,7 @@ impl Cipher {
                 length,
                 strings,
                 streams,
+                attachments,
                 named,
                 metadata,
                 permissions: opened.permissions,
@@ -152,6 +166,7 @@ impl Cipher {
             length,
             strings,
             streams,
+            attachments,
             named,
             metadata,
             permissions: match access {
@@ -177,6 +192,10 @@ impl Cipher {
     /// 有任何一項操作不允許。
     pub(super) fn is_restricted(&self) -> bool {
         self.permissions & self.defined != self.defined
+    }
+
+    pub(super) fn separates_attachments(&self) -> bool {
+        self.attachments != Some(self.streams)
     }
 
     /// 權限設定沒有互相矛盾。
@@ -252,21 +271,23 @@ impl Cipher {
     }
 
     /// 串流 `dict` 的加密方式。`crypt` 是 `Crypt` 濾鏡指定的名稱。
-    pub(super) fn method(&self, dict: &Dict, crypt: Option<&[u8]>) -> Result<Method> {
+    /// 附件的 `Type` 可以省略，此時由呼叫端以 `usage` 指出。
+    pub(super) fn method(&self, dict: &Dict, crypt: Option<&[u8]>, usage: Usage) -> Result<Method> {
         if let Some(name) = crypt {
             return find(&self.named, name);
         }
-        let plain = match field(dict, b"Type") {
-            // 交叉引用串流一律不加密。
-            Some(Value::Name(name)) if name == b"XRef" => true,
-            Some(Value::Name(name)) if name == b"Metadata" => !self.metadata,
-            _ => false,
+        let kind = match field(dict, b"Type") {
+            Some(Value::Name(name)) => name.as_slice(),
+            _ => b"",
         };
-        Ok(if plain {
-            Method::Identity
-        } else {
-            self.streams
-        })
+        match kind {
+            // 交叉引用串流一律不加密。
+            b"XRef" => Ok(Method::Identity),
+            b"Metadata" if !self.metadata => Ok(Method::Identity),
+            b"EmbeddedFile" => self.attachments.ok_or(Error::Encryption),
+            _ if usage == Usage::Attachment => self.attachments.ok_or(Error::Encryption),
+            _ => Ok(self.streams),
+        }
     }
 
     /// 解開物件 `id` 的串流資料，結果計入文件池。
@@ -643,6 +664,7 @@ mod tests {
             length: if method == Method::Aes256 { 32 } else { 16 },
             strings: method,
             streams: method,
+            attachments: Some(method),
             named: HashMap::new(),
             metadata: true,
             permissions: u32::MAX,
@@ -724,15 +746,26 @@ mod tests {
 
         let mut cipher = cipher(Method::Aes128);
         let kind = |name: &[u8]| Dict::from([(b"Type".to_vec(), Value::Name(name.to_vec()))]);
-        let method = |cipher: &Cipher, name: &[u8]| cipher.method(&kind(name), None);
+        let method =
+            |cipher: &Cipher, name: &[u8]| cipher.method(&kind(name), None, Usage::Content);
         assert_eq!(method(&cipher, b"XRef"), Ok(Method::Identity));
         assert_eq!(method(&cipher, b"Metadata"), Ok(Method::Aes128));
         cipher.metadata = false;
         assert_eq!(method(&cipher, b"Metadata"), Ok(Method::Identity));
         assert_eq!(method(&cipher, b"XObject"), Ok(Method::Aes128));
-        let named = |name| cipher.method(&Dict::new(), Some(name));
+        let named = |name| cipher.method(&Dict::new(), Some(name), Usage::Content);
         assert_eq!(named(b"Identity"), Ok(Method::Identity));
         assert_eq!(named(b"Other"), Err(Error::Encryption));
+
+        // 附件的方式可以不同，不支援時只影響附件。
+        cipher.attachments = Some(Method::Identity);
+        assert_eq!(method(&cipher, b"EmbeddedFile"), Ok(Method::Identity));
+        let attached = |cipher: &Cipher| cipher.method(&Dict::new(), None, Usage::Attachment);
+        assert_eq!(attached(&cipher), Ok(Method::Identity));
+        cipher.attachments = None;
+        assert_eq!(method(&cipher, b"EmbeddedFile"), Err(Error::Encryption));
+        assert_eq!(attached(&cipher), Err(Error::Encryption));
+        assert_eq!(method(&cipher, b"XObject"), Ok(Method::Aes128));
     }
 
     #[test]

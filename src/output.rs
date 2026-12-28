@@ -5,10 +5,13 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::Error;
+use stardust_sea_pdf_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::{DecryptWarning, Limits};
+
 use crate::convert::Prepared;
 use crate::model::Picture;
 use crate::writer::markdown::{self, Pictures};
+use crate::{Error, Password, Progress};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -143,6 +146,78 @@ pub fn commit_markdown(
     }
     created.keep();
     Ok(())
+}
+
+/// 將加密的 `input` 輸出為內容相同、沒有加密的 PDF。失敗時 `out` 可能已有部分內容，
+/// 寫入檔案請用 [`commit_decrypted`]。
+///
+/// `on_progress` 收到已寫出的物件數。沒有用到的物件不寫出，因此最後一次呼叫才會到達總數。
+///
+/// # Errors
+///
+/// 見 [`commit_decrypted`]。寫入失敗時，[`Error::Write`] 的路徑是空的。
+pub fn write_decrypted<W: Write>(
+    input: &[u8],
+    out: W,
+    password: Option<&Password>,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(Progress),
+) -> crate::Result<(W, Vec<DecryptWarning>)> {
+    let document = PdfDocument::open_with_password(input, Limits::default(), cancel, password)?;
+    decrypt(document, Path::new(""), out, on_progress)
+}
+
+/// 將加密的 `input` 解密後寫入 `target`。提交方式同 [`commit_docx`]。
+///
+/// 不需密碼就能開啟，但設有使用限制的檔案，必須輸入正確的密碼。以使用者密碼輸出設有限制的檔案，
+/// 或檔案含有數位簽章時，會回傳對應的警告，請顯示給使用者。
+///
+/// # Errors
+///
+/// 檔案沒有加密、需要密碼、密碼不正確、設有限制而需要密碼、加密方式未支援、結構損壞、超過上限、
+/// 副檔名不是 `.pdf`、取消、目標已存在、檔案系統不支援或寫入失敗。失敗時不留下任何檔案。
+pub fn commit_decrypted(
+    target: &Path,
+    input: &[u8],
+    password: Option<&Password>,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(Progress),
+) -> crate::Result<Vec<DecryptWarning>> {
+    check_extension(target, "pdf")?;
+    // 大檔的處理較久，先檢查目標。無法讀取時留給後面的寫入回報。
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(Error::AlreadyExists(target.into()));
+    }
+    let document = PdfDocument::open_with_password(input, Limits::default(), cancel, password)?;
+    let check = document.check_decryptable();
+    check.map_err(|error| Error::decrypt(target, error))?;
+    let mut outcome = None;
+    let committed = commit(target, cancel, |out| {
+        let result = decrypt(document, target, out, on_progress);
+        let is_ok = result.is_ok();
+        outcome = Some(result.map(|(_, warnings)| warnings));
+        if is_ok {
+            Ok(())
+        } else {
+            Err(io::Error::other("無法輸出"))
+        }
+    });
+    match (outcome, committed) {
+        (Some(Err(error)), _) => Err(error),
+        (_, Err(error)) => Err(Error::write(target, error)),
+        (warnings, Ok(())) => warnings.unwrap_or_else(|| Ok(Vec::new())),
+    }
+}
+
+fn decrypt<W: Write>(
+    document: PdfDocument<'_>,
+    target: &Path,
+    out: W,
+    mut on_progress: impl FnMut(Progress),
+) -> crate::Result<(W, Vec<DecryptWarning>)> {
+    let on_progress = |completed, total| on_progress(Progress::new(completed, total));
+    let result = document.decrypt(out, on_progress);
+    result.map_err(|error| Error::decrypt(target, error))
 }
 
 /// 這次建立的圖片。沒有保留時刪除，其他人放入的檔案不受影響。

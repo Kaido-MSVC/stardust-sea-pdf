@@ -3,6 +3,7 @@
 //! 早期版本，介面仍可能變動。支援範圍與限制見專案的 README。
 //!
 //! 加密的檔案以 [`convert::Options::password`] 或 [`pages::Options::password`] 傳入 [`Password`]。
+//! 要另存為沒有加密的 PDF，請用 [`output::commit_decrypted`]。
 //!
 //! # 範例
 //!
@@ -80,7 +81,7 @@ mod testing;
 mod writer;
 
 pub use error::{Error, Problem, Progress, Result};
-pub use stardust_sea_pdf_engine::{Password, PasswordTooLong};
+pub use stardust_sea_pdf_engine::{DecryptWarning, Password, PasswordTooLong};
 
 /// 編譯 README 的範例。
 #[cfg(doctest)]

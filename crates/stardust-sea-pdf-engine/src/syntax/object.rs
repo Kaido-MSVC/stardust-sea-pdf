@@ -220,6 +220,12 @@ impl<'a> Meter<'a> {
         self
     }
 
+    /// 重新計算用量。
+    pub(crate) fn renew(&mut self) {
+        self.bytes = 0;
+        self.tokens = 0;
+    }
+
     fn consume(&mut self, count: usize) -> Result<()> {
         let old = self.bytes;
         self.bytes = old.checked_add(count).ok_or(Error::Limit)?;
