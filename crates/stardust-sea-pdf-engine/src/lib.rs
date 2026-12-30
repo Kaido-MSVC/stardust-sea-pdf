@@ -14,6 +14,7 @@ mod filters;
 mod font;
 mod function;
 pub mod image;
+pub mod info;
 mod jbig2;
 mod jpeg;
 mod jpx;
@@ -252,7 +253,7 @@ const MAX_STEPS: usize = 1 << 29;
 const MAX_WAVES: usize = 1 << 31;
 
 /// 解碼用量。處理完即釋放的資料只計入該頁，整份文件另有寬鬆的總量，用來擋下解壓縮炸彈。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Budget {
     limits: Limits,
     used: usize,

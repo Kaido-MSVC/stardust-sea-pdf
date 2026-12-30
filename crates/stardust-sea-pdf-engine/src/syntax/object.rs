@@ -10,7 +10,7 @@ use super::number::{Decimal, Number};
 use crate::buffers::{BufferPool, Lease};
 use crate::{Error, Result};
 
-const MAX_TOKENS: usize = 1_000_000;
+pub(crate) const MAX_TOKENS: usize = 1_000_000;
 const MAX_SYNTAX_BYTES: usize = 128 << 20;
 const MAX_STRING_BYTES: usize = 8 << 20;
 
@@ -199,6 +199,8 @@ pub(crate) struct Meter<'a> {
     bytes: usize,
     tokens: usize,
     depth: usize,
+    /// 同一個字典有重複的項目而且值不同時，採用最後一個，而不是視為損壞。
+    pub(crate) takes_last: bool,
     /// 長實數來源計入的文件池。沒有時不保留來源。
     pool: Option<Rc<BufferPool>>,
 }
@@ -210,6 +212,7 @@ impl<'a> Meter<'a> {
             bytes: 0,
             tokens: 0,
             depth: depth.min(64),
+            takes_last: false,
             pool: None,
         }
     }
@@ -222,8 +225,24 @@ impl<'a> Meter<'a> {
 
     /// 重新計算用量。
     pub(crate) fn renew(&mut self) {
-        self.bytes = 0;
-        self.tokens = 0;
+        self.resume([0, 0]);
+    }
+
+    /// 已讀取的位元組與語法單位。
+    pub(crate) fn usage(&self) -> [usize; 2] {
+        [self.bytes, self.tokens]
+    }
+
+    /// 改回先前的用量。
+    pub(crate) fn resume(&mut self, [bytes, tokens]: [usize; 2]) {
+        self.bytes = bytes;
+        self.tokens = tokens;
+    }
+
+    /// 占上限的比例較高者，以語法單位表示。
+    pub(crate) fn spent(&self) -> usize {
+        self.tokens
+            .max(self.bytes / (MAX_SYNTAX_BYTES / MAX_TOKENS))
     }
 
     fn consume(&mut self, count: usize) -> Result<()> {
@@ -642,6 +661,9 @@ impl<'a, 'm, 'c> Parser<'a, 'm, 'c> {
                 }
                 // 有些產生器會重複寫出同一個項目。值不同時無從判斷以何者為準。
                 Entry::Occupied(slot) if slot.get().same(&value) => {}
+                Entry::Occupied(mut slot) if self.meter.takes_last => {
+                    slot.insert(value);
+                }
                 Entry::Occupied(_) => return Err(Error::Malformed),
             }
         }

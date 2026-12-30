@@ -19,7 +19,9 @@ use stardust_sea_pdf_engine::candidate::Dpi;
 use stardust_sea_pdf_engine::document::{PdfDocument, ReadError};
 use stardust_sea_pdf_engine::{InstalledFonts, Limits, MAX_INPUT_BYTES};
 
-const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑> [--password-stdin]\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（--dpi 為圖形轉成圖片的解析度，預設 200）\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts] [--password-stdin]（逐頁輸出 JPG，預設 144 DPI、品質 90。--system-fonts 以已安裝的同名字型繪製未嵌入的字型）\n      stardust-sea-pdf --text <PDF 路徑> <TXT 路徑> [--password-stdin]（輸出 UTF-8 純文字，包含看不見的辨識文字）\n      stardust-sea-pdf --decrypt <PDF 路徑> <輸出 PDF 路徑> [--password-stdin]（輸出沒有加密的 PDF）\n--password-stdin 由標準輸入讀取一行作為密碼";
+mod summary;
+
+const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑> [--password-stdin]\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（--dpi 為圖形轉成圖片的解析度，預設 200）\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts] [--password-stdin]（逐頁輸出 JPG，預設 144 DPI、品質 90。--system-fonts 以已安裝的同名字型繪製未嵌入的字型）\n      stardust-sea-pdf --text <PDF 路徑> <TXT 路徑> [--password-stdin]（輸出 UTF-8 純文字，包含看不見的辨識文字）\n      stardust-sea-pdf --info <PDF 路徑> [--password-stdin]（列出文件資訊、書籤、頁面標籤與附件）\n      stardust-sea-pdf --decrypt <PDF 路徑> <輸出 PDF 路徑> [--password-stdin]（輸出沒有加密的 PDF）\n--password-stdin 由標準輸入讀取一行作為密碼";
 
 /// 由標準輸入讀取密碼。參數會留在命令記錄與行程清單，因此不接受直接寫出的密碼。
 const PASSWORD: &str = "--password-stdin";
@@ -140,6 +142,18 @@ fn print_page(mut out: impl Write, page: &PageReport) -> io::Result<()> {
     Ok(())
 }
 
+/// 有掃描字型時列出結果。
+fn print_scan(fonts: &InstalledFonts) {
+    if let Some(scan) = fonts.scan() {
+        println!(
+            "已安裝字型：{} 個檔案、{} 個字型，掃描 {:.1} ms",
+            scan.files,
+            scan.faces,
+            milliseconds(scan.elapsed)
+        );
+    }
+}
+
 /// 任何一頁未能輸出都以失敗結束。
 fn finish(result: Result<Vec<PageReport>>) -> ExitCode {
     let pages = match result {
@@ -228,6 +242,18 @@ fn inspect(
     Ok(())
 }
 
+/// 列出文件資訊、書籤、頁面標籤與附件。
+fn describe(input: &[u8], password: Option<&Password>, cancel: &AtomicBool) -> Result<()> {
+    let mut reader = Reader::open(input, password, cancel)?;
+    let info = reader.info()?;
+    for warning in reader.warnings() {
+        println!("警告：{warning}");
+    }
+    // 沒有人讀取結果時不視為錯誤。
+    let _ = summary::print(&mut io::BufWriter::new(io::stdout().lock()), &info);
+    Ok(())
+}
+
 /// 輸出解密後的 PDF，並列出與原檔的差別。
 fn decrypt(
     input: &[u8],
@@ -274,7 +300,12 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let inspects = command == "--inspect";
-    let output = if inspects { None } else { args.next() };
+    let describes = command == "--info";
+    let output = if inspects || describes {
+        None
+    } else {
+        args.next()
+    };
     let rest: Vec<_> = args.collect();
     let render = command == "--render-candidate" && output.is_some();
     let export = command == "--jpg" && output.is_some();
@@ -287,7 +318,7 @@ fn main() -> ExitCode {
         _ => None,
     };
     let options = options(&rest);
-    if !(((inspects || decrypts || texts) && (rest.is_empty() || rest == [PASSWORD]))
+    if !(((inspects || describes || decrypts || texts) && (rest.is_empty() || rest == [PASSWORD]))
         || ((render || format.is_some()) && options.as_ref().is_some_and(|o| o.quality.is_none()))
         || (export && options.is_some()))
     {
@@ -348,13 +379,8 @@ fn main() -> ExitCode {
                 let stem = Path::new(&path).file_stem().unwrap_or_default();
                 pages::export(&input, folder, stem, &options, &cancel, on_page)
             };
-            if let Some(scan) = options.installed_fonts.as_ref().and_then(|f| f.scan()) {
-                println!(
-                    "已安裝字型：{} 個檔案、{} 個字型，掃描 {:.1} ms",
-                    scan.files,
-                    scan.faces,
-                    milliseconds(scan.elapsed)
-                );
+            if let Some(fonts) = &options.installed_fonts {
+                print_scan(fonts);
             }
             return finish(result);
         };
@@ -366,6 +392,9 @@ fn main() -> ExitCode {
             password,
         };
         return report(convert(&input, folder, format, &options, &cancel));
+    }
+    if describes {
+        return report(describe(&input, password.as_ref(), &cancel));
     }
     report(inspect(&input, password.as_ref(), &cancel))
 }

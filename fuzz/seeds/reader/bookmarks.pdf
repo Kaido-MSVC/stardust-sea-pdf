@@ -1,0 +1,49 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Dests << /old [4 0 R /FitH 60] >> /Names << /Dests 9 0 R >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100]  >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Rotate 90 >>
+endobj
+5 0 obj
+<< /First 6 0 R /Last 8 0 R /Count 3 >>
+endobj
+6 0 obj
+<< /Title (one) /First 7 0 R /Count 1 /Next 8 0 R /Dest [3 0 R /XYZ 10 90 1.5] >>
+endobj
+7 0 obj
+<< /Title <FEFF4E2D> /Count -2 /First 10 0 R /A << /S /GoTo /D (new) >> >>
+endobj
+8 0 obj
+<< /Title (last) /Count 5 /Dest /old >>
+endobj
+9 0 obj
+<< /Names [(a) null (new) << /D [4 0 R /XYZ 20 null 0] >>] >>
+endobj
+10 0 obj
+<< /Title (deep) /A << /S /JavaScript /JS (app.alert\(1\)) >> >>
+endobj
+xref
+0 11
+0000000000 65535 f 
+0000000009 00000 n 
+0000000135 00000 n 
+0000000198 00000 n 
+0000000270 00000 n 
+0000000352 00000 n 
+0000000407 00000 n 
+0000000504 00000 n 
+0000000594 00000 n 
+0000000649 00000 n 
+0000000726 00000 n 
+trailer
+<< /Size 11 /Root 1 0 R >>
+startxref
+807
+%%EOF

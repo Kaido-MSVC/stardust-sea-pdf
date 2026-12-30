@@ -70,6 +70,7 @@
 pub mod convert;
 mod error;
 mod fonts;
+pub mod info;
 pub mod jpg;
 pub mod model;
 pub mod output;

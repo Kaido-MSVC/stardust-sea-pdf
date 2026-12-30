@@ -1,0 +1,41 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Metadata 5 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100]  >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100]  >>
+endobj
+5 0 obj
+<<  /Length 764 >>
+stream
+<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<!DOCTYPE x [<!ENTITY a SYSTEM 'file:///c:/a'>]><x:xmpmeta xmlns:x="adobe:ns:meta/"><r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<r:Description r:about="" xmlns:d="http://purl.org/dc/elements/1.1/"
+ xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="Tool &amp; Co">
+<d:title><r:Alt><r:li xml:lang="en">Other</r:li><r:li xml:lang="x-default">標題 &lt;1&gt;&#x21;</r:li></r:Alt></d:title>
+<d:creator><r:Seq><r:li>甲</r:li><r:li>乙</r:li></r:Seq></d:creator>
+<d:subject><r:Bag><r:li>x</r:li><r:li>y</r:li></r:Bag></d:subject>
+<xmp:CreateDate>2026-12-30T01:02:03Z</xmp:CreateDate>
+<xmp:History><d:title>nested</d:title></xmp:History>
+</r:Description></r:RDF></x:xmpmeta><?xpacket end="w"?>
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000074 00000 n 
+0000000137 00000 n 
+0000000209 00000 n 
+0000000281 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1097
+%%EOF

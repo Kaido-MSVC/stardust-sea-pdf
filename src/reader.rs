@@ -1,4 +1,4 @@
-//! 開啟一次，逐頁讀取文字。
+//! 開啟一次，逐頁讀取文字、連結與文件資訊。
 //!
 //! ```
 //! use std::sync::atomic::AtomicBool;
@@ -22,6 +22,8 @@
 //! # }
 //! ```
 
+use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use stardust_sea_pdf_engine::content::Warning;
@@ -29,6 +31,7 @@ use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::{Limits, Password};
 
 use crate::error::{Error, Result};
+use crate::info::{Attachment, Info, PageLinks};
 use crate::text::{self, PageText};
 
 /// 已開啟的 PDF。回傳的資料都不借用它。
@@ -39,6 +42,9 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// 附件內容的上限，128 MiB。
+    pub const MAX_ATTACHMENT_BYTES: usize = 128 << 20;
+
     /// 開啟 `input`。沒有加密的檔案不使用 `password`。
     ///
     /// `cancel` 可由其他執行緒設定。取消後改回 `false` 即可繼續使用。
@@ -89,6 +95,62 @@ impl<'a> Reader<'a> {
         let index = self.index(page)?;
         let scene = self.pdf.read_text_scene(index)?;
         text::project(&scene, page, options).map_err(|code| Error::projection(code, page))
+    }
+
+    /// 讀取標題、作者、書籤、頁面標籤與附件清單。
+    ///
+    /// 損壞的部分略過，並列於 [`Info::warnings`]。權限設定禁止複製時仍可取得。每次呼叫都重新讀取，
+    /// 請保留結果。
+    ///
+    /// # Errors
+    ///
+    /// 已取消。
+    pub fn info(&mut self) -> Result<Info> {
+        Ok(Info::new(self.pdf.info()?))
+    }
+
+    /// 讀取一頁的所有連結，包含文件內的目的地。`page` 由 1 起算。
+    ///
+    /// 權限設定禁止複製時仍可取得。
+    ///
+    /// # Errors
+    ///
+    /// 沒有這一頁，或已取消。
+    pub fn links(&mut self, page: usize) -> Result<PageLinks> {
+        let index = self.index(page)?;
+        Ok(self.pdf.links(index)?)
+    }
+
+    /// 將附件的內容讀到記憶體，最多 `limit` 個位元組，且不超過 [`Self::MAX_ATTACHMENT_BYTES`]。
+    ///
+    /// `attachment` 須來自同一份文件的 [`Self::info`]。
+    ///
+    /// # Errors
+    ///
+    /// 權限設定禁止複製（[`Error::CopyingProhibited`]）、超過上限（[`Error::LimitExceeded`]）、內容
+    /// 損壞或不完整、使用未支援的功能或已取消。
+    pub fn read_attachment(&mut self, attachment: &Attachment, limit: usize) -> Result<Vec<u8>> {
+        if !self.pdf.allows_copying() {
+            return Err(Error::CopyingProhibited);
+        }
+        let limit = limit.min(Self::MAX_ATTACHMENT_BYTES);
+        Ok(self.pdf.read_attachment(attachment, limit)?)
+    }
+
+    /// 將附件的內容寫入 `out`，說明同 [`Self::read_attachment`]。內容完整時才開始寫入。
+    ///
+    /// # Errors
+    ///
+    /// 與 [`Self::read_attachment`] 相同，或寫入失敗。寫入失敗時，[`Error::Write`] 的路徑是空的。
+    pub fn write_attachment(
+        &mut self,
+        attachment: &Attachment,
+        mut out: impl Write,
+        limit: usize,
+    ) -> Result<()> {
+        let bytes = self.read_attachment(attachment, limit)?;
+        let written = out.write_all(&bytes);
+        written.map_err(|error| Error::write(Path::new(""), error))
     }
 
     pub(crate) fn cancel(&self) -> &'a AtomicBool {

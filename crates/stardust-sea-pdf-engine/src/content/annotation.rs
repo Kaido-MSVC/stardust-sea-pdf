@@ -25,9 +25,9 @@ const MAX_WARNINGS: usize = 64;
 const MAX_ADDRESS: usize = 2048;
 
 const INVISIBLE: i64 = 1;
-const HIDDEN: i64 = 1 << 1;
+pub(crate) const HIDDEN: i64 = 1 << 1;
 const NO_ROTATE: i64 = 1 << 4;
-const NO_VIEW: i64 = 1 << 5;
+pub(crate) const NO_VIEW: i64 = 1 << 5;
 const PUSH_BUTTON: i64 = 1 << 16;
 
 /// 註解的類型。表單欄位另依欄位種類區分。
@@ -396,7 +396,7 @@ fn text_string(bytes: &[u8]) -> Option<String> {
 }
 
 /// 位址規定為 ASCII。非 ASCII 的位元組改以百分號編碼。
-fn address(bytes: &[u8]) -> Option<String> {
+pub(crate) fn address(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() || bytes.len() > MAX_ADDRESS {
         return None;
     }

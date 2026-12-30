@@ -8,7 +8,8 @@ use std::sync::atomic::AtomicBool;
 
 use super::is_pdf_whitespace;
 use super::object::{
-    Dict, Meter, ObjectRef, Parser, Value, cancelled, digits, field, push, required, stream_bytes,
+    Dict, MAX_TOKENS, Meter, ObjectRef, Parser, Value, cancelled, digits, field, push, required,
+    stream_bytes,
 };
 use super::rebuild::{self, Found};
 use super::security::{Cipher, Method, Usage};
@@ -393,6 +394,62 @@ impl<'a> Resolver<'a> {
         self.next_page();
     }
 
+    /// 執行與頁面內容無關的讀取。用量另外計算，讀取過的物件不保留，之後讀取頁面不受影響。
+    pub(crate) fn detached<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        let objects = std::mem::take(&mut self.objects);
+        let recycles = std::mem::replace(&mut self.recycles, true);
+        let (budget, usage) = (self.budget.clone(), self.meter.usage());
+        self.meter.renew();
+        // 舊的產生器會在資訊字典重複寫出標題等欄位。
+        self.meter.takes_last = true;
+        self.next_page();
+        let output = read(self);
+        self.meter.takes_last = false;
+        self.objects = objects;
+        self.recycles = recycles;
+        self.budget = budget;
+        self.meter.resume(usage);
+        self.take_feature();
+        self.take_partial();
+        self.next_page();
+        output
+    }
+
+    /// 用量較多時釋放已讀取的物件，並重新計算。回傳釋放的語法單位。
+    pub(crate) fn recycle(&mut self) -> usize {
+        const MAX_KEPT: usize = 1 << 14;
+        if self.meter.spent() < MAX_TOKENS / 2 && self.objects.len() < MAX_KEPT {
+            return 0;
+        }
+        self.renew()
+    }
+
+    /// 釋放已讀取的物件，並重新計算用量。回傳釋放的語法單位。
+    pub(crate) fn renew(&mut self) -> usize {
+        let used = self.meter.spent();
+        self.next_object();
+        used
+    }
+
+    /// 附件的內容，最多 `limit` 個位元組。只能解出一部分時視為損壞。
+    pub(crate) fn attachment(&mut self, id: ObjectRef, limit: usize) -> Result<Decoded<'a>> {
+        let object = self.dereference(id)?;
+        let whole = self.budget.limits.stream;
+        self.budget.limits.stream = whole.min(limit);
+        self.take_partial();
+        let decoded = self.filtered(&object, Usage::Attachment, None);
+        self.budget.limits.stream = whole;
+        let decoded = decoded?;
+        if self.take_partial() {
+            return Err(Error::Malformed);
+        }
+        // 沒有濾鏡的內容不計入解壓縮的用量。
+        if decoded.len() > limit {
+            return Err(Error::Limit);
+        }
+        Ok(decoded)
+    }
+
     pub(crate) fn resolve(&mut self, id: ObjectRef) -> Result<Object<'a>> {
         cancelled(self.meter.cancel)?;
         if let Some(object) = self.objects.get(&id) {
@@ -763,7 +820,7 @@ impl<'a> Resolver<'a> {
         object: &Object<'a>,
         expected: Option<(usize, usize)>,
     ) -> Result<Decoded<'a>> {
-        let decoded = self.filtered(object, expected);
+        let decoded = self.filtered(object, Usage::Content, expected);
         // 不支援的濾鏡已有說明，其餘只會來自圖片本身的編碼。
         if matches!(decoded, Err(Error::Unsupported)) && self.feature.borrow().is_none() {
             return Err(self.unsupported("JBIG2 的延伸編碼"));
@@ -774,9 +831,10 @@ impl<'a> Resolver<'a> {
     fn filtered(
         &mut self,
         object: &Object<'a>,
+        usage: Usage,
         expected: Option<(usize, usize)>,
     ) -> Result<Decoded<'a>> {
-        let raw = match self.data(object)? {
+        let raw = match self.opened(object, usage)? {
             Decoded::Borrowed(raw) => raw,
             Decoded::Owned(data) => return self.decrypted(object, data, expected),
         };

@@ -12,6 +12,7 @@ use crate::content::{Interpreter, Scene, Warning, WarningCause};
 use crate::filters::Decoded;
 use crate::font::installed::InstalledFonts;
 use crate::font::name;
+use crate::info::{Attachment, DocumentInfo, Names, PageLinks, Walker};
 use crate::password::{Access, Password};
 use crate::render::numeric::Trace;
 use crate::syntax::number::Decimal;
@@ -183,6 +184,8 @@ pub struct PdfDocument<'a> {
     warnings: Vec<Warning>,
     /// 頁面清單指到索引沒有列出的物件數。
     unlisted: usize,
+    /// 具名目的地，首次使用時讀取。
+    names: Option<Rc<Names>>,
 }
 
 type SharedContents<'a> = HashMap<ObjectRef, SharedContent<'a>>;
@@ -450,6 +453,74 @@ impl<'a> PdfDocument<'a> {
             Ok(scene) => Ok(TextScene { scene, cells }),
             Err(error) => Err(self.explained(error)),
         }
+    }
+
+    /// 讀取標題、書籤、頁面標籤與附件清單等資訊。
+    ///
+    /// 損壞或超過上限的部分略過，並列於 [`DocumentInfo::warnings`]。不受
+    /// [`Self::allows_copying`] 限制。
+    ///
+    /// # Errors
+    ///
+    /// 已取消。
+    pub fn info(&mut self) -> std::result::Result<DocumentInfo, ReadError> {
+        let (pages, names, version) = (&self.pages, &mut self.names, self.structure.version);
+        let read = self
+            .resolver
+            .detached(|resolver| Walker::new(resolver, pages, names).document(version));
+        read.map_err(|code| read_error(code, self.structure.startxref))
+    }
+
+    /// 讀取一頁的所有連結，包含文件內的目的地。損壞的部分略過並警告。
+    ///
+    /// # Errors
+    ///
+    /// 沒有這一頁，或已取消。
+    pub fn links(&mut self, index: usize) -> std::result::Result<PageLinks, ReadError> {
+        let (pages, names) = (&self.pages, &mut self.names);
+        let read = if index < pages.len() {
+            self.resolver
+                .detached(|resolver| Walker::new(resolver, pages, names).links(index))
+        } else {
+            Err(Error::PageIndex)
+        };
+        read.map_err(|code| ReadError {
+            page_index: Some(index),
+            ..read_error(code, self.structure.startxref)
+        })
+    }
+
+    /// 讀取附件的內容，已解密並解壓縮，最多 `limit` 個位元組。
+    ///
+    /// `attachment` 須來自同一份文件的 [`Self::info`]。不檢查 [`Self::allows_copying`]，由呼叫端
+    /// 決定。
+    ///
+    /// # Errors
+    ///
+    /// 內容損壞或不完整、使用未支援的功能、超過上限或已取消。
+    pub fn read_attachment(
+        &mut self,
+        attachment: &Attachment,
+        limit: usize,
+    ) -> std::result::Result<Vec<u8>, ReadError> {
+        let id = attachment.stream;
+        self.resolver.detached(|resolver| {
+            let read = resolver.attachment(id, limit).and_then(|data| {
+                let mut bytes = Vec::new();
+                let reserved = bytes.try_reserve_exact(data.len());
+                reserved.map_err(|_| Error::Limit)?;
+                bytes.extend_from_slice(&data);
+                Ok(bytes)
+            });
+            read.map_err(|code| {
+                let mut error = object_error(resolver, id, code);
+                if code == Error::Limit {
+                    resolver.take_exceeded();
+                    error.feature = Some(format!("附件超過 {limit} 個位元組"));
+                }
+                error
+            })
+        })
     }
 
     /// 超過上限時附上項目名稱。
@@ -812,6 +883,7 @@ impl<'a> PageTree<'a> {
                 .flatten()
                 .collect(),
             unlisted: self.unlisted,
+            names: None,
         }
     }
 

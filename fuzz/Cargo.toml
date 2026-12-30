@@ -92,3 +92,10 @@ path = "fuzz_targets/cmap.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "reader"
+path = "fuzz_targets/reader.rs"
+test = false
+doc = false
+bench = false

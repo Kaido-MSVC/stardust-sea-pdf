@@ -18,7 +18,7 @@ use crate::syntax::resolver::{Resolver, printable};
 use crate::text::Cell;
 use crate::{Cluster, Error, Geometry, Limits, Mapping, Result, Source};
 
-mod annotation;
+pub(crate) mod annotation;
 mod layers;
 mod pattern;
 mod recover;
