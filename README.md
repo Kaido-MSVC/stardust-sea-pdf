@@ -165,7 +165,33 @@ if let Some(selected) = page.select([72., 90.], [300., 130.]) {
 
 - 頁碼由 1 起算。範圍是 `PageText::chars` 的索引，每個索引是一個 Unicode 字元，不是位元組或 UTF-16 位置。
 - 每個字元有四個角的座標、書寫方向、字級、來源與是否可見。補上的空白與換行以 `Char::is_generated` 分辨。
-- 看不見的文字預設包含在內，`Options::invisible` 可以排除。
+- 看不見的文字預設包含在內，可以排除：
+
+```rust,no_run
+use std::sync::atomic::AtomicBool;
+use stardust_sea_pdf::reader::Reader;
+use stardust_sea_pdf::text::{Invisible, Mapping, Options, PageWarning};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let pdf = std::fs::read("input.pdf")?;
+let cancel = AtomicBool::new(false);
+let mut reader = Reader::open(&pdf, None, &cancel)?;
+let options = Options {
+    invisible: Invisible::Exclude,
+    ..Options::default()
+};
+let page = reader.page_text(1, &options)?;
+let replaced = page.chars().iter().filter(|found| found.source == Mapping::ActualText);
+println!("{} 個字來自替代文字", replaced.count());
+let warnings: &[PageWarning] = page.warnings();
+for warning in warnings.iter().chain(reader.warnings()) {
+    eprintln!("警告：{warning}");
+}
+# Ok(())
+# }
+```
+
+- 可以反覆讀取同一頁，不會耗用整份文件的解碼總量。
 - 搜尋預設不區分大小寫，可以跨行。全形與半形、簡繁、異體字視為不同。全字匹配不限制中日韓文字。
 - 未嵌入的字型不必啟用已安裝字型。沒有文字對照的字不猜測，數量見 `PageText::unmapped`。
 - 整份輸出成純文字時使用 `output::commit_text` 或 `output::write_text`。

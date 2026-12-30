@@ -14,8 +14,17 @@
 
 use std::ops::Range;
 
-use stardust_sea_pdf_engine::Mapping;
-use stardust_sea_pdf_engine::content::Warning;
+/// 文字的來源，見 [`Char::source`]。
+pub use stardust_sea_pdf_engine::Mapping;
+/// [`PageWarning`] 所指的註解或表單欄位的類型。
+pub use stardust_sea_pdf_engine::content::AnnotationKind;
+/// 讀取頁面或開啟文件時的警告。
+///
+/// 與文件資訊的 [`info::Warning`](crate::info::Warning)、轉換的
+/// [`convert::Warning`](crate::convert::Warning) 是不同的型別。
+pub use stardust_sea_pdf_engine::content::Warning as PageWarning;
+/// [`PageWarning`] 的原因。
+pub use stardust_sea_pdf_engine::content::WarningCause as PageWarningCause;
 
 mod order;
 mod project;
@@ -26,7 +35,6 @@ pub use search::{Query, QueryTooLong};
 
 /// 取文字的設定。
 #[derive(Debug, Clone, Default)]
-#[non_exhaustive]
 pub struct Options {
     pub invisible: Invisible,
 }
@@ -158,7 +166,7 @@ pub struct PageText {
     /// 各字元所在的行片段。
     lines: Vec<usize>,
     unmapped: usize,
-    warnings: Vec<Warning>,
+    warnings: Vec<PageWarning>,
 }
 
 impl PageText {
@@ -188,7 +196,7 @@ impl PageText {
 
     /// 讀取這一頁時略過的內容。
     #[must_use]
-    pub fn warnings(&self) -> &[Warning] {
+    pub fn warnings(&self) -> &[PageWarning] {
         &self.warnings
     }
 

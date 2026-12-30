@@ -26,13 +26,12 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use stardust_sea_pdf_engine::content::Warning;
 use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::{Limits, Password};
 
 use crate::error::{Error, Result};
 use crate::info::{Attachment, Info, PageLinks};
-use crate::text::{self, PageText};
+use crate::text::{self, PageText, PageWarning};
 
 /// 已開啟的 PDF。回傳的資料都不借用它。
 #[derive(Debug)]
@@ -75,11 +74,13 @@ impl<'a> Reader<'a> {
 
     /// 整份文件的警告，例如檔案經過重建，或設有使用限制。
     #[must_use]
-    pub fn warnings(&self) -> &[Warning] {
+    pub fn warnings(&self) -> &[PageWarning] {
         self.pdf.warnings()
     }
 
     /// 讀取一頁的文字。`page` 由 1 起算。
+    ///
+    /// 可以反覆讀取同一頁，不會耗用整份文件的解碼總量。每次呼叫都重新讀取，需要時請保留結果。
     ///
     /// 不需要字形，因此未嵌入的字型不必啟用已安裝字型。沒有 Unicode 對照的字不列出，
     /// 數量見 [`PageText::unmapped`]。
@@ -158,7 +159,7 @@ impl<'a> Reader<'a> {
     }
 
     /// 無法讀取的頁面所附的警告。
-    pub(crate) fn blank_warnings(&self, page: usize) -> Result<Vec<Warning>> {
+    pub(crate) fn blank_warnings(&self, page: usize) -> Result<Vec<PageWarning>> {
         Ok(self.pdf.blank_scene(self.index(page)?)?.warnings)
     }
 

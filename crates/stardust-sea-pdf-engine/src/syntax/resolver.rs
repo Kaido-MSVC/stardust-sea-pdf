@@ -98,6 +98,55 @@ pub(crate) struct Resolver<'a> {
     recycles: bool,
 }
 
+/// 整份文件累計的額度，用完後就不能再讀取。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Totals {
+    /// 讀取與解碼的位元組數。
+    pub(crate) left: u64,
+    /// 尋找 `endstream` 的位元組數。
+    pub(crate) search: usize,
+    /// 復原串流的工作量。
+    pub(crate) repair: usize,
+}
+
+impl Totals {
+    /// 逐項計算。
+    fn with(
+        self,
+        other: Self,
+        large: fn(u64, u64) -> u64,
+        small: fn(usize, usize) -> usize,
+    ) -> Self {
+        Self {
+            left: large(self.left, other.left),
+            search: small(self.search, other.search),
+            repair: small(self.repair, other.repair),
+        }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        self.with(other, u64::saturating_add, usize::saturating_add)
+    }
+
+    fn minus(self, other: Self) -> Self {
+        self.with(other, u64::saturating_sub, usize::saturating_sub)
+    }
+
+    fn max(self, other: Self) -> Self {
+        self.with(other, u64::max, usize::max)
+    }
+}
+
+/// 另外計算用量期間，暫時保存的狀態。
+#[derive(Debug)]
+pub(crate) struct Aside<'a> {
+    objects: HashMap<ObjectRef, Object<'a>>,
+    recycles: bool,
+    /// 語法用量。
+    usage: [usize; 2],
+    totals: Totals,
+}
+
 /// 重建索引的文件才需要的資料。
 #[derive(Debug)]
 struct Rebuilt {
@@ -396,23 +445,65 @@ impl<'a> Resolver<'a> {
 
     /// 執行與頁面內容無關的讀取。用量另外計算，讀取過的物件不保留，之後讀取頁面不受影響。
     pub(crate) fn detached<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
-        let objects = std::mem::take(&mut self.objects);
-        let recycles = std::mem::replace(&mut self.recycles, true);
-        let (budget, usage) = (self.budget.clone(), self.meter.usage());
-        self.meter.renew();
+        let budget = self.budget.clone();
+        let aside = self.set_aside(Totals::default());
         // 舊的產生器會在資訊字典重複寫出標題等欄位。
         self.meter.takes_last = true;
         self.next_page();
         let output = read(self);
         self.meter.takes_last = false;
-        self.objects = objects;
-        self.recycles = recycles;
         self.budget = budget;
-        self.meter.resume(usage);
+        self.restore(aside, Totals::default());
         self.take_feature();
         self.take_partial();
         self.next_page();
         output
+    }
+
+    /// 開始讀取可能重複讀取的內容，直到 [`Self::restore`]。
+    ///
+    /// 語法用量另外計算，讀取過的物件不保留。`spent` 是同樣的內容先前計入的用量，先行歸還，
+    /// 因此重讀時可用的額度與第一次相同。
+    pub(crate) fn set_aside(&mut self, spent: Totals) -> Aside<'a> {
+        let aside = Aside {
+            objects: std::mem::take(&mut self.objects),
+            recycles: std::mem::replace(&mut self.recycles, true),
+            usage: self.meter.usage(),
+            totals: self.totals().plus(spent),
+        };
+        self.meter.renew();
+        self.set_totals(aside.totals);
+        aside
+    }
+
+    /// 回到 [`Self::set_aside`] 之前的狀態，並由整份文件的額度扣除 `spent`。
+    pub(crate) fn restore(&mut self, aside: Aside<'a>, spent: Totals) {
+        self.objects = aside.objects;
+        self.recycles = aside.recycles;
+        self.meter.resume(aside.usage);
+        self.set_totals(aside.totals.minus(spent));
+    }
+
+    /// [`Self::set_aside`] 之後的用量，至少為 `spent`。
+    pub(crate) fn spent_since(&self, aside: &Aside<'a>, spent: Totals) -> Totals {
+        aside.totals.minus(self.totals()).max(spent)
+    }
+
+    /// 還剩下的額度。
+    pub(crate) fn totals(&self) -> Totals {
+        Totals {
+            left: self.budget.left,
+            search: self.search,
+            repair: self.rebuilt.as_ref().map_or(0, |rebuilt| rebuilt.work),
+        }
+    }
+
+    pub(crate) fn set_totals(&mut self, totals: Totals) {
+        self.budget.left = totals.left;
+        self.search = totals.search;
+        if let Some(rebuilt) = &mut self.rebuilt {
+            rebuilt.work = totals.repair;
+        }
     }
 
     /// 用量較多時釋放已讀取的物件，並重新計算。回傳釋放的語法單位。
@@ -1018,6 +1109,17 @@ impl<'a> Resolver<'a> {
     pub(crate) fn charge_image(&mut self, encoded: usize, pixels: usize) -> Result<()> {
         self.budget.charge_encoded(encoded, self.meter.cancel)?;
         self.budget.charge(&mut 0, pixels, self.meter.cancel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn syntax_usage(&self) -> [usize; 2] {
+        self.meter.usage()
+    }
+
+    /// 已快取的物件與物件串流。
+    #[cfg(test)]
+    pub(crate) fn cached(&self) -> [usize; 2] {
+        [self.objects.len(), self.streams.len()]
     }
 
     pub(crate) fn buffer_usage(&self) -> BufferUsage {

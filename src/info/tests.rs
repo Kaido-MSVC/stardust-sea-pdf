@@ -480,3 +480,56 @@ fn repeated_strings_do_not_multiply() {
     assert_eq!(found.bookmarks.len(), count);
     assert_eq!(shown(&found), ["書籤超過處理上限，只列出前面的部分"]);
 }
+
+/// 由 qpdf 產生的檔案，內容見 `scripts/info/fixtures.py`。
+#[test]
+fn files_written_by_qpdf_keep_their_labels_and_attachments() {
+    let cancel = AtomicBool::new(false);
+    let plain = include_bytes!("../../tests/fixtures/qpdf/plain.pdf").as_slice();
+    let locked = include_bytes!("../../tests/fixtures/qpdf/aes-256.pdf").as_slice();
+    let text = "附件內容：測試\n".repeat(50).into_bytes();
+    let data: Vec<u8> = (0..5000_u32)
+        .map(|index| u8::try_from((index * 7 + index / 256) % 256).expect("位元組"))
+        .collect();
+    let expected = [
+        ("說明文件.txt", Some("中文說明"), "text/plain", text),
+        ("data.bin", None, "application/octet-stream", data),
+        ("empty.txt", None, "text/plain", Vec::new()),
+        (
+            "../上層/資料.csv",
+            Some("路徑"),
+            "text/csv",
+            b"1,2\n".to_vec(),
+        ),
+    ];
+    let open = Reader::open(locked, None, &cancel);
+    assert!(matches!(open, Err(Error::PasswordRequired)));
+    for (pdf, password) in [
+        (plain, None),
+        (locked, Some("user")),
+        (locked, Some("owner")),
+    ] {
+        let password = password.map(|text| Password::new(text).expect("密碼"));
+        let mut reader = Reader::open(pdf, password.as_ref(), &cancel).expect("開啟");
+        let info = reader.info().expect("資訊");
+        assert_eq!(
+            info.page_labels,
+            ["i", "ii", "1", "2", "附錄-7", "AA", "第IV", "封底"]
+        );
+        assert_eq!(info.warnings, []);
+        assert_eq!(info.attachments.len(), expected.len());
+        for (found, (name, description, kind, bytes)) in info.attachments.iter().zip(&expected) {
+            assert_eq!(found.name, *name);
+            assert_eq!(found.description.as_deref(), *description, "{name}");
+            assert_eq!(found.media_type.as_deref(), Some(*kind), "{name}");
+            assert_eq!(found.size, u64::try_from(bytes.len()).ok(), "{name}");
+            for date in [&found.created, &found.modified] {
+                let found = date.as_ref().expect("日期");
+                assert_eq!(found.raw, "D:20261230120000+08'00'");
+                assert_eq!(found.parsed.expect("可解析").offset, Some(480));
+            }
+            let read = reader.read_attachment(found, 1 << 20).expect("內容");
+            assert!(read == *bytes, "{name}：{} 位元組", read.len());
+        }
+    }
+}

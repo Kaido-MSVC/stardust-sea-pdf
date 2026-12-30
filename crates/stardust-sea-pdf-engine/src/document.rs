@@ -17,7 +17,7 @@ use crate::password::{Access, Password};
 use crate::render::numeric::Trace;
 use crate::syntax::number::Decimal;
 use crate::syntax::object::{Dict, Value, field, push, required};
-use crate::syntax::resolver::{Presence, Resolver};
+use crate::syntax::resolver::{Presence, Resolver, Totals};
 use crate::syntax::xref::MAX_ENTRIES;
 use crate::syntax::{self, FileStructure, ObjectRef, StructureError};
 use crate::text::{Cell, TextScene};
@@ -186,6 +186,8 @@ pub struct PdfDocument<'a> {
     unlisted: usize,
     /// 具名目的地，首次使用時讀取。
     names: Option<Rc<Names>>,
+    /// 各頁讀取文字時計入整份文件的用量。
+    spent: HashMap<usize, Totals>,
 }
 
 type SharedContents<'a> = HashMap<ObjectRef, SharedContent<'a>>;
@@ -441,18 +443,26 @@ impl<'a> PdfDocument<'a> {
 
     /// 只解譯頁面的文字，不建立輪廓，也不解碼圖片。差別見 [`TextScene`]。
     ///
-    /// 不檢查 [`Self::allows_copying`]，由呼叫端決定。
+    /// 不檢查 [`Self::allows_copying`]，由呼叫端決定。重讀同一頁不會再次計入整份文件的解碼總量。
     ///
     /// # Errors
     ///
     /// 與 [`Self::read_scene`] 相同。
     pub fn read_text_scene(&mut self, index: usize) -> std::result::Result<TextScene, ReadError> {
         let mut cells = ManagedVec::new(&self.resolver.pool());
+        let spent = self.spent.get(&index).copied().unwrap_or_default();
+        let aside = self.resolver.set_aside(spent);
         let read = self.read_page(index, None, Some(&mut cells));
-        match read {
-            Ok(scene) => Ok(TextScene { scene, cells }),
-            Err(error) => Err(self.explained(error)),
+        let read = read.map_err(|error| self.explained(error));
+        let spent = self.resolver.spent_since(&aside, spent);
+        self.resolver.restore(aside, spent);
+        if index < self.pages.len() {
+            self.spent.insert(index, spent);
         }
+        Ok(TextScene {
+            scene: read?,
+            cells,
+        })
     }
 
     /// 讀取標題、書籤、頁面標籤與附件清單等資訊。
@@ -884,6 +894,7 @@ impl<'a> PageTree<'a> {
                 .collect(),
             unlisted: self.unlisted,
             names: None,
+            spent: HashMap::new(),
         }
     }
 
@@ -1274,6 +1285,9 @@ fn rotation(value: &Value) -> Result<Rotation> {
         _ => Err(Error::InvalidGeometry),
     }
 }
+
+#[cfg(test)]
+mod repeat_tests;
 
 #[cfg(test)]
 mod replay_tests {

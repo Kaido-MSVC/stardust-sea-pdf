@@ -22,7 +22,7 @@
 |---|---|
 | `reader::Reader` | `open`、`page_count`、`allows_copying`、`warnings`、`page_text`、`info`、`links`、`read_attachment`、`write_attachment` |
 | `text::PageText` | `number`、`size`、`chars`、`unmapped`、`warnings`、`text`、`text_in`、`find`、`quads`、`nearest`、`select`、`to_pixels` |
-| `text` 的其他型別 | `Options`、`Invisible`、`Query`、`QueryTooLong`、`Char`、`Quad`、`Span`、`Nearest` |
+| `text` 的其他型別 | `Options`、`Invisible`、`Query`、`QueryTooLong`、`Char`、`Quad`、`Span`、`Nearest`、`Mapping`、`PageWarning`、`PageWarningCause`、`AnnotationKind` |
 | `info` | `Info`、`Bookmark`、`Target`、`Destination`、`View`、`ActionKind`、`PageLink`、`PageLinks`、`Attachment`、`Date`、`DateTime`、`Warning`、`Part`、`Cause` |
 | `output` | `write_text`、`commit_text` |
 | `Error` | `NoSuchPage(usize)` |
@@ -43,7 +43,7 @@
 1. **預覽頁的搜尋與選取**：為開啟中的檔案建立一個 `Reader`，它借用 PDF 的位元組，因此兩者要放在同一個工作執行緒。`page_text` 的結果擁有自己的資料，可以傳給介面執行緒並快取。
 2. **反白**：以 `PageText::to_pixels(corner, [寬, 高])` 換算，傳入目前顯示的圖片大小。每個 `Quad` 有四個角，請畫成多邊形，旋轉的文字才會正確。
 3. **滑鼠選取**：把滑鼠位置換算回 pt（除以圖片寬高，再乘以 `size()`），交給 `select`。複製時使用 `Span::text`。
-4. **搜尋整份文件**：逐頁呼叫 `page_text` 與 `find`，在兩頁之間更新進度。以 `cancel` 取消。
+4. **搜尋整份文件**：逐頁呼叫 `page_text` 與 `find`，在兩頁之間更新進度。以 `cancel` 取消。同一頁可以反覆讀取，不會用完整份文件的額度。
 5. **目錄與連結**：`Info::bookmarks` 直接對應樹狀清單，`Destination::page` 由 1 起算。位置為 `None` 時只換頁。
 6. **附件**：先以 `read_attachment` 讀取，再由使用者在存檔對話方塊決定位置。檔名只能當作顯示與建議名稱，必須先移除路徑與不合法的字元。
 7. **外部連結**：開啟 `Target::Uri` 前檢查通訊協定，只允許 `http`、`https` 與 `mailto`，並先顯示位址。
@@ -66,7 +66,7 @@
 - 以 `Named` 動作換頁的連結，PDFium 不提供種類，本專案列為 `ActionKind::Named`。
 - 一個連結的目的地 PDFium 沒有解析，本專案解析到第 1 頁。
 
-這 27 份檔案都沒有頁面標籤與附件，兩者只以合成檔測試。
+這 27 份檔案都沒有頁面標籤與附件。兩者以合成檔測試，並以 qpdf 12.4.2 產生的檔案核對清單、標籤與附件的位元組，包含中文檔名與 AES-256 加密（`scripts/info/fixtures.py`）。
 
 ### 效能
 
@@ -564,6 +564,8 @@ Visual Studio 正在更新時，腳本會找不到 AddressSanitizer 的執行環
 
 - 上述 0.13 至 0.16 完成。
 - pdfword 已實際使用一段時間。
+- 檢查 `Mapping` 是否加上 `non_exhaustive`。
+- 檢查主套件的公開介面還有哪些型別只能由 `engine` 取得，例如 `Dpi` 與 `InstalledFonts`。
 - 引擎的公開介面已檢查，包含 `Error` 是否加上 `non_exhaustive`、`Scene` 的哪些欄位要保證穩定。
 - 0.15 設計修改 PDF 的架構時，已考慮日後的表單填寫與內容編輯。
 
