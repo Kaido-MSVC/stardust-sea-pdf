@@ -1,12 +1,59 @@
 # 交接紀錄
 
-2026-12-28，版本 0.12.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-30，已公開的版本為 0.12.0，0.13.0 的程式已完成，尚未改版本號、建立標籤與推送。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
-- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，輸出解密後的 PDF 見 [ADR-031](docs/adr/ADR-031.md)，支援範圍見 [README](README.md)。
+- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，輸出解密後的 PDF 見 [ADR-031](docs/adr/ADR-031.md)，CMap 與合成粗體見 [ADR-032](docs/adr/ADR-032.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
 - 標籤 v0.1.0 至 v0.12.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.13.0 的變更
+
+支援預先定義與內嵌的 CMap，並以一般字型合成粗體。規則、資料來源與加粗量的依據見 [ADR-032](docs/adr/ADR-032.md)。
+
+| 項目 | 0.12.0 | 0.13.0 |
+|---|---|---|
+| ISO 32000-1 表 118 的 CMap（例如 ETen-B5-H） | 文字全部略過 | 支援全部 59 個 |
+| `Encoding` 是內嵌的 CMap 串流 | 文字全部略過 | 支援，含上層與 notdef 範圍 |
+| 沒有 `ToUnicode` 的 Adobe-GB1、CNS1、Japan1、Korea1 字型 | 文字遺失 | 由字碼或 CID 得知文字 |
+| 未嵌入的「標楷體,Bold」，使用已安裝字型 | 略過並警告 | 有粗體時使用粗體，否則由一般字型合成 |
+| 未嵌入、描述子宣告粗體，找到的字型不是粗體 | 以一般粗細繪製 | 合成粗體 |
+
+27 份測試檔沒有使用這些功能，DOCX、ODT、Markdown 與 JPG（預設與 `--system-fonts`）與 0.12.0 逐位元組相同。
+
+### 公開介面的變化
+
+- `FontSubstitution` 新增 `synthetic_bold: bool`。這個型別是 `non_exhaustive`，既有的程式可照常編譯。
+- 命令列的「替代字型」一行在合成時加上「（合成粗體）」。
+- 沒有移除或改變既有的函式。
+
+行為的變化：
+
+- `Cluster::code` 可能是 1 至 4 個位元組，先前複合字型固定為 2 個。
+- `Cluster::cid` 是真正的 CID，可能與字碼不同。
+- 由編碼或字集得知的文字，`Mapping` 為 `Encoding`。
+
+### pdfword 升級時要改的地方
+
+1. 標籤改為 `v0.13.0`（建立後）。既有的轉換程式不必修改。
+2. 第三方授權須加入 Adobe 的兩份 BSD-3-Clause 聲明，全文在 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 的「Adobe CMap resources」與「Adobe mapping resources for PDF」。內嵌資料會編入執行檔，因此散布執行檔時必須附上。
+3. 顯示替代字型時，`synthetic_bold` 為 `true` 的項目可標示為合成粗體。
+4. 執行檔約增加 0.5 MB。
+5. 先前文字遺失而須改用其他方式處理的中文檔案，可以重新轉換。
+
+### 效能
+
+27 份測試檔，每份取三次中最快的一次，含程式啟動：
+
+| 輸出 | 0.12.0 | 0.13.0 | 峰值工作集（最大的一份） |
+|---|---|---|---|
+| DOCX | 4.05 s | 4.07 s | 50.2 MiB，相同 |
+| JPG 144 DPI | 9.36 s | 9.77 s | 43.5 MiB，相同 |
+
+2,000 個不同的標楷體字轉成 JPG，一般為 0.62 秒，合成粗體為 1.34 秒，峰值都在 37 MiB 以內。
+
+工具：`scripts/cmap` 產生內嵌資料並核對 Adobe 原始檔，`scripts/bold/compare.py` 與 PDFium 並排比較合成粗體。
 
 ## 0.12.0 的變更
 
@@ -388,6 +435,7 @@ pwsh -File scripts/fuzz.ps1 -Target convert -Seconds 240
 pwsh -File scripts/fuzz.ps1 -Target jbig2 -Seconds 180
 pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
 pwsh -File scripts/fuzz.ps1 -Target decrypt -Seconds 180
+pwsh -File scripts/fuzz.ps1 -Target cmap -Seconds 180
 ```
 
 比較版本速度時，請用程式印出的階段耗時或處理器週期。剛建立的執行檔每次啟動可能多出約 60 ms，與程式碼無關。
@@ -396,6 +444,10 @@ pwsh -File scripts/fuzz.ps1 -Target decrypt -Seconds 180
 
 ## 已知限制
 
+- 未嵌入的直排字型不替代。表 118 以外的 CMap（例如 UTF-8 與 `UniJIS2004`）、Adobe-KR 與 Adobe-Manga1 不支援。
+- 字集為 Identity 或不明，而且沒有 `ToUnicode` 的字型仍取不出文字。
+- 不合成斜體。「名稱,BoldItalic」只在找得到「名稱,Italic」時合成粗體。
+- 合成粗體的筆畫交叉處沒有保留空白的規則，筆畫極密的字在小字級仍可能糊在一起。
 - 輸出解密檔時，不保留增量更新的舊版本、trailer 的自訂項目與無法到達的物件。數位簽章會失效。可到達的物件有任何一個無法讀取時整份失敗。
 - 只加密附件的檔案，開啟時仍要求密碼。
 - 重建的檔案可能缺內容。
@@ -423,7 +475,7 @@ pwsh -File scripts/fuzz.ps1 -Target decrypt -Seconds 180
 
 | 版本 | 內容 |
 |---|---|
-| 0.13 | 預先定義的 CMap、合成粗體 |
+| 0.13 | 預先定義的 CMap、合成粗體（程式已完成，尚未發布） |
 | 0.14 | 文字 API（逐字座標、搜尋、選取、反白矩形）、文件資訊（書籤、內部連結、標題與作者、頁面標籤、附件） |
 | 0.15 | 合併、分割、刪除、重排、旋轉頁面 |
 | 0.16 | 其餘漸層類型、合成斜體、產生缺少的表單外觀 |

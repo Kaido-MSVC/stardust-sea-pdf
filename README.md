@@ -247,7 +247,7 @@ stardust-sea-pdf --decrypt <PDF 路徑> <輸出 PDF 路徑> [--password-stdin]
 - `--render-candidate` 輸出 PNG，供驗收比對。
 - `--decrypt` 輸出沒有加密的 PDF。
 - `--password-stdin` 由標準輸入讀取一行 UTF-8 文字作為密碼，前後空白會保留。
-- `--system-fonts` 以已安裝的同名字型繪製未嵌入的字型，並列出替代的字型。預設關閉。
+- `--system-fonts` 以已安裝的同名字型繪製未嵌入的字型，並列出替代的字型，合成粗體另外標示。預設關閉。
 - 每頁的警告會列在結果中，例如沒有畫出的表單欄位。警告不影響結束代碼。
 - 任何一頁未能輸出時，結束代碼不是 0。
 
@@ -265,7 +265,7 @@ Read-Host '密碼' -MaskInput | & $ssp --markdown 輸入.pdf 輸出.md --passwor
 |---|---|---|
 | 檔案結構 | 傳統與串流 xref、物件串流、混合與增量更新。交叉引用損壞時由物件重建一次並警告。常見的瑕疵只略過該處，不存在的頁面物件不算頁面 | 所有頁面都損壞的檔案 |
 | 加密 | RC4（40 至 128 位元）、AES-128 與 AES-256（R5、R6），可輸入密碼，也可輸出解密後的 PDF | 公開金鑰加密、自訂的安全處理程式 |
-| 字型 | 內嵌的 TrueType、CFF、OpenType、Type 1、Type 3，以及 Identity-H 與 Identity-V。未嵌入的字型可選用已安裝的字型 | 只有 CID 而沒有 Unicode 對照的未嵌入字型、合成粗體與斜體、其他預先定義的 CMap |
+| 字型 | 內嵌的 TrueType、CFF、OpenType、Type 1、Type 3，ISO 32000-1 表 118 的 CMap 與內嵌的 CMap。未嵌入的字型可選用已安裝的字型，沒有粗體時由一般字型合成 | 無法得知文字的未嵌入字型、未嵌入的直排字型、合成斜體、表 118 以外的 CMap |
 | 色彩空間 | Device 系列、ICCBased（只依通道數）、CalGray、CalRGB、Indexed、Separation、DeviceN、Lab | |
 | 圖片壓縮 | Flate、LZW、JPEG、CCITT G3 與 G4、JBIG2、JPEG 2000、RunLength、ASCII85、ASCIIHex | JPEG 2000 的高通量編碼、第 2 部分延伸與超過 16 位元的樣本，JBIG2 的 12 個 AT 像素範本與色彩延伸（保留空白的位置並警告） |
 | 圖樣 | 線性與放射漸層、重複圖樣 | 其他類型的漸層（略過並警告） |
@@ -311,7 +311,7 @@ Markdown 的內容（CommonMark 加上 GFM 表格）：
 - 掃描的 PDF 只會得到圖片，沒有文字辨識。
 - 很多層整頁半透明群組重疊時會很慢。
 
-完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md)、[ADR-026](docs/adr/ADR-026.md)、[ADR-027](docs/adr/ADR-027.md)、[ADR-028](docs/adr/ADR-028.md)、[ADR-029](docs/adr/ADR-029.md)、[ADR-030](docs/adr/ADR-030.md) 與 [ADR-031](docs/adr/ADR-031.md)。
+完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md)、[ADR-026](docs/adr/ADR-026.md)、[ADR-027](docs/adr/ADR-027.md)、[ADR-028](docs/adr/ADR-028.md)、[ADR-029](docs/adr/ADR-029.md)、[ADR-030](docs/adr/ADR-030.md)、[ADR-031](docs/adr/ADR-031.md) 與 [ADR-032](docs/adr/ADR-032.md)。
 
 ## 資源上限
 
