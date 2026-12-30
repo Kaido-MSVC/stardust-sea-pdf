@@ -415,7 +415,9 @@ fn missing(font: &Font) -> String {
         Absence::Missing(_) => format!("未嵌入的字型 {name}"),
         Absence::NotInstalled => format!("未嵌入也未安裝的字型 {name}"),
         Absence::Unmapped => format!("未嵌入且沒有 Unicode 對照的字型 {name}"),
-        Absence::Substituted(used) => {
+        Absence::Substituted {
+            installed: used, ..
+        } => {
             format!("未嵌入的字型 {name}（已安裝的 {used} 缺少部分字形）")
         }
     }
@@ -837,28 +839,26 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
     }
 
     fn note_substitution(&mut self, font: &Font) -> Result<()> {
-        let Absence::Substituted(installed) = font.absence() else {
+        let Absence::Substituted {
+            installed,
+            synthetic_bold,
+        } = font.absence()
+        else {
             return Ok(());
         };
         let requested = font_name(font);
-        let known = self
-            .substitutions
-            .iter()
-            .any(|known| known.requested == requested && known.installed == *installed);
-        if known {
+        let used = FontSubstitution {
+            requested,
+            installed: installed.clone(),
+            synthetic_bold: *synthetic_bold,
+        };
+        if self.substitutions.contains(&used) {
             return Ok(());
         }
         if self.substitutions.len() >= MAX_SUBSTITUTIONS {
             return Err(Error::Limit);
         }
-        let installed = installed.clone();
-        push(
-            &mut self.substitutions,
-            FontSubstitution {
-                requested,
-                installed,
-            },
-        )
+        push(&mut self.substitutions, used)
     }
 
     fn note_missing(&mut self, font: &Rc<Font>) -> Result<()> {

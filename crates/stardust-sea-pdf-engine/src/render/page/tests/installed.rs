@@ -10,8 +10,8 @@ use crate::candidate::{Dpi, Failure, Page};
 use crate::content::Text;
 use crate::{FontSubstitution, InstalledFonts};
 
-const BOLD: u16 = 1;
-const ITALIC: u16 = 2;
+pub(super) const BOLD: u16 = 1;
+pub(super) const ITALIC: u16 = 2;
 
 pub(super) struct Folder(PathBuf);
 
@@ -44,6 +44,8 @@ impl Drop for Folder {
     }
 }
 
+type Tables = Vec<([u8; 4], Vec<u8>)>;
+
 fn be(values: &[u16]) -> Vec<u8> {
     values
         .iter()
@@ -55,10 +57,10 @@ fn long(value: usize) -> [u8; 4] {
     u32::try_from(value).expect("位移").to_be_bytes()
 }
 
-/// `test.ttf` 的表格。
-fn tables() -> Vec<([u8; 4], Vec<u8>)> {
-    let count = usize::from(u16::from_be_bytes([FONT[4], FONT[5]]));
-    FONT[12..12 + 16 * count]
+/// 合成字型的表格。
+fn tables(font: &[u8]) -> Tables {
+    let count = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    font[12..12 + 16 * count]
         .chunks_exact(16)
         .map(|record| {
             let at = |k: usize| {
@@ -66,7 +68,7 @@ fn tables() -> Vec<([u8; 4], Vec<u8>)> {
                 usize::try_from(u32::from_be_bytes(bytes)).expect("位移")
             };
             let tag = [record[0], record[1], record[2], record[3]];
-            (tag, FONT[at(8)..at(8) + at(12)].to_vec())
+            (tag, font[at(8)..at(8) + at(12)].to_vec())
         })
         .collect()
 }
@@ -121,8 +123,12 @@ fn sfnt(base: usize, tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     font
 }
 
-fn face(names: &[(u16, &str)], style: u16, cmap: Vec<u8>) -> Vec<([u8; 4], Vec<u8>)> {
-    let mut tables = tables();
+fn face(names: &[(u16, &str)], style: u16, cmap: Vec<u8>) -> Tables {
+    face_of(FONT, names, style, cmap)
+}
+
+fn face_of(source: &[u8], names: &[(u16, &str)], style: u16, cmap: Vec<u8>) -> Tables {
+    let mut tables = tables(source);
     let head = tables.iter_mut().find(|(tag, _)| tag == b"head");
     head.expect("head").1[44..46].copy_from_slice(&style.to_be_bytes());
     tables.push((*b"cmap", cmap));
@@ -135,6 +141,15 @@ pub(super) fn font(family: &str, postscript: &str, style: u16, characters: &str)
     let codes: Vec<_> = characters.encode_utf16().collect();
     let names = [(1, family), (6, postscript)];
     sfnt(0, &face(&names, style, cmap_table(1, &codes)))
+}
+
+/// 指定輪廓來源與 `OS/2` 字重的字型。
+pub(super) fn weighted(source: &[u8], family: &str, weight: u16) -> Vec<u8> {
+    let mut tables = face_of(source, &[(1, family), (6, family)], 0, cmap_table(1, &[65]));
+    let mut table = vec![0; 78];
+    table[4..6].copy_from_slice(&weight.to_be_bytes());
+    tables.push((*b"OS/2", table));
+    sfnt(0, &tables)
 }
 
 /// 字型資源為 `/T` 的 16×16 pt 單頁。
@@ -194,6 +209,7 @@ pub(super) fn seen(pdf: &[u8], fonts: Option<Arc<InstalledFonts>>) -> Seen {
             |FontSubstitution {
                  requested,
                  installed,
+                 ..
              }| (requested.clone(), installed.clone()),
         )
         .collect();

@@ -14,6 +14,7 @@ use super::rebuild::{self, Found};
 use super::security::{Cipher, Method, Usage};
 use super::xref::{Entry, MAX_ENTRIES, Xref};
 use crate::buffers::{BufferPool, BufferUsage, ManagedVec};
+use crate::content::FontStyle;
 use crate::content::Layers;
 use crate::filters::Decoded;
 use crate::font::cmaps::Library;
@@ -306,11 +307,21 @@ impl<'a> Resolver<'a> {
     }
 
     /// 依 PDF 的字型名稱讀入已安裝的字型。
-    pub(crate) fn installed_font(&mut self, name: &[u8]) -> Result<Option<installed::Loaded>> {
+    pub(crate) fn installed_font(
+        &mut self,
+        name: &[u8],
+        declared: FontStyle,
+    ) -> Result<Option<installed::Loaded>> {
         let Some(fonts) = &self.installed else {
             return Ok(None);
         };
-        match fonts.load(name, &mut self.font_files, &self.pool, self.meter.cancel) {
+        match fonts.load(
+            name,
+            declared,
+            &mut self.font_files,
+            &self.pool,
+            self.meter.cancel,
+        ) {
             Err(Error::Render) => {
                 Err(self.unsupported(format!("無法讀取的已安裝字型 {}", printable(name))))
             }

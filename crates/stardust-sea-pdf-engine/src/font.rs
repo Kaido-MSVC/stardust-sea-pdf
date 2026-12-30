@@ -1,5 +1,6 @@
 //! 字碼、度量與 `ToUnicode` 對照。
 
+mod bolden;
 mod cmap;
 pub(crate) mod cmaps;
 mod composite;
@@ -68,7 +69,10 @@ pub(crate) enum Absence {
     /// 已啟用已安裝字型，但不知道字碼是哪個字。
     Unmapped,
     /// 以已安裝的字型替代。
-    Substituted(String),
+    Substituted {
+        installed: String,
+        synthetic_bold: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -261,11 +265,14 @@ impl Font {
             self.absence = Absence::Unmapped;
             return Ok(());
         }
-        let Some(found) = resolver.installed_font(&self.name)? else {
+        let Some(found) = resolver.installed_font(&self.name, self.style)? else {
             self.absence = Absence::NotInstalled;
             return Ok(());
         };
-        self.absence = Absence::Substituted(found.name.clone());
+        self.absence = Absence::Substituted {
+            installed: found.name.clone(),
+            synthetic_bold: found.synthetic_bold,
+        };
         // 沒有 Encoding 的 TrueType 字型以字型內建的對照為準。
         let builtin = field(dict, b"Encoding").is_none()
             && self.standard.is_none()

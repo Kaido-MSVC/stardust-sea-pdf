@@ -119,7 +119,15 @@ fn print_page(mut out: impl Write, page: &PageReport) -> io::Result<()> {
     }
     for used in &page.substitutions {
         let (requested, installed) = (&used.requested, &used.installed);
-        writeln!(out, "第 {number} 頁替代字型：{requested} → {installed}")?;
+        let bold = if used.synthetic_bold {
+            "（合成粗體）"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "第 {number} 頁替代字型：{requested} → {installed}{bold}"
+        )?;
     }
     for warning in &page.warnings {
         if warning.cause.is_document_wide() {

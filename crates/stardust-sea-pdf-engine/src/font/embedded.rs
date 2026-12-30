@@ -31,7 +31,7 @@ use crate::{Error, Result};
 use super::hint::Interpreter;
 use super::installed::Loaded;
 use super::type1::Type1;
-use super::{name, with_value};
+use super::{bolden, name, with_value};
 
 #[derive(Debug)]
 pub(super) struct Embedded {
@@ -163,19 +163,7 @@ impl Embedded {
         let Ok(font) = FontRef::new(data) else {
             return FontStyle::default();
         };
-        let style = font
-            .head()
-            .map_or(MacStyle::default(), |head| head.mac_style());
-        let weight = font.os2().map_or(0, |table| table.us_weight_class());
-        FontStyle {
-            bold: match weight {
-                0 => style.contains(MacStyle::BOLD),
-                // 早期字型以 1 至 9 表示 100 至 900。
-                1..=9 => weight >= 6,
-                _ => weight >= 600,
-            },
-            italic: style.contains(MacStyle::ITALIC),
-        }
+        face_style(&font)
     }
 
     pub(super) fn installed(font: Loaded, lookup: Lookup) -> Self {
@@ -210,6 +198,13 @@ impl Embedded {
             (std::env::var_os("P3_OUTLINE_DIR"), &info, &self.program)
         {
             self.export(data, std::path::Path::new(&dir), gid.to_u32(), &pen);
+        }
+        if let (Program::Installed(font), Some((_, units, _))) = (&self.program, &info) {
+            if font.synthetic_bold {
+                pen.path = bolden::embolden(&pen.path, *units, pool, cancel)?;
+                // 加粗後的座標不再來自字型程式。
+                (pen.extra, pen.lattice) = (f64::INFINITY, false);
+            }
         }
         Ok(info.map(|(gid, units, advance)| {
             Rc::new(GlyphOutline {
@@ -373,6 +368,23 @@ impl Embedded {
         }
         let built = Interpreter::new(font, outlines, units, pool, cancel)?;
         Ok(self.interpreter.get_or_init(|| built))
+    }
+}
+
+/// 字型程式標示的樣式。
+pub(super) fn face_style(font: &FontRef<'_>) -> FontStyle {
+    let style = font
+        .head()
+        .map_or(MacStyle::default(), |head| head.mac_style());
+    let weight = font.os2().map_or(0, |table| table.us_weight_class());
+    FontStyle {
+        bold: match weight {
+            0 => style.contains(MacStyle::BOLD),
+            // 早期字型以 1 至 9 表示 100 至 900。
+            1..=9 => weight >= 6,
+            _ => weight >= 600,
+        },
+        italic: style.contains(MacStyle::ITALIC),
     }
 }
 
@@ -738,7 +750,7 @@ impl Implied {
 }
 
 /// 上游的座標沒有負零，因此逐位元比較等同數值比較。
-fn same(a: [f64; 2], b: [f64; 2]) -> bool {
+pub(super) fn same(a: [f64; 2], b: [f64; 2]) -> bool {
     a.map(f64::to_bits) == b.map(f64::to_bits)
 }
 

@@ -9,11 +9,13 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use skrifa::FontRef;
 use skrifa::raw::tables::name::Name;
 use skrifa::raw::{FontData, FontRead};
 
 use super::standard::Standard;
 use crate::buffers::{BufferPool, ManagedVec};
+use crate::content::FontStyle;
 use crate::syntax::object::cancelled;
 use crate::{Error, Result};
 
@@ -70,6 +72,8 @@ pub struct FontSubstitution {
     pub requested: String,
     /// 使用的已安裝字型。
     pub installed: String,
+    /// 已安裝的字型不是粗體，由程式加粗筆畫。
+    pub synthetic_bold: bool,
 }
 
 #[derive(Debug)]
@@ -95,6 +99,8 @@ pub(crate) struct Loaded {
     pub(super) data: Rc<ManagedVec<u8>>,
     pub(super) index: u32,
     pub(super) name: String,
+    /// 字型本身不是粗體，繪製時須加粗。
+    pub(super) synthetic_bold: bool,
 }
 
 /// 同一份文件已讀入的字型檔。
@@ -145,21 +151,34 @@ impl InstalledFonts {
         Ok(self.index.get_or_init(|| built))
     }
 
-    /// 依 PDF 的字型名稱尋找並讀入字型。名稱沒有完全相符的項目時為 `None`。
+    /// 依 PDF 的字型名稱尋找並讀入字型。沒有相符的項目時為 `None`。
+    ///
+    /// 名稱要求粗體而沒有粗體時，使用同名的一般字型並標示合成粗體。`declared` 是描述子
+    /// 宣告的樣式。
     ///
     /// 找到但無法讀取時回報 [`Error::Render`]。
     pub(crate) fn load(
         &self,
         name: &[u8],
+        declared: FontStyle,
         files: &mut Files,
         pool: &Rc<BufferPool>,
         cancel: &AtomicBool,
     ) -> Result<Option<Loaded>> {
         let index = self.index(cancel)?;
-        let Some(face) = candidates(name)
-            .iter()
-            .find_map(|name| index.faces.get(name))
-        else {
+        let find = |name: &[u8]| {
+            let names = candidates(name);
+            names.iter().find_map(|name| index.faces.get(name))
+        };
+        let (face, wanted) = if let Some(face) = find(name) {
+            // 名稱已指明粗體時，相符的字型就是所要的字型。
+            let named = name
+                .windows(4)
+                .any(|part| part.eq_ignore_ascii_case(b"bold"));
+            (face, declared.bold && !named)
+        } else if let Some(face) = lighter(name).and_then(|name| find(&name)) {
+            (face, true)
+        } else {
             return Ok(None);
         };
         let data = if let Some(data) = files.get(&face.file) {
@@ -172,6 +191,7 @@ impl InstalledFonts {
             data
         };
         Ok(Some(Loaded {
+            synthetic_bold: wanted && !is_bold(&data, face.index),
             data,
             index: face.index,
             name: face.name.to_string(),
@@ -179,9 +199,38 @@ impl InstalledFonts {
     }
 }
 
+/// 去掉名稱要求的粗體，其餘樣式保留。沒有要求粗體時為 `None`。
+fn lighter(name: &[u8]) -> Option<Vec<u8>> {
+    if let Some(family) = name.strip_suffix(b",Bold") {
+        return Some(family.to_vec());
+    }
+    let family = name.strip_suffix(b",BoldItalic")?;
+    Some([family, b",Italic"].concat())
+}
+
+fn is_bold(data: &[u8], index: u32) -> bool {
+    FontRef::from_index(data, index).is_ok_and(|font| super::embedded::face_style(&font).bold)
+}
+
 /// 依序嘗試的索引名稱。
 fn candidates(name: &[u8]) -> Vec<String> {
     let name = without_subset_tag(name);
+    // 樣式不屬於家族名稱，須在比對 Big5 與別名之前分開。
+    let styles: [&[u8]; 3] = [b",BoldItalic", b",Bold", b",Italic"];
+    for style in styles {
+        if let Some(family) = name.strip_suffix(style) {
+            let mut names = family_names(family);
+            for name in &mut names {
+                name.extend(style.iter().copied().map(char::from));
+            }
+            return names;
+        }
+    }
+    family_names(name)
+}
+
+/// 家族名稱、它的別名，以及標準 14 字型的替代名稱。
+fn family_names(name: &[u8]) -> Vec<String> {
     // 舊版中文 Windows 產生的 PDF 以 Big5 位元組寫字型名稱。
     let decoded = super::big5_name(name)
         .map(str::to_owned)
