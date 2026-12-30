@@ -19,6 +19,7 @@ use crate::syntax::object::{Dict, Value, field, push, required};
 use crate::syntax::resolver::{Presence, Resolver};
 use crate::syntax::xref::MAX_ENTRIES;
 use crate::syntax::{self, FileStructure, ObjectRef, StructureError};
+use crate::text::{Cell, TextScene};
 use crate::{Buffer, BufferUsage, Error, Geometry, Limits, Result, Rotation, tolerate};
 
 /// 讀取失敗時所在的階段。
@@ -431,12 +432,32 @@ impl<'a> PdfDocument<'a> {
     /// 取消、資源超限、頁面索引錯誤，或整頁都無法讀取。只有部分內容損壞時，
     /// 保留已取得的內容並列於 [`Scene::warnings`]。
     pub fn read_scene(&mut self, index: usize) -> std::result::Result<Scene, ReadError> {
-        self.read_scene_inner(index, None).map_err(|mut error| {
-            if error.code == Error::Limit {
-                error.feature = self.resolver.take_exceeded();
-            }
-            error
-        })
+        let read = self.read_scene_inner(index, None);
+        read.map_err(|error| self.explained(error))
+    }
+
+    /// 只解譯頁面的文字，不建立輪廓，也不解碼圖片。差別見 [`TextScene`]。
+    ///
+    /// 不檢查 [`Self::allows_copying`]，由呼叫端決定。
+    ///
+    /// # Errors
+    ///
+    /// 與 [`Self::read_scene`] 相同。
+    pub fn read_text_scene(&mut self, index: usize) -> std::result::Result<TextScene, ReadError> {
+        let mut cells = ManagedVec::new(&self.resolver.pool());
+        let read = self.read_page(index, None, Some(&mut cells));
+        match read {
+            Ok(scene) => Ok(TextScene { scene, cells }),
+            Err(error) => Err(self.explained(error)),
+        }
+    }
+
+    /// 超過上限時附上項目名稱。
+    fn explained(&mut self, mut error: ReadError) -> ReadError {
+        if error.code == Error::Limit {
+            error.feature = self.resolver.take_exceeded();
+        }
+        error
     }
 
     /// 無法讀取的頁面以空白頁代替，保留頁面尺寸並附上警告。
@@ -460,6 +481,16 @@ impl<'a> PdfDocument<'a> {
         &mut self,
         index: usize,
         source: Option<&mut Option<Trace>>,
+    ) -> std::result::Result<Scene, ReadError> {
+        self.read_page(index, source, None)
+    }
+
+    /// 解譯一頁。有 `cells` 時只取文字，並記錄每個字的字身。
+    fn read_page(
+        &mut self,
+        index: usize,
+        source: Option<&mut Option<Trace>>,
+        cells: Option<&mut ManagedVec<Cell>>,
     ) -> std::result::Result<Scene, ReadError> {
         let error = |code, object, offset| ReadError {
             stage: Stage::Contents,
@@ -516,6 +547,9 @@ impl<'a> PdfDocument<'a> {
         let page_number =
             u32::try_from(index).map_err(|_| error(Error::Limit, Some(page.object), None))?;
         let mut interpreter = Interpreter::new(&mut self.resolver, self.limits, page_number);
+        if cells.is_some() {
+            interpreter.cells = Some(ManagedVec::new(data.pool()));
+        }
         if source.is_some() {
             interpreter.trace = Trace::new(data.pool(), page.visible);
         }
@@ -533,6 +567,11 @@ impl<'a> PdfDocument<'a> {
                     ..error(code, Some(object), offset)
                 }
             })?;
+        if let Some(slot) = cells {
+            if let Some(found) = interpreter.cells.take() {
+                *slot = found;
+            }
+        }
         if let Some(slot) = source {
             *slot = interpreter
                 .trace

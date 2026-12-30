@@ -76,8 +76,10 @@ pub mod output;
 pub mod pages;
 mod pictures;
 mod png;
+pub mod reader;
 #[cfg(test)]
 mod testing;
+pub mod text;
 mod writer;
 
 pub use error::{Error, Problem, Progress, Result};

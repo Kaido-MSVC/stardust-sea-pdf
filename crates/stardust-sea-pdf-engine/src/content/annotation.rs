@@ -534,6 +534,10 @@ impl<'pdf> Interpreter<'_, 'pdf> {
     /// 移除失敗的註解或運算子已送出的事件，以及指向它們的快取。
     pub(super) fn rollback(&mut self, mark: &Mark) {
         self.events.truncate(mark.events);
+        if let Some(cells) = &mut self.cells {
+            let kept = cells.partition_point(|cell| cell.event < mark.events);
+            cells.truncate(kept);
+        }
         self.clips.truncate(mark.clips);
         self.masks.truncate(mark.masks);
         self.forget_fonts(mark);

@@ -76,6 +76,37 @@ pub(super) fn cell_lines(glyphs: &[&Glyph]) -> Vec<Line> {
 }
 
 fn segments(glyphs: &[&Glyph], region: Region) -> Vec<Line> {
+    let rows = baseline_rows(glyphs);
+    if matches!(region, Region::Cell) && rows.len() >= 2 {
+        let fine = split_rows(&rows, region);
+        if let Some(grouped) = super::fields::group(&fine, super::fields::CELL_LEADING) {
+            return grouped;
+        }
+    }
+    let fallback = if matches!(region, Region::Column) {
+        region
+    } else {
+        Region::Plain
+    };
+    split_rows(&rows, fallback)
+}
+
+/// 與 [`column_lines`] 相同的行片段，保留個別字元。
+pub(crate) fn column_pieces<'g>(glyphs: &[&'g Glyph]) -> Vec<Vec<&'g Glyph>> {
+    let rows = baseline_rows(glyphs);
+    let found = pieces(&rows, Region::Column);
+    found.into_iter().map(<[_]>::to_vec).collect()
+}
+
+/// 與 [`build_lines`] 相同的行片段，保留個別字元。
+pub(crate) fn plain_pieces<'g>(glyphs: &[&'g Glyph]) -> Vec<Vec<&'g Glyph>> {
+    let rows = baseline_rows(glyphs);
+    let found = pieces(&rows, Region::Plain);
+    found.into_iter().map(<[_]>::to_vec).collect()
+}
+
+/// 依基線分成由上而下的列，列內由左到右。
+fn baseline_rows<'g>(glyphs: &[&'g Glyph]) -> Vec<Vec<&'g Glyph>> {
     let mut gs: Vec<&Glyph> = glyphs
         .iter()
         .copied()
@@ -112,18 +143,7 @@ fn segments(glyphs: &[&Glyph], region: Region) -> Vec<Line> {
     for row in &mut rows {
         row.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
     }
-    if matches!(region, Region::Cell) && rows.len() >= 2 {
-        let fine = split_rows(&rows, region);
-        if let Some(grouped) = super::fields::group(&fine, super::fields::CELL_LEADING) {
-            return grouped;
-        }
-    }
-    let fallback = if matches!(region, Region::Column) {
-        region
-    } else {
-        Region::Plain
-    };
-    split_rows(&rows, fallback)
+    rows
 }
 
 /// 上標與下標是緊鄰大字右側的小字，併入大字所在的一行。
@@ -159,6 +179,11 @@ fn attach_scripts(mut rows: Vec<Vec<&Glyph>>) -> Vec<Vec<&Glyph>> {
 }
 
 fn split_rows(rows: &[Vec<&Glyph>], region: Region) -> Vec<Line> {
+    pieces(rows, region).into_iter().map(make_line).collect()
+}
+
+/// 在大間距處切開每一列。
+fn pieces<'r, 'g>(rows: &'r [Vec<&'g Glyph>], region: Region) -> Vec<&'r [&'g Glyph]> {
     let mut out = Vec::new();
     for (idx, row) in rows.iter().enumerate() {
         let mut start = 0;
@@ -182,7 +207,7 @@ fn split_rows(rows: &[Vec<&Glyph>], region: Region) -> Vec<Line> {
                     }
             };
             if split {
-                out.push(make_line(&row[start..i]));
+                out.push(&row[start..i]);
                 start = i;
             }
         }
@@ -241,6 +266,22 @@ pub(super) fn append_glyph(runs: &mut Vec<Run>, g: &Glyph, raise: f32, space: bo
     }
 }
 
+/// 依間距補空白；中日韓文字之間只有很大的間距才補
+pub(crate) fn needs_space(p: &Glyph, g: &Glyph) -> bool {
+    let gap = g.bbox.x0 - p.bbox.x1;
+    let size = p.size.max(g.size);
+    // 項目符號後一律依一般間距補空白
+    let cjk = (is_cjk(p.ch) || is_cjk(g.ch)) && p.ch != '•';
+    // 補上的底線空白本身就是間距，其後不再加空白
+    !p.underline
+        && (g.space_before
+            || if cjk {
+                gap > 1.0 * size
+            } else {
+                gap > 0.15 * size
+            })
+}
+
 fn make_line(gs: &[&Glyph]) -> Line {
     let mut bbox = gs[0].bbox;
     let mut runs: Vec<Run> = Vec::new();
@@ -266,22 +307,7 @@ fn make_line(gs: &[&Glyph]) -> Line {
             baseline_sum += g.baseline;
             count += 1.;
         }
-        // 依間距補空白；中日韓文字之間只有很大的間距才補
-        let mut space = false;
-        if let Some(p) = prev {
-            let gap = g.bbox.x0 - p.bbox.x1;
-            let size = p.size.max(g.size);
-            // 項目符號後一律依一般間距補空白
-            let cjk = (is_cjk(p.ch) || is_cjk(g.ch)) && p.ch != '•';
-            // 補上的底線空白本身就是間距，其後不再加空白
-            space = !p.underline
-                && (g.space_before
-                    || if cjk {
-                        gap > 1.0 * size
-                    } else {
-                        gap > 0.15 * size
-                    });
-        }
+        let space = prev.is_some_and(|p| needs_space(p, g));
         if first_word == 0. && prev.is_some_and(|p| space || is_cjk(p.ch) || is_cjk(g.ch)) {
             first_word = prev.map_or(0., |p| p.bbox.x1 - gs[0].bbox.x0);
         }

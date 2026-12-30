@@ -28,7 +28,7 @@ const APART: f32 = 1.6;
 
 /// 側欄的位置。左右兩側以同一套規則判斷，左側先左右對調。
 #[derive(Debug, Clone, Copy)]
-struct Sidebar {
+pub(crate) struct Sidebar {
     /// 側欄在左側。
     left: bool,
     /// 與正文之間的分界。
@@ -47,6 +47,16 @@ impl Sidebar {
             rect.cx() > self.edge
         };
         beyond && self.room[0] < rect.cy() && rect.cy() < self.room[1]
+    }
+
+    /// 0 至 2 為側欄上方、旁邊與下方的正文，3 為側欄。
+    pub(crate) fn part(&self, rect: &Rect) -> usize {
+        match rect.cy() {
+            _ if self.contains(rect) => 3,
+            y if y < self.beside[0] => 0,
+            y if y > self.beside[1] => 2,
+            _ => 1,
+        }
     }
 }
 
@@ -118,12 +128,7 @@ fn divide(page: &PageData, sidebar: &Sidebar) -> [PageData; 4] {
         height: page.height,
         ..PageData::default()
     });
-    let part = |rect: Rect| match rect.cy() {
-        _ if sidebar.contains(&rect) => 3,
-        y if y < sidebar.beside[0] => 0,
-        y if y > sidebar.beside[1] => 2,
-        _ => 1,
-    };
+    let part = |rect: Rect| sidebar.part(&rect);
     for glyph in &page.glyphs {
         parts[part(glyph.bbox)].glyphs.push(glyph.clone());
     }
@@ -171,7 +176,7 @@ fn join(parts: [PageLayout; 3]) -> PageLayout {
 }
 
 /// 找出側欄。沒有足夠依據時為 `None`。
-fn find(page: &PageData) -> Option<Sidebar> {
+pub(crate) fn find(page: &PageData) -> Option<Sidebar> {
     let texts: Vec<Rect> = page.glyphs.iter().map(|g| g.bbox).collect();
     let area = Rect::new(0., 0., page.width, page.height);
     let grids: Vec<Rect> = tables::find(&page.rulings, &texts, area)

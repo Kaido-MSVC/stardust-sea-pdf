@@ -24,12 +24,15 @@ pub enum Error {
     IncorrectPassword,
     /// 尚不支援此加密方式，例如公開金鑰加密。無法得知是否需要密碼。
     UnsupportedEncryption,
-    /// 檔案不需密碼即可開啟，但權限設定禁止複製內容，因此不輸出 DOCX、ODT 與 Markdown。
+    /// 檔案不需密碼即可開啟，但權限設定禁止複製內容，因此不輸出 DOCX、ODT 與 Markdown，
+    /// 也不提供文字與附件的內容。
     CopyingProhibited,
     /// 檔案沒有加密，不需要輸出解密後的 PDF。
     NotEncrypted,
     /// 檔案設有使用限制，需要輸入正確的密碼才能輸出解密後的 PDF。輸入錯誤的密碼時也相同。
     RestrictionsNeedPassword,
+    /// 沒有這個頁碼。頁碼由 1 起算。
+    NoSuchPage(usize),
     /// PDF 損壞或不符合規格。
     Damaged(Problem),
     /// 內容有效，但使用尚未支援的功能。
@@ -182,9 +185,10 @@ impl fmt::Display for Error {
             Self::PasswordRequired => f.write_str("PDF 需要密碼才能開啟"),
             Self::IncorrectPassword => f.write_str("密碼不正確，無法開啟 PDF"),
             Self::UnsupportedEncryption => f.write_str("尚不支援此加密方式"),
-            Self::CopyingProhibited => {
-                f.write_str("檔案的權限設定禁止複製內容，不能轉成 DOCX、ODT 或 Markdown")
-            }
+            Self::CopyingProhibited => f.write_str(
+                "檔案的權限設定禁止複製內容，不能轉成 DOCX、ODT 或 Markdown，也不能取出文字與附件",
+            ),
+            Self::NoSuchPage(page) => write!(f, "沒有第 {page} 頁"),
             Self::NotEncrypted => DecryptError::NotEncrypted.fmt(f),
             Self::RestrictionsNeedPassword => DecryptError::Restricted.fmt(f),
             Self::Damaged(problem) | Self::Unsupported(problem) | Self::LimitExceeded(problem) => {

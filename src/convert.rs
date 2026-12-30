@@ -98,6 +98,19 @@ pub enum WarningCause {
     HiddenText { count: usize },
     /// 沒有 Unicode 對照也沒有字形的文字，沒有納入。
     MissingText { count: usize },
+    /// 輸出純文字時，沒有 Unicode 對照的字沒有納入。
+    UnmappedText { count: usize },
+}
+
+impl WarningCause {
+    /// 解譯一頁時的警告。
+    pub(crate) fn of_page(warning: content::Warning) -> Self {
+        if warning.cause.is_annotation() {
+            Self::Appearance(warning)
+        } else {
+            Self::Content(warning)
+        }
+    }
 }
 
 impl fmt::Display for Warning {
@@ -118,6 +131,9 @@ impl fmt::Display for Warning {
             WarningCause::HiddenText { count } => write!(f, "{count} 個看不見的文字未納入"),
             WarningCause::MissingText { count } => {
                 write!(f, "{count} 個字元缺少文字對照與字形，未納入")
+            }
+            WarningCause::UnmappedText { count } => {
+                write!(f, "{count} 個字元沒有對應的文字，未納入")
             }
         }
     }
@@ -253,13 +269,7 @@ fn read_page(
         .warnings
         .iter()
         .cloned()
-        .map(|warning| {
-            if warning.cause.is_annotation() {
-                WarningCause::Appearance(warning)
-            } else {
-                WarningCause::Content(warning)
-            }
-        })
+        .map(WarningCause::of_page)
         .collect();
     let raw = match extract::rust::project(source.scene, Request::Compatibility) {
         Ok(raw) if readable(&raw) => raw,

@@ -251,7 +251,7 @@ fn encrypted_files_follow_their_permissions() {
         assert!(matches!(error, Error::CopyingProhibited));
         assert_eq!(
             error.to_string(),
-            "檔案的權限設定禁止複製內容，不能轉成 DOCX、ODT 或 Markdown"
+            "檔案的權限設定禁止複製內容，不能轉成 DOCX、ODT 或 Markdown，也不能取出文字與附件"
         );
     }
 

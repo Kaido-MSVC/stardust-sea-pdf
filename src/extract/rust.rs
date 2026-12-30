@@ -217,6 +217,8 @@ fn prepare(scene: &Scene, view: Request) -> Result<(Projection, RawPage)> {
         source_map: Vec::new(),
         skip: vec![false; scene.events.len()],
         hidden: 0,
+        concealed: Vec::new(),
+        repeated: Vec::new(),
         unmapped: 0,
         emblems: 0,
         lost: 0,
@@ -260,6 +262,7 @@ impl Walker<'_> {
                     // Type 3 的字形內容由文字代表。
                     next = next.saturating_add(text.glyph_events);
                     if previous.is_some_and(|previous| same_text_paint(previous, text)) {
+                        append(&mut self.page.repeated, index)?;
                         self.keep(index, text);
                     } else {
                         self.text(index, text, layer)?;
@@ -314,8 +317,12 @@ impl Walker<'_> {
         } else {
             visible(text.cluster.text.chars())
         };
-        let painted = ink.is_some() || actual || !matches!(text.mode, 3 | 7);
-        if !painted || alpha <= INVISIBLE {
+        let drawn = ink.is_some() || !matches!(text.mode, 3 | 7);
+        if !drawn || alpha <= INVISIBLE {
+            append(&mut self.page.concealed, index)?;
+        }
+        // `ActualText` 是檔案指定的替代文字，即使沒有字形也納入文件。
+        if !(drawn || actual) || alpha <= INVISIBLE {
             self.page.hidden += shown;
             self.keep(index, text);
             return Ok(());
@@ -325,6 +332,7 @@ impl Walker<'_> {
             .rect(text.bounds.unwrap_or_else(|| estimate(text)))?;
         let clip = self.clip(text.clip, text.clip_id)?;
         let Some(visible) = collect_bounds(bounds, clip) else {
+            append(&mut self.page.concealed, index)?;
             self.page.hidden += shown;
             return Ok(());
         };
@@ -538,18 +546,23 @@ impl Walker<'_> {
             .copied()
             .collect();
         let before = visible(self.page.glyphs.iter().map(|glyph| glyph.ch));
+        let concealed = &mut self.page.concealed;
         self.page.glyphs.retain(|glyph| {
             let Some(bounds) = glyph.loose_bounds else {
                 return true;
             };
             let (dx, dy) = (bounds.width() * 0.1, bounds.height() * 0.1);
-            !covers.iter().any(|(event, cover)| {
+            let covered = covers.iter().any(|(event, cover)| {
                 *event > glyph.event
                     && cover.x0 <= bounds.x0 + dx
                     && cover.x1 >= bounds.x1 - dx
                     && cover.y0 <= bounds.y0 + dy
                     && cover.y1 >= bounds.y1 - dy
-            })
+            });
+            if covered {
+                concealed.push(glyph.event);
+            }
+            !covered
         });
         self.page.hidden += before - visible(self.page.glyphs.iter().map(|glyph| glyph.ch));
         self.page.skip = self.kept;
@@ -884,7 +897,7 @@ fn append_text(
     )
 }
 
-fn combining(ch: char) -> bool {
+pub(crate) fn combining(ch: char) -> bool {
     matches!(ch,'\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
 }
 

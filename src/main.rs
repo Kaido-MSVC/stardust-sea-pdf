@@ -13,12 +13,13 @@ use std::time::Duration;
 
 use stardust_sea_pdf::jpg::Quality;
 use stardust_sea_pdf::pages::{self, PageReport};
-use stardust_sea_pdf::{Password, PasswordTooLong, Result, convert, output};
+use stardust_sea_pdf::reader::Reader;
+use stardust_sea_pdf::{Password, PasswordTooLong, Result, convert, output, text};
 use stardust_sea_pdf_engine::candidate::Dpi;
 use stardust_sea_pdf_engine::document::{PdfDocument, ReadError};
 use stardust_sea_pdf_engine::{InstalledFonts, Limits, MAX_INPUT_BYTES};
 
-const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑> [--password-stdin]\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（--dpi 為圖形轉成圖片的解析度，預設 200）\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts] [--password-stdin]（逐頁輸出 JPG，預設 144 DPI、品質 90。--system-fonts 以已安裝的同名字型繪製未嵌入的字型）\n      stardust-sea-pdf --decrypt <PDF 路徑> <輸出 PDF 路徑> [--password-stdin]（輸出沒有加密的 PDF）\n--password-stdin 由標準輸入讀取一行作為密碼";
+const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑> [--password-stdin]\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（--dpi 為圖形轉成圖片的解析度，預設 200）\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts] [--password-stdin]（逐頁輸出 JPG，預設 144 DPI、品質 90。--system-fonts 以已安裝的同名字型繪製未嵌入的字型）\n      stardust-sea-pdf --text <PDF 路徑> <TXT 路徑> [--password-stdin]（輸出 UTF-8 純文字，包含看不見的辨識文字）\n      stardust-sea-pdf --decrypt <PDF 路徑> <輸出 PDF 路徑> [--password-stdin]（輸出沒有加密的 PDF）\n--password-stdin 由標準輸入讀取一行作為密碼";
 
 /// 由標準輸入讀取密碼。參數會留在命令記錄與行程清單，因此不接受直接寫出的密碼。
 const PASSWORD: &str = "--password-stdin";
@@ -177,12 +178,29 @@ fn convert(
         Format::Odt => output::commit_odt(target, &document, cancel)?,
         Format::Markdown => output::commit_markdown(target, &document, cancel)?,
     }
-    for warning in &document.warnings {
+    print_warnings(&document.warnings);
+    Ok(())
+}
+
+fn print_warnings(warnings: &[convert::Warning]) {
+    for warning in warnings {
         match warning.page {
             0 => println!("警告：{warning}"),
             page => println!("第 {page} 頁警告：{warning}"),
         }
     }
+}
+
+/// 輸出純文字，並列出沒有納入的內容。
+fn write_text(
+    input: &[u8],
+    target: &Path,
+    password: Option<&Password>,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut reader = Reader::open(input, password, cancel)?;
+    let warnings = output::commit_text(target, &mut reader, &text::Options::default())?;
+    print_warnings(&warnings);
     Ok(())
 }
 
@@ -261,6 +279,7 @@ fn main() -> ExitCode {
     let render = command == "--render-candidate" && output.is_some();
     let export = command == "--jpg" && output.is_some();
     let decrypts = command == "--decrypt" && output.is_some();
+    let texts = command == "--text" && output.is_some();
     let format = match command.to_str().filter(|_| output.is_some()) {
         Some("--convert") => Some(Format::Docx),
         Some("--odt") => Some(Format::Odt),
@@ -268,7 +287,7 @@ fn main() -> ExitCode {
         _ => None,
     };
     let options = options(&rest);
-    if !(((inspects || decrypts) && (rest.is_empty() || rest == [PASSWORD]))
+    if !(((inspects || decrypts || texts) && (rest.is_empty() || rest == [PASSWORD]))
         || ((render || format.is_some()) && options.as_ref().is_some_and(|o| o.quality.is_none()))
         || (export && options.is_some()))
     {
@@ -299,6 +318,9 @@ fn main() -> ExitCode {
         let folder = Path::new(&output);
         if decrypts {
             return report(decrypt(&input, folder, password.as_ref(), &cancel));
+        }
+        if texts {
+            return report(write_text(&input, folder, password.as_ref(), &cancel));
         }
         let Some(options) = options else {
             return ExitCode::from(2);

@@ -23,11 +23,7 @@ fn texts(content: &str, extra: &str, objects: &[Vec<u8>]) -> Result<Vec<Text>> {
     let texts = scene.events.iter().filter_map(|event| match event {
         Event::Text(text) => {
             let cluster = &text.cluster;
-            Some((
-                cluster.text.clone(),
-                cluster.mapping.clone(),
-                cluster.advance_pt,
-            ))
+            Some((cluster.text.clone(), cluster.mapping, cluster.advance_pt))
         }
         _ => None,
     });

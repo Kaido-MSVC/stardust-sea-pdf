@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::{DecryptWarning, Limits};
 
-use crate::convert::Prepared;
+use crate::convert::{Prepared, Warning, WarningCause};
 use crate::model::Picture;
+use crate::reader::Reader;
+use crate::text;
 use crate::writer::markdown::{self, Pictures};
 use crate::{Error, Password, Progress};
 
@@ -148,6 +150,79 @@ pub fn commit_markdown(
     Ok(())
 }
 
+/// 將所有頁面的純文字寫入 `out`。編碼為 UTF-8，以 `\n` 換行，頁與頁之間空一行。
+///
+/// 無法讀取的頁面留空並列入警告。寫入檔案請用 [`commit_text`]。
+///
+/// # Errors
+///
+/// 見 [`commit_text`]。寫入失敗時，[`Error::Write`] 的路徑是空的。
+pub fn write_text<W: Write>(
+    reader: &mut Reader<'_>,
+    options: &text::Options,
+    mut out: W,
+) -> crate::Result<(W, Vec<Warning>)> {
+    if !reader.allows_copying() {
+        return Err(Error::CopyingProhibited);
+    }
+    let failed = |error| Error::write(Path::new(""), error);
+    let document = reader.warnings().iter().cloned();
+    let mut warnings: Vec<_> = document
+        .map(|warning| Warning {
+            page: 0,
+            cause: WarningCause::Rebuilt(warning),
+        })
+        .collect();
+    let mut first_error = None;
+    let mut unread = 0_usize;
+    for page in 1..=reader.page_count() {
+        if page > 1 {
+            out.write_all(b"\n").map_err(failed)?;
+        }
+        let causes = match reader.page_text(page, options) {
+            Ok(text) => {
+                writeln!(out, "{}", text.text()).map_err(failed)?;
+                let unmapped = Some(text.unmapped()).filter(|&count| count > 0);
+                let causes = text.warnings().iter().cloned();
+                let causes = causes.map(WarningCause::of_page);
+                causes
+                    .chain(unmapped.map(|count| WarningCause::UnmappedText { count }))
+                    .collect()
+            }
+            // 只有這一頁損壞或未支援。
+            Err(error @ (Error::Damaged(_) | Error::Unsupported(_))) => {
+                out.write_all(b"\n").map_err(failed)?;
+                first_error.get_or_insert(error);
+                unread += 1;
+                let causes = reader.blank_warnings(page)?.into_iter();
+                causes.map(WarningCause::of_page).collect::<Vec<_>>()
+            }
+            Err(error) => return Err(error),
+        };
+        warnings.extend(causes.into_iter().map(|cause| Warning { page, cause }));
+    }
+    match first_error {
+        Some(error) if unread == reader.page_count() => Err(error),
+        _ => Ok((out, warnings)),
+    }
+}
+
+/// 寫出純文字，內容同 [`write_text`]，提交方式同 [`commit_docx`]。
+///
+/// # Errors
+///
+/// 權限設定禁止複製、所有頁面都無法讀取、超過資源上限、副檔名不是 `.txt`、取消、目標已存在、
+/// 檔案系統不支援或寫入失敗。失敗時不留下任何檔案。
+pub fn commit_text(
+    target: &Path,
+    reader: &mut Reader<'_>,
+    options: &text::Options,
+) -> crate::Result<Vec<Warning>> {
+    commit_with(target, "txt", reader.cancel(), |out| {
+        write_text(reader, options, out).map(|(_, warnings)| warnings)
+    })
+}
+
 /// 將加密的 `input` 輸出為內容相同、沒有加密的 PDF。失敗時 `out` 可能已有部分內容，
 /// 寫入檔案請用 [`commit_decrypted`]。
 ///
@@ -183,19 +258,37 @@ pub fn commit_decrypted(
     cancel: &AtomicBool,
     on_progress: impl FnMut(Progress),
 ) -> crate::Result<Vec<DecryptWarning>> {
-    check_extension(target, "pdf")?;
-    // 大檔的處理較久，先檢查目標。無法讀取時留給後面的寫入回報。
-    if fs::symlink_metadata(target).is_ok() {
-        return Err(Error::AlreadyExists(target.into()));
-    }
+    check_target(target, "pdf")?;
     let document = PdfDocument::open_with_password(input, Limits::default(), cancel, password)?;
     let check = document.check_decryptable();
     check.map_err(|error| Error::decrypt(target, error))?;
+    commit_with(target, "pdf", cancel, |out| {
+        decrypt(document, target, out, on_progress).map(|(_, warnings)| warnings)
+    })
+}
+
+/// 大檔的處理較久，先檢查目標。無法讀取時留給後面的寫入回報。
+fn check_target(target: &Path, extension: &str) -> crate::Result<()> {
+    check_extension(target, extension)?;
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(Error::AlreadyExists(target.into()));
+    }
+    Ok(())
+}
+
+/// 提交 `write` 的輸出，並保留它自己的錯誤與結果。
+fn commit_with<T: Default>(
+    target: &Path,
+    extension: &str,
+    cancel: &AtomicBool,
+    write: impl FnOnce(&mut BufWriter<File>) -> crate::Result<T>,
+) -> crate::Result<T> {
+    check_target(target, extension)?;
     let mut outcome = None;
     let committed = commit(target, cancel, |out| {
-        let result = decrypt(document, target, out, on_progress);
+        let result = write(out);
         let is_ok = result.is_ok();
-        outcome = Some(result.map(|(_, warnings)| warnings));
+        outcome = Some(result);
         if is_ok {
             Ok(())
         } else {
@@ -203,9 +296,11 @@ pub fn commit_decrypted(
         }
     });
     match (outcome, committed) {
+        // 寫入時還不知道路徑。
+        (Some(Err(Error::Write { source, .. })), _) => Err(Error::write(target, source)),
         (Some(Err(error)), _) => Err(error),
         (_, Err(error)) => Err(Error::write(target, error)),
-        (warnings, Ok(())) => warnings.unwrap_or_else(|| Ok(Vec::new())),
+        (found, Ok(())) => found.unwrap_or_else(|| Ok(T::default())),
     }
 }
 

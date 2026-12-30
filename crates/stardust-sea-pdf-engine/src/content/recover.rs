@@ -322,6 +322,45 @@ impl Interpreter<'_, '_> {
         self.lose(WarningCause::BlankImage, feature)
     }
 
+    /// 只取文字時，以相同範圍的白色路徑代表圖片，不解碼。半透明的圖片不會遮住文字。
+    pub(super) fn outline_image(
+        &mut self,
+        dict: &Dict,
+        graphics: &super::Graphics,
+        source: Source,
+    ) -> Result<()> {
+        let mut is_opaque = true;
+        for key in [b"SMask".as_slice(), b"Mask", b"SMaskInData"] {
+            is_opaque &= matches!(field(dict, key), None | Some(Value::Null | Value::Int(0)));
+        }
+        let stencil = crate::font::lookup(self.resolver, dict, b"ImageMask", |value| {
+            Ok(matches!(value, Value::True))
+        });
+        is_opaque &= crate::tolerate(stencil)?.flatten() != Some(true);
+        let mut shape = super::PathBuilder::default();
+        shape.rectangle(graphics.transform, [0., 0., 1., 1.], None)?;
+        let event = super::Event::Path(super::Path {
+            source,
+            stroke_ctm: graphics.transform,
+            blend_mode: graphics.blend_mode,
+            glyph_path: false,
+            segments: shape.pieces,
+            stroke: None,
+            fill: Some(([1.; 3], super::FillRule::NonZero)),
+            line_width: 0.,
+            line_cap: 0,
+            line_join: 0,
+            miter_limit: 10.,
+            dash: super::DashPattern::default(),
+            dash_phase: 0.,
+            clip: graphics.clip,
+            clip_id: self.masked_clip(graphics)?,
+            fill_alpha: graphics.fill_alpha * if is_opaque { 1. } else { 0.5 },
+            stroke_alpha: 0.,
+        });
+        self.event(event, graphics.exact, &[])
+    }
+
     /// 移到內嵌圖片的 `EI` 之後。找不到時視為內容到此結束。
     pub(super) fn skip_inline_image(
         parser: &mut Parser<'_, '_, '_>,

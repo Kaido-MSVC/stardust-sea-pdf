@@ -21,6 +21,7 @@ mod lzw;
 mod password;
 mod render;
 pub mod syntax;
+pub mod text;
 
 pub use buffers::{Buffer, BufferUsage, MAX_MANAGED_BYTES};
 pub use decrypt::{DecryptError, DecryptWarning, MAX_DECRYPTED_BYTES};
@@ -152,7 +153,7 @@ pub struct Source {
 }
 
 /// 文字內容的來源。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mapping {
     ToUnicode,
     ActualText,

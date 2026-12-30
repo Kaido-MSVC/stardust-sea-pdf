@@ -15,6 +15,7 @@ use crate::syntax::object::{
 };
 use crate::syntax::resolver::Object;
 use crate::syntax::resolver::{Resolver, printable};
+use crate::text::Cell;
 use crate::{Cluster, Error, Geometry, Limits, Mapping, Result, Source};
 
 mod annotation;
@@ -757,6 +758,8 @@ pub(crate) struct Interpreter<'r, 'pdf> {
     tint_work: usize,
     ops: u32,
     scalar_count: usize,
+    /// 只取文字時的字身。繪製頁面時為 `None`。
+    pub(crate) cells: Option<ManagedVec<Cell>>,
     pub(crate) current: Option<(ObjectRef, usize)>,
     pub(crate) trace: Trace,
 }
@@ -829,6 +832,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             tint_work: 0,
             ops: 0,
             scalar_count: 0,
+            cells: None,
             current: None,
             trace,
         }
@@ -1252,6 +1256,9 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         }
         let subtype = name_field(self.resolver, dict, b"Subtype")?.ok_or(Error::Malformed)?;
         if subtype == b"Image" {
+            if self.cells.is_some() {
+                return self.outline_image(dict, graphics, source);
+            }
             return self.place_image(resources, &object, graphics, source);
         }
         if subtype != b"Form" {
@@ -2553,10 +2560,15 @@ impl Interpreter<'_, '_> {
             return Err(Error::InvalidGeometry);
         }
         let top = transform.point([0., style.size])?;
-        let outline = match font.outline(code, &self.resolver.pool(), self.cancel) {
-            // 字形無法解讀時仍保留文字。
-            Err(code) if recoverable(code) => None,
-            outline => outline?,
+        let only_text = self.cells.is_some();
+        let outline = if only_text {
+            None
+        } else {
+            match font.outline(code, &self.resolver.pool(), self.cancel) {
+                // 字形無法解讀時仍保留文字。
+                Err(code) if recoverable(code) => None,
+                outline => outline?,
+            }
         };
         let units = outline
             .as_ref()
@@ -2594,6 +2606,9 @@ impl Interpreter<'_, '_> {
                 if !glyph.segments().is_empty() {
                     text.clip_glyphs.push(self.events.len())?;
                 }
+            } else if only_text {
+                // 沒有輪廓時仍要知道哪些字由後面的內容填色。
+                text.clip_glyphs.push(self.events.len())?;
             } else if synthetic_blank.is_none() {
                 // 0x20 可由編碼指定為可見字形，確定是空白時才沒有裁切範圍。
                 self.lose(WarningCause::MissingGlyphs, Some(missing(font)))?;
@@ -2602,7 +2617,7 @@ impl Interpreter<'_, '_> {
         if outline.is_some() && !font.is_embedded() {
             self.note_substitution(font)?;
         }
-        if outline.is_none() && synthetic_blank.is_none() && font.type3.is_none() {
+        if outline.is_none() && synthetic_blank.is_none() && font.type3.is_none() && !only_text {
             self.note_missing(font)?;
         }
         let event = Text {
@@ -2631,8 +2646,25 @@ impl Interpreter<'_, '_> {
         };
         let data = crate::render::numeric::text_data(text.exact_matrix, &graphics.exact, exact);
         let index = self.events.len();
+        if let Some(cells) = &mut self.cells {
+            let shape = Shape {
+                transform,
+                origin: [-glyph_offset[0], -glyph_offset[1]],
+                step: if font.is_vertical() && font.type3.is_none() {
+                    [0., step[1] - spacing]
+                } else {
+                    [step[0] - spacing * style.horizontal, 0.]
+                },
+                width,
+                size: style.size,
+                horizontal: style.horizontal,
+                heights: heights(font, style.size),
+            };
+            cells.push(shape.cell(index)?)?;
+        }
         // Type 3 的顏色由字形內容使用。
-        if font.type3.is_none()
+        if !only_text
+            && font.type3.is_none()
             && [&graphics.fill_pattern, &graphics.stroke_pattern]
                 .into_iter()
                 .flatten()
@@ -2642,7 +2674,7 @@ impl Interpreter<'_, '_> {
         } else {
             self.event(Event::Text(event), graphics.exact, &data)?;
         }
-        if font.type3.is_some() && mode != 3 {
+        if font.type3.is_some() && mode != 3 && !only_text {
             let mut local = graphics.clone();
             local.transform = glyph_transform;
             local.base = glyph_transform;
@@ -2696,6 +2728,85 @@ impl Interpreter<'_, '_> {
             .unwrap_or(fallback);
         let object = self.resolver.dereference(id)?;
         self.nested_stream(&object, Some(local), graphics, StreamKind::CharProc)
+    }
+}
+
+/// 字身在文字座標中的下緣與上緣。度量缺少或不合理時採用一般的比例。
+fn heights(font: &Font, size: f64) -> [f64; 2] {
+    /// 上下緣合計的上限，單位為千分之一字身。
+    const MOST: f64 = 1600.;
+    let (mut metrics, mut em) = ([font.descent, font.ascent], size / 1000.);
+    if let Some(type3) = &font.type3 {
+        let [_, bottom, _, top] = type3.bbox;
+        em = size * type3.matrix.0[3];
+        metrics = [bottom, top];
+        // Type 3 的單位由字型矩陣決定，不能與一般字型比較。
+        if top > bottom {
+            return metrics.map(|value| value * em);
+        }
+        em = size / 1000.;
+    }
+    let [low, high] = metrics;
+    if !(high > low && high - low <= MOST) {
+        metrics = [-120., 880.];
+    }
+    metrics.map(|value| value * em)
+}
+
+/// 一個字碼在文字座標中的字身。
+struct Shape {
+    transform: Matrix,
+    /// 書寫方向的起點。直排不在字形原點。
+    origin: [f64; 2],
+    /// 不含字距的前進量。直排只有 Y。
+    step: [f64; 2],
+    width: f64,
+    size: f64,
+    horizontal: f64,
+    heights: [f64; 2],
+}
+
+impl Shape {
+    fn cell(&self, event: usize) -> Result<Cell> {
+        let [x, y] = self.origin;
+        let vertical = self.step[1] != 0.;
+        let corners = if vertical {
+            let half = if self.width == 0. {
+                self.size
+            } else {
+                self.width
+            } / 2.;
+            let end = y + self.step[1];
+            [
+                [x + half, y],
+                [x + half, end],
+                [x - half, end],
+                [x - half, y],
+            ]
+        } else {
+            let [low, high] = self.heights;
+            let end = self.step[0];
+            [[0., high], [end, high], [end, low], [0., low]]
+        };
+        // 沒有寬度的字仍有方向。
+        let ahead = if vertical {
+            [x, y + self.size.abs().copysign(self.step[1])]
+        } else if self.step[0] == 0. {
+            [self.size * self.horizontal.signum(), 0.]
+        } else {
+            [self.size.abs().copysign(self.step[0]), 0.]
+        };
+        let point = |at| self.transform.point(at);
+        let mut placed = [[0.; 2]; 4];
+        for (target, corner) in placed.iter_mut().zip(corners) {
+            *target = point(corner)?;
+        }
+        Ok(Cell {
+            event,
+            corners: placed,
+            origin: point(if vertical { [x, y] } else { [0., 0.] })?,
+            toward: point(ahead)?,
+        })
     }
 }
 

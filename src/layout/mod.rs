@@ -8,7 +8,7 @@ pub mod flow;
 pub mod lines;
 pub mod lists;
 pub mod running;
-mod sidebar;
+pub(crate) mod sidebar;
 pub mod tables;
 pub mod underlines;
 

@@ -138,6 +138,10 @@ pub struct RawPage {
     pub skip: Vec<bool>,
     /// 看不見的字元數：不可見的文字，或被後來的內容完全遮住。
     pub hidden: usize,
+    /// 看不見的文字事件，不含圖層隱藏的內容。
+    pub concealed: Vec<usize>,
+    /// 與前一個完全重疊的文字事件。
+    pub repeated: Vec<usize>,
     /// 沒有 Unicode 對照、只能畫成圖片的字形數。
     pub unmapped: usize,
     /// 形狀不像對應文字、改畫成圖片的字形數。
