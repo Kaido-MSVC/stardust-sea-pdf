@@ -13,6 +13,8 @@ This is an early version for personal use: APIs may change, and content that can
 - 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。沒有外觀而畫不出來的欄位會列為警告。
 - DOCX 與 ODT：文字與表格保留為可編輯內容，圖形、漸層與圖表轉成圖片並列為警告。版面只求接近原稿，不保證相同。
 - Markdown：供離線閱讀與編輯，只保留文字、結構、表格與圖片，不保留版面。
+- 文字：逐字座標、搜尋、選取與反白，包含掃描檔的辨識文字。
+- 文件資訊：標題與作者、書籤、連結、頁面標籤與附件。
 - 加密的 PDF：可另存為內容相同、沒有加密的 PDF。
 - 只在 Windows 11 x64（MSVC）建置與測試過。
 
@@ -129,6 +131,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Markdown 的圖片存到旁邊的「`<檔名>.files`」，例如 `output.files/image-001.png`，搬移檔案時請一起帶走。沒有圖片時不建立資料夾。`.md` 或這個資料夾已存在時報錯，兩者都不改動。自行決定存放位置時，由 `write_markdown` 指定圖片的相對路徑，再以 `output::markdown_pictures` 取得檔名與內容。
 
+### 文字、搜尋與選取
+
+尚未發布，將包含在 0.14。`Reader` 開啟一次後逐頁讀取：
+
+```rust,no_run
+use std::sync::atomic::AtomicBool;
+use stardust_sea_pdf::reader::Reader;
+use stardust_sea_pdf::text::{Options, Query};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let pdf = std::fs::read("input.pdf")?;
+let cancel = AtomicBool::new(false);
+let mut reader = Reader::open(&pdf, None, &cancel)?;
+let page = reader.page_text(1, &Options::default())?;
+
+let query = Query::new("關鍵字")?.whole_words();
+for found in page.find(&query) {
+    println!("{:?} {}", found.range, found.text);
+    for quad in &found.quads {
+        // 換算成頁面圖片的像素，請傳入 JPG 的實際寬高。
+        let corners = quad.0.map(|corner| page.to_pixels(corner, [1190, 1684]));
+        println!("{corners:?}");
+    }
+}
+// 由兩個座標選取文字，單位為 pt，原點在左上角。
+if let Some(selected) = page.select([72., 90.], [300., 130.]) {
+    println!("{}", selected.text);
+}
+# Ok(())
+# }
+```
+
+- 頁碼由 1 起算。範圍是 `PageText::chars` 的索引，每個索引是一個 Unicode 字元，不是位元組或 UTF-16 位置。
+- 每個字元有四個角的座標、書寫方向、字級、來源與是否可見。補上的空白與換行以 `Char::is_generated` 分辨。
+- 看不見的文字預設包含在內，`Options::invisible` 可以排除。
+- 搜尋預設不區分大小寫，可以跨行。全形與半形、簡繁、異體字視為不同。全字匹配不限制中日韓文字。
+- 未嵌入的字型不必啟用已安裝字型。沒有文字對照的字不猜測，數量見 `PageText::unmapped`。
+- 整份輸出成純文字時使用 `output::commit_text` 或 `output::write_text`。
+
+### 書籤、連結與附件
+
+尚未發布，將包含在 0.14。
+
+```rust,no_run
+use std::sync::atomic::AtomicBool;
+use stardust_sea_pdf::{info::Target, reader::Reader};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let pdf = std::fs::read("input.pdf")?;
+let cancel = AtomicBool::new(false);
+let mut reader = Reader::open(&pdf, None, &cancel)?;
+let info = reader.info()?;
+println!("{:?}", info.title);
+for bookmark in &info.bookmarks {
+    if let Some(Target::Page(place)) = &bookmark.target {
+        println!("{} → 第 {} 頁 {:?}", bookmark.title, place.page, place.y);
+    }
+}
+for file in &info.attachments {
+    // 最多 10 MiB。檔名不可直接當作路徑。
+    let bytes = reader.read_attachment(file, 10 << 20)?;
+    println!("{:?} {}", file.name, bytes.len());
+}
+let links = reader.links(1)?.links;
+println!("{}", links.len());
+# Ok(())
+# }
+```
+
+- 位置是左上原點、單位 pt 的顯示座標，與文字相同。
+- `GoToR`、`Launch`、`JavaScript` 等動作不執行，只列出種類。
+- 附件的檔名原樣回傳，可能含有路徑或控制字元。不提供自動存檔。
+- 禁止複製的檔案仍可取得標題、書籤、連結、頁面標籤與附件清單，文字與附件的內容則為 `Error::CopyingProhibited`。
+
+規則見 [ADR-033](docs/adr/ADR-033.md)。
+
 ### 取消與錯誤
 
 處理途中可由其他執行緒把 `cancel` 設為 `true` 來取消，函式會回傳 `Error::Cancelled`。已寫出的頁面會保留。
@@ -238,6 +316,8 @@ stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-f
 stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]
 stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts] [--password-stdin]
 stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts] [--password-stdin]
+stardust-sea-pdf --text <PDF 路徑> <TXT 路徑> [--password-stdin]
+stardust-sea-pdf --info <PDF 路徑> [--password-stdin]
 stardust-sea-pdf --decrypt <PDF 路徑> <輸出 PDF 路徑> [--password-stdin]
 ```
 
@@ -245,6 +325,8 @@ stardust-sea-pdf --decrypt <PDF 路徑> <輸出 PDF 路徑> [--password-stdin]
 - `--convert`、`--odt` 與 `--markdown` 的 `--dpi` 只影響由圖形轉成的圖片，預設 200。
 - `--jpg` 預設 144 DPI、品質 90。
 - `--render-candidate` 輸出 PNG，供驗收比對。
+- `--text` 輸出 UTF-8 純文字，包含看不見的文字，頁與頁之間空一行。不覆寫既有檔案。
+- `--info` 列出標題與作者、書籤、頁面標籤與附件。
 - `--decrypt` 輸出沒有加密的 PDF。
 - `--password-stdin` 由標準輸入讀取一行 UTF-8 文字作為密碼，前後空白會保留。
 - `--system-fonts` 以已安裝的同名字型繪製未嵌入的字型，並列出替代的字型，合成粗體另外標示。預設關閉。
@@ -272,6 +354,8 @@ Read-Host '密碼' -MaskInput | & $ssp --markdown 輸入.pdf 輸出.md --passwor
 | 透明度 | 透明群組、軟遮罩、規格的 16 種混合模式 | 含半透明重疊的 knockout 群組（以一般疊加表示並警告） |
 | 表單與註解 | 檔案內現有的外觀，含核取方塊與單選鈕的狀態、印章、螢光筆、手繪與文字框 | 產生缺少的外觀（列為警告） |
 | 圖層 | 依文件預設設定顯示，含基本的圖層組合 | `VE` 運算式（一律顯示並警告）、依列印或螢幕自動切換 |
+| 文字 | 逐字座標、搜尋、選取與反白，含直排、旋轉與看不見的文字 | 跨頁搜尋、模糊比對、由右到左文字的重排 |
+| 文件資訊 | Info 與 XMP、書籤、目的地、連結、頁面標籤、附件 | 執行動作、`AF` 關聯檔案、文件集 |
 
 DOCX 與 ODT 的內容：
 
@@ -308,10 +392,10 @@ Markdown 的內容（CommonMark 加上 GFM 表格）：
 - 跨頁的儲存格只在能確定文字未完時才合併成一列，否則維持兩列。
 - 密碼不做 SASLprep 正規化。以 Big5 等編碼加密的 RC4 與 AES-128 檔案可能無法以密碼開啟。
 - 側欄依文字的位置判斷，不明確時仍與正文接成單欄。側欄內不建立標題與清單格式。
-- 掃描的 PDF 只會得到圖片，沒有文字辨識。
+- 掃描的 PDF 轉換後只會得到圖片。本軟體不做文字辨識，檔案原有的辨識文字可由文字 API 或 `--text` 取得。
 - 很多層整頁半透明群組重疊時會很慢。
 
-完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md)、[ADR-026](docs/adr/ADR-026.md)、[ADR-027](docs/adr/ADR-027.md)、[ADR-028](docs/adr/ADR-028.md)、[ADR-029](docs/adr/ADR-029.md)、[ADR-030](docs/adr/ADR-030.md)、[ADR-031](docs/adr/ADR-031.md) 與 [ADR-032](docs/adr/ADR-032.md)。
+完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md)、[ADR-026](docs/adr/ADR-026.md)、[ADR-027](docs/adr/ADR-027.md)、[ADR-028](docs/adr/ADR-028.md)、[ADR-029](docs/adr/ADR-029.md)、[ADR-030](docs/adr/ADR-030.md)、[ADR-031](docs/adr/ADR-031.md)、[ADR-032](docs/adr/ADR-032.md) 與 [ADR-033](docs/adr/ADR-033.md)。
 
 ## 資源上限
 
@@ -338,6 +422,8 @@ Markdown 的內容（CommonMark 加上 GFM 表格）：
 | Markdown 與圖片合計 | 512 MiB |
 | 解密後的 PDF | 1 GiB |
 | 單一已安裝的字型檔 | 48 MiB |
+| 附件的內容 | 128 MiB |
+| 書籤 | 65,536 個，64 層 |
 
 大尺寸頁面用 300 DPI 可能超過長邊上限，JPG 會自動降低該頁的 DPI 並警告。
 

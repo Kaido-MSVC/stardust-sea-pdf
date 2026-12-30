@@ -1,12 +1,85 @@
 # 交接紀錄
 
-2026-12-30，版本 0.13.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-30，已發布版本 0.13.0，0.14 的功能已完成、尚未發布。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
-- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，輸出解密後的 PDF 見 [ADR-031](docs/adr/ADR-031.md)，CMap 與合成粗體見 [ADR-032](docs/adr/ADR-032.md)，支援範圍見 [README](README.md)。
+- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，輸出解密後的 PDF 見 [ADR-031](docs/adr/ADR-031.md)，CMap 與合成粗體見 [ADR-032](docs/adr/ADR-032.md)，文字 API 與文件資訊見 [ADR-033](docs/adr/ADR-033.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
 - 標籤 v0.1.0 至 v0.13.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.14 的變更（尚未發布）
+
+新增文字 API 與文件資訊。規則見 [ADR-033](docs/adr/ADR-033.md)，範例見 [README](README.md)。版本號仍是 0.13.0，發布時再修改。
+
+27 份測試檔的 DOCX、ODT、Markdown 與 JPG（預設與 `--system-fonts`，共 996 個檔案）與 0.13.0 逐位元組相同。
+
+### 公開介面的變化
+
+主套件新增：
+
+| 項目 | 內容 |
+|---|---|
+| `reader::Reader` | `open`、`page_count`、`allows_copying`、`warnings`、`page_text`、`info`、`links`、`read_attachment`、`write_attachment` |
+| `text::PageText` | `number`、`size`、`chars`、`unmapped`、`warnings`、`text`、`text_in`、`find`、`quads`、`nearest`、`select`、`to_pixels` |
+| `text` 的其他型別 | `Options`、`Invisible`、`Query`、`QueryTooLong`、`Char`、`Quad`、`Span`、`Nearest` |
+| `info` | `Info`、`Bookmark`、`Target`、`Destination`、`View`、`ActionKind`、`PageLink`、`PageLinks`、`Attachment`、`Date`、`DateTime`、`Warning`、`Part`、`Cause` |
+| `output` | `write_text`、`commit_text` |
+| `Error` | `NoSuchPage(usize)` |
+| `WarningCause` | `UnmappedText { count }` |
+| 命令列 | `--text`、`--info` |
+
+引擎新增 `info` 模組、`text::TextScene` 與 `PdfDocument` 的 `read_text_scene`、`info`、`links`、`read_attachment`。
+
+沒有移除既有的公開函式。可以察覺的變化：
+
+- `Error::CopyingProhibited` 的訊息加上「也不能取出文字與附件」。以錯誤型別判斷的程式不受影響。
+- 引擎的 `Mapping` 新增 `Copy`。
+
+### pdfword 可以如何使用
+
+0.14 發布後把標籤改為 `v0.14.0`，既有的轉換程式不必修改。
+
+1. **預覽頁的搜尋與選取**：為開啟中的檔案建立一個 `Reader`，它借用 PDF 的位元組，因此兩者要放在同一個工作執行緒。`page_text` 的結果擁有自己的資料，可以傳給介面執行緒並快取。
+2. **反白**：以 `PageText::to_pixels(corner, [寬, 高])` 換算，傳入目前顯示的圖片大小。每個 `Quad` 有四個角，請畫成多邊形，旋轉的文字才會正確。
+3. **滑鼠選取**：把滑鼠位置換算回 pt（除以圖片寬高，再乘以 `size()`），交給 `select`。複製時使用 `Span::text`。
+4. **搜尋整份文件**：逐頁呼叫 `page_text` 與 `find`，在兩頁之間更新進度。以 `cancel` 取消。
+5. **目錄與連結**：`Info::bookmarks` 直接對應樹狀清單，`Destination::page` 由 1 起算。位置為 `None` 時只換頁。
+6. **附件**：先以 `read_attachment` 讀取，再由使用者在存檔對話方塊決定位置。檔名只能當作顯示與建議名稱，必須先移除路徑與不合法的字元。
+7. **外部連結**：開啟 `Target::Uri` 前檢查通訊協定，只允許 `http`、`https` 與 `mailto`，並先顯示位址。
+8. `allows_copying` 為 `false` 時停用搜尋、選取與附件，書籤與標題仍可使用。
+9. 匯出純文字時使用 `write_text`。`commit_text` 與其他 `commit_*` 一樣使用硬連結，在 exFAT 會失敗。
+
+### 與 PDFium 的比較
+
+文字比對 27 份檔案：本專案 60,989 字，PDFium 61,034 字，位置相符的有 60,513 字。差異的原因：
+
+- PDFium 的字框在少數字型採用遠大於字寬的字形外框，本專案使用字身，因此位置對不起來。這是最大的一項，占兩份檔案共約 400 字。
+- 連字：本專案保留 U+FB01 等字元，PDFium 拆成 fi。
+- 行尾的連字號：PDFium 改為控制字元，本專案保留原字元。
+- 沒有對照的字：PDFium 會猜測，本專案不猜測，只回報數量（共 177 字）。
+- 順序：圖表與表格內，PDFium 依內容順序，本專案依版面由上而下、依欄與表格。
+
+書籤（5 份檔案各 1 個）、連結的數量與標題等欄位都相同，差異如下：
+
+- XMP 與 `Info` 的日期寫法不同（一份 PDF 1.5 檔案），本專案保留採用一方的原字串，時間相同。
+- 以 `Named` 動作換頁的連結，PDFium 不提供種類，本專案列為 `ActionKind::Named`。
+- 一個連結的目的地 PDFium 沒有解析，本專案解析到第 1 頁。
+
+這 27 份檔案都沒有頁面標籤與附件，兩者只以合成檔測試。
+
+### 效能
+
+27 份測試檔，每份取三次中最快的一次，含程式啟動：
+
+| 輸出 | 0.12.0 | 0.13.0 | 0.14 | 峰值工作集（最大的一份） |
+|---|---|---|---|---|
+| DOCX | 4.03 s | 3.94 s | 3.95 s | 50.2 MiB，相同 |
+| JPG 144 DPI | 9.06 s | 9.26 s | 9.34 s | 43.5 MiB，相同 |
+
+0.13 的 JPG 變慢是真的，但只有約 2%。以處理器週期交錯量測 9 次，相同執行檔的誤差約 1%，0.13 多 2% 至 3%，0.14 多約 4%，集中在 7 份檔案。原因是機器碼的位置：三個版本都以強制對齊重建後，這些檔案的差異落在 −3.7% 至 +1.1%，沒有變慢的趨勢。程式沒有多做工作，因此沒有修改。強制對齊會讓執行檔增加約 12%，而且旗標不會傳給引用本專案的程式，所以沒有採用。
+
+執行檔由 5,121,024 增加為 5,441,536 位元組（約 313 KiB）。
 
 ## 0.13.0 的變更
 
@@ -436,7 +509,10 @@ pwsh -File scripts/fuzz.ps1 -Target jbig2 -Seconds 180
 pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
 pwsh -File scripts/fuzz.ps1 -Target decrypt -Seconds 180
 pwsh -File scripts/fuzz.ps1 -Target cmap -Seconds 180
+pwsh -File scripts/fuzz.ps1 -Target reader -Seconds 180
 ```
+
+Visual Studio 正在更新時，腳本會找不到 AddressSanitizer 的執行環境，可用 `-AsanDir` 指定。
 
 比較版本速度時，請用程式印出的階段耗時或處理器週期。剛建立的執行檔每次啟動可能多出約 60 ms，與程式碼無關。
 
@@ -455,7 +531,9 @@ pwsh -File scripts/fuzz.ps1 -Target cmap -Seconds 180
 - 600 DPI 的 A4 漸進式 JPEG 沒有色度縮減（4:4:4）時，需要的記憶體超過 256 MiB，整份失敗。基線式與 4:2:0 可以轉換。
 - 單張圖片超過 3,600 萬像素時整份失敗，例如 600 DPI 的 A3 掃描。
 - 疊加超過 16 種不同的非矩形裁切時失敗。
-- 掃描檔上看不見的辨識文字不納入 DOCX 與 ODT。
+- 掃描檔上看不見的辨識文字不納入 DOCX、ODT 與 Markdown，可由文字 API 取得。
+- 文字 API 不支援跨頁搜尋與模糊比對，由右到左的文字依畫面位置排列。
+- 由物件重建的檔案沒有 `Info` 的標題與作者，XMP 仍可使用。
 - 以 Big5 等編碼加密的 RC4 與 AES-128 檔案可能無法以密碼開啟，也不做 SASLprep 正規化。
 - 手動換行後才接說明的清單項目仍會切開。版面模型不能表達段落內的換行。
 - 跨頁的儲存格在句子結束處分頁、只有一行或無法確定時，維持兩列。
@@ -476,7 +554,7 @@ pwsh -File scripts/fuzz.ps1 -Target cmap -Seconds 180
 | 版本 | 內容 |
 |---|---|
 | 0.13 | 預先定義的 CMap、合成粗體（已發布） |
-| 0.14 | 文字 API（逐字座標、搜尋、選取、反白矩形）、文件資訊（書籤、內部連結、標題與作者、頁面標籤、附件） |
+| 0.14 | 文字 API（逐字座標、搜尋、選取、反白矩形）、文件資訊（書籤、內部連結、標題與作者、頁面標籤、附件）（已完成，尚未發布） |
 | 0.15 | 合併、分割、刪除、重排、旋轉頁面 |
 | 0.16 | 其餘漸層類型、合成斜體、產生缺少的表單外觀 |
 | 1.0 | 不加新功能，只整理並凍結公開介面 |
