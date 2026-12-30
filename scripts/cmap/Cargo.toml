@@ -1,0 +1,15 @@
+[package]
+name = "cmap-data"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+# 獨立 workspace：產生工具不進入產品的 Cargo.lock。
+[workspace]
+members = ["."]
+
+[dependencies]
+# 與產品相同的壓縮器與版本，產生結果才可重現。
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }

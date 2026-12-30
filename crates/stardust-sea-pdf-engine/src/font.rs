@@ -1,6 +1,8 @@
 //! 字碼、度量與 `ToUnicode` 對照。
 
 mod cmap;
+pub(crate) mod cmaps;
+mod composite;
 mod embedded;
 mod hint;
 pub(crate) mod installed;
@@ -20,6 +22,8 @@ use crate::syntax::object::{Dict, Value, field, push, required};
 use crate::syntax::resolver::Resolver;
 use crate::{Error, Mapping, Result};
 
+use cmaps::Code;
+use composite::Composite;
 use standard::Standard;
 
 /// `WinAnsiEncoding` 與 `MacRomanEncoding` 都把此字碼定為 `space`。
@@ -28,7 +32,7 @@ const SPACE: u32 = 0x20;
 #[derive(Debug)]
 pub(crate) struct Font {
     pub(crate) name: Vec<u8>,
-    composite: bool,
+    composite: Option<Composite>,
     unicode: cmap::Cmap,
     base: Option<names::Base>,
     differences: HashMap<u32, Vec<u8>>,
@@ -45,7 +49,8 @@ pub(crate) struct Font {
     standard: Option<Standard>,
     /// 字碼 0x20 可依 ADR-016 方案 A 以合成空白替代。
     blank: Option<SyntheticBlankGlyph>,
-    outlines: RefCell<HashMap<u32, Rc<GlyphOutline>>>,
+    /// 鍵含位元組數，`<41>` 與 `<0041>` 是不同的字碼。
+    outlines: RefCell<HashMap<(usize, u32), Rc<GlyphOutline>>>,
     pub(crate) type3: Option<Type3>,
     /// 字寬、對照表及度量來源計入文件池的份額。
     lease: Option<Lease>,
@@ -60,7 +65,7 @@ pub(crate) enum Absence {
     Missing(bool),
     /// 已啟用已安裝字型，但沒有名稱相符的字型。
     NotInstalled,
-    /// 已啟用已安裝字型，但只有 CID，不知道是哪個字。
+    /// 已啟用已安裝字型，但不知道字碼是哪個字。
     Unmapped,
     /// 以已安裝的字型替代。
     Substituted(String),
@@ -240,12 +245,14 @@ impl Font {
         }
         let type3 = name(resolver, dict, b"Subtype")?.as_deref() == Some(b"Type3");
         // 沒有 Widths 時字距未知，只有標準 14 字型有規格的字寬。
-        let measured = self.composite || self.standard.is_some() || !self.widths.is_empty();
+        let measured =
+            self.composite.is_some() || self.standard.is_some() || !self.widths.is_empty();
         // 直排的標點需要另外的字形，不能以橫排字形代替。
         if type3 || !measured || self.is_vertical() {
             return Ok(());
         }
-        let mapped = !self.composite || !self.unicode.values.is_empty();
+        let mapped = !self.unicode.values.is_empty()
+            || self.composite.as_ref().is_none_or(Composite::knows_text);
         if !resolver.uses_installed_fonts() {
             self.absence = Absence::Missing(mapped);
             return Ok(());
@@ -293,14 +300,18 @@ impl Font {
             )?,
             _ => cmap::Cmap::default(),
         };
-        let vertical = composite && is_vertical(resolver, dict)?;
-        let (base, differences) = if composite {
+        let mut composite = if composite {
+            Some(Composite::load(resolver, dict)?)
+        } else {
+            None
+        };
+        let (base, differences) = if composite.is_some() {
             (None, HashMap::new())
         } else {
             let encoding = encoding(resolver, field(dict, b"Encoding"));
             salvaged(encoding, || (None, HashMap::new()))?
         };
-        let (mut metrics, embedded, has_program) = if composite {
+        let (mut metrics, embedded, has_program) = if let Some(composite) = &mut composite {
             with_value(
                 resolver,
                 required(dict, b"DescendantFonts")?,
@@ -310,8 +321,9 @@ impl Font {
                     };
                     with_value(resolver, descendant, |resolver, value| {
                         let dict = value.dict()?;
+                        composite.identify(resolver, dict)?;
                         Ok((
-                            metrics(resolver, dict, Some(vertical))?,
+                            metrics(resolver, dict, Some(composite.is_vertical()))?,
                             salvaged(embedded::Embedded::load(resolver, dict), || None)?,
                             has_program(resolver, dict)?,
                         ))
@@ -325,7 +337,7 @@ impl Font {
                 has_program(resolver, dict)?,
             )
         };
-        let standard = if composite || subtype == b"Type3" {
+        let standard = if composite.is_some() || subtype == b"Type3" {
             None
         } else {
             Standard::from_name(&name)
@@ -337,9 +349,9 @@ impl Font {
                 Some(standard) => !standard.is_symbolic(),
                 None => field(dict, b"Encoding").is_some(),
             };
-            (named && !composite && !has_program).then_some(names::Base::Standard)
+            (named && composite.is_none() && !has_program).then_some(names::Base::Standard)
         });
-        let blank = if !composite
+        let blank = if composite.is_none()
             && subtype != b"Type3"
             && !differences.contains_key(&SPACE)
             && blank_mapping(&unicode)
@@ -380,30 +392,33 @@ impl Font {
         })
     }
 
-    pub(crate) fn read_code(&self, bytes: &[u8]) -> Result<(usize, u32)> {
-        let length = if self.composite { 2 } else { 1 };
-        let code = code(bytes.get(..length).ok_or(Error::Malformed)?)?;
-        Ok((length, code))
+    /// 取出 `bytes` 的第一個字碼。
+    pub(crate) fn read_code(&self, bytes: &[u8]) -> Result<Code> {
+        if let Some(composite) = &self.composite {
+            return composite.read(bytes);
+        }
+        let first = bytes.first().ok_or(Error::Malformed)?;
+        Ok(Code {
+            length: 1,
+            value: u32::from(*first),
+            cid: None,
+            valid: true,
+        })
     }
 
-    pub(crate) fn cid(&self, code: u32) -> Option<u32> {
-        self.composite.then_some(code)
-    }
-
-    pub(crate) fn lookup(&self, length: usize, raw: u32) -> (String, Mapping) {
-        if let Some(value) = self.unicode.values.get(&(length, raw)) {
-            return (value.clone(), Mapping::ToUnicode);
+    pub(crate) fn lookup(&self, code: Code) -> Result<(String, Mapping)> {
+        if let Some(value) = self.unicode.values.get(&(code.length, code.value)) {
+            return Ok((value.clone(), Mapping::ToUnicode));
         }
-        if !self.composite {
-            let glyph = self.encoding_character(raw);
-            if let Some(glyph) = glyph {
-                return (glyph.to_string(), Mapping::Encoding);
-            }
-            if let Some(text) = self.named_text(raw) {
-                return (text, Mapping::Encoding);
-            }
-        }
-        (String::new(), Mapping::Unknown)
+        let text = if let Some(composite) = &self.composite {
+            composite.text(code)?
+        } else {
+            let glyph = self.encoding_character(code.value).map(String::from);
+            glyph.or_else(|| self.named_text(code.value))
+        };
+        Ok(text.map_or((String::new(), Mapping::Unknown), |text| {
+            (text, Mapping::Encoding)
+        }))
     }
 
     /// 由字形名稱得知的文字。只供取出文字，字形仍依 [`Self::encoding_character`] 查找。
@@ -456,17 +471,19 @@ impl Font {
     }
 
     /// 繪製已安裝字型所用的字元。
-    fn installed_character(&self, raw: u32) -> Option<char> {
-        let length = if self.composite { 2 } else { 1 };
-        let mapped = || {
-            let mut text = self.unicode.values.get(&(length, raw))?.chars();
-            text.next().filter(|_| text.next().is_none())
-        };
-        if self.composite {
-            mapped()
-        } else {
-            self.encoding_character(raw).or_else(mapped)
+    fn installed_character(&self, code: Code) -> Result<Option<char>> {
+        if self.composite.is_none() {
+            if let Some(found) = self.encoding_character(code.value) {
+                return Ok(Some(found));
+            }
         }
+        let (text, mapping) = self.lookup(code)?;
+        // 簡單字型的字形名稱已在上面查過，多字元的名稱不是單一字形。
+        if self.composite.is_none() && mapping != Mapping::ToUnicode {
+            return Ok(None);
+        }
+        let mut chars = text.chars();
+        Ok(chars.next().filter(|_| chars.next().is_none()))
     }
 
     pub(crate) fn glyph_name(&self, raw: u32) -> Option<&[u8]> {
@@ -475,7 +492,7 @@ impl Font {
 
     pub(crate) fn outline(
         &self,
-        raw: u32,
+        code: Code,
         pool: &Rc<BufferPool>,
         cancel: &AtomicBool,
     ) -> Result<Option<Rc<GlyphOutline>>> {
@@ -483,17 +500,18 @@ impl Font {
             return Ok(None);
         };
         let mut cache = self.outlines.borrow_mut();
-        if let Some(outline) = cache.get(&raw) {
+        let (known, raw) = ((code.length, code.value), code.value);
+        if let Some(outline) = cache.get(&known) {
             return Ok(Some(Rc::clone(outline)));
         }
         let character = if self.is_embedded() {
             self.encoding_character(raw)
         } else {
-            self.installed_character(raw)
+            self.installed_character(code)?
         };
         let key = embedded::GlyphKey {
             code: raw,
-            cid: self.cid(raw),
+            cid: code.cid,
             character,
             name: self.glyph_name(raw),
             base: self.base_name(raw),
@@ -504,17 +522,19 @@ impl Font {
                 return Err(Error::Limit);
             }
             cache.try_reserve(1).map_err(|_| Error::Limit)?;
-            cache.insert(raw, Rc::clone(outline));
+            cache.insert(known, Rc::clone(outline));
         }
         Ok(result)
     }
 
     /// 未嵌入字型的合成空白。只在沒有輪廓時由內容解譯器採用。
-    pub(crate) fn synthetic_blank(&self, raw: u32) -> Option<SyntheticBlankGlyph> {
-        self.blank.filter(|glyph| glyph.code == raw)
+    pub(crate) fn synthetic_blank(&self, code: Code) -> Option<SyntheticBlankGlyph> {
+        self.blank.filter(|glyph| glyph.code == code.value)
     }
 
-    pub(crate) fn advance(&self, code: u32) -> Number {
+    /// 複合字型的字寬依 CID，簡單字型依字碼。
+    pub(crate) fn advance(&self, code: Code) -> Number {
+        let code = code.cid.unwrap_or(code.value);
         let standard = || {
             let standard = self.standard.filter(|_| self.widths.is_empty())?;
             let name = self.glyph_name(code).or_else(|| self.base_name(code));
@@ -531,7 +551,8 @@ impl Font {
     }
 
     /// 垂直位移、原點 y，以及原點 x。沒有指定原點 x 時，由呼叫端取字寬的一半。
-    pub(crate) fn vertical_position(&self, code: u32) -> Option<([Number; 2], Option<Number>)> {
+    pub(crate) fn vertical_position(&self, code: Code) -> Option<([Number; 2], Option<Number>)> {
+        let code = code.cid.unwrap_or(code.value);
         self.vertical.as_ref().map(|metrics| {
             let [origin_y, advance_y] = metrics.default;
             match lookup_width(&metrics.widths, code) {
@@ -801,16 +822,6 @@ fn cid_widths<T, const N: usize>(
     Ok(())
 }
 
-/// 複合字型的書寫方向。只支援兩種 Identity 編碼。
-fn is_vertical(resolver: &mut Resolver<'_>, dict: &Dict) -> Result<bool> {
-    let encoding = name(resolver, dict, b"Encoding")?.ok_or(Error::Malformed)?;
-    match encoding.as_slice() {
-        b"Identity-H" => Ok(false),
-        b"Identity-V" => Ok(true),
-        other => Err(resolver.unsupported_name("預先定義的 CMap", other)),
-    }
-}
-
 /// 由字碼到字形名稱的改寫。
 type Differences = HashMap<u32, Vec<u8>>;
 
@@ -902,8 +913,4 @@ fn win_ansi(code: u32) -> Option<char> {
         128..=159 => EXTRA.get(usize::try_from(code - 128).ok()?).copied(),
         _ => None,
     }
-}
-
-fn code(bytes: &[u8]) -> Result<u32> {
-    cmap::number(bytes).ok_or(Error::Malformed)
 }

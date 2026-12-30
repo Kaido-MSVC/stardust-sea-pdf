@@ -1,0 +1,1 @@
+/CMapName /T def /WMode 0 def 2 begincodespacerange <00> <80> <A140> <FEFE> endcodespacerange 2 begincidrange <20> <7e> 34 <A440> <A47E> 595 endcidrange 1 begincidchar <A4A4> 661 endcidchar 1 beginnotdefrange <00> <1f> 1 endnotdefrange AB

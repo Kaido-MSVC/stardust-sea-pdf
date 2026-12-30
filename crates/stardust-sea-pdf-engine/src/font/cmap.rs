@@ -50,18 +50,20 @@ pub(super) fn load(
     Ok(map)
 }
 
-enum Token<'a> {
+pub(super) enum Token<'a> {
     Bytes(Vec<u8>),
     /// 內容無效的字串，仍占一個位置，之後的項目才不會錯位。
     Invalid,
     Open,
     Close,
     Word(&'a [u8]),
+    /// 不含斜線的名稱。
+    Name(&'a [u8]),
     Other,
     End,
 }
 
-fn token<'a>(parser: &mut Parser<'a, '_, '_>, cancel: &AtomicBool) -> Result<Token<'a>> {
+pub(super) fn token<'a>(parser: &mut Parser<'a, '_, '_>, cancel: &AtomicBool) -> Result<Token<'a>> {
     parser.skip()?;
     let rest = parser.rest();
     let (length, token) = match rest.first() {
@@ -82,9 +84,10 @@ fn token<'a>(parser: &mut Parser<'a, '_, '_>, cancel: &AtomicBool) -> Result<Tok
             parser.advance(1)?;
             let named = parser.rest().first().is_some_and(|&byte| !boundary(byte));
             if named {
-                parser.word()?;
+                (0, Token::Name(parser.word()?))
+            } else {
+                (0, Token::Other)
             }
-            (0, Token::Other)
         }
         Some(&byte) if boundary(byte) => (1, Token::Other),
         Some(_) => (0, Token::Word(parser.word()?)),
@@ -187,7 +190,9 @@ fn entries<'a>(
             }
             Token::Word(word) if delimits(word) => return Ok(Some(word)),
             Token::End => return Ok(None),
-            Token::Open | Token::Close | Token::Word(_) | Token::Other => row.clear(),
+            Token::Open | Token::Close | Token::Word(_) | Token::Name(_) | Token::Other => {
+                row.clear();
+            }
         }
         match (section, row.as_slice()) {
             (Section::Characters, [code, text]) => {
@@ -210,7 +215,7 @@ fn entries<'a>(
 }
 
 /// 區段到此結束。結尾的名稱可能不完整，也可能漏寫而直接開始下一個區段。
-fn delimits(word: &[u8]) -> bool {
+pub(super) fn delimits(word: &[u8]) -> bool {
     word.starts_with(b"end") || word.starts_with(b"begin")
 }
 

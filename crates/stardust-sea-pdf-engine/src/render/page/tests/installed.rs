@@ -13,7 +13,7 @@ use crate::{FontSubstitution, InstalledFonts};
 const BOLD: u16 = 1;
 const ITALIC: u16 = 2;
 
-struct Folder(PathBuf);
+pub(super) struct Folder(PathBuf);
 
 impl Folder {
     fn new() -> Self {
@@ -25,7 +25,7 @@ impl Folder {
         Self(path)
     }
 
-    fn with(files: &[(&str, Vec<u8>)]) -> Self {
+    pub(super) fn with(files: &[(&str, Vec<u8>)]) -> Self {
         let folder = Self::new();
         for (name, bytes) in files {
             std::fs::write(folder.0.join(name), bytes).expect("測試字型");
@@ -33,7 +33,7 @@ impl Folder {
         folder
     }
 
-    fn fonts(&self) -> Arc<InstalledFonts> {
+    pub(super) fn fonts(&self) -> Arc<InstalledFonts> {
         Arc::new(InstalledFonts::from_folders(vec![self.0.clone()]))
     }
 }
@@ -131,14 +131,14 @@ fn face(names: &[(u16, &str)], style: u16, cmap: Vec<u8>) -> Vec<([u8; 4], Vec<u
 }
 
 /// 家族名稱與 PostScript 名稱都已知的一般字型。
-fn font(family: &str, postscript: &str, style: u16, characters: &str) -> Vec<u8> {
+pub(super) fn font(family: &str, postscript: &str, style: u16, characters: &str) -> Vec<u8> {
     let codes: Vec<_> = characters.encode_utf16().collect();
     let names = [(1, family), (6, postscript)];
     sfnt(0, &face(&names, style, cmap_table(1, &codes)))
 }
 
 /// 字型資源為 `/T` 的 16×16 pt 單頁。
-fn page(font: &str, text: &str, objects: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn page(font: &str, text: &str, objects: &[Vec<u8>]) -> Vec<u8> {
     let form = stream(
         &format!(
             "/Subtype /Form /BBox [0 0 16 16] /Resources << /Font << /T << /Type /Font {font} >> \
@@ -150,18 +150,18 @@ fn page(font: &str, text: &str, objects: &[Vec<u8>]) -> Vec<u8> {
     document("/X0 Do", 16., &objects)
 }
 
-struct Seen {
-    result: std::result::Result<bool, Failure>,
+pub(super) struct Seen {
+    pub(super) result: std::result::Result<bool, Failure>,
     /// 沒有字形而未畫出的字數。
-    blanks: usize,
+    pub(super) blanks: usize,
     /// 缺少字形的字型。
-    missing: Vec<String>,
+    pub(super) missing: Vec<String>,
     substitutions: Vec<(String, String)>,
     advances: Vec<f64>,
 }
 
 /// 渲染第一頁。成功時的值表示有沒有墨色。
-fn seen(pdf: &[u8], fonts: Option<Arc<InstalledFonts>>) -> Seen {
+pub(super) fn seen(pdf: &[u8], fonts: Option<Arc<InstalledFonts>>) -> Seen {
     let cancel = AtomicBool::new(false);
     let mut doc = PdfDocument::open(pdf, Parsing::default(), &cancel).expect("PDF");
     if let Some(fonts) = fonts {

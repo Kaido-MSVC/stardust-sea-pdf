@@ -3,3 +3,6 @@
 *.jb2 binary
 *.globals binary
 *.pbm binary
+
+# 內嵌的 CMap 資料。
+*.bin binary

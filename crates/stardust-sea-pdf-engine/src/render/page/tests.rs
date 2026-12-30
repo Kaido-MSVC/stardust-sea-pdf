@@ -7,6 +7,7 @@ use crate::document::PdfDocument;
 
 mod annotations;
 mod area;
+mod cmaps;
 mod color;
 mod effects;
 mod images;

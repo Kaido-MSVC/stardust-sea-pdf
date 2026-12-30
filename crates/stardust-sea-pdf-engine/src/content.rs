@@ -2477,9 +2477,10 @@ impl Interpreter<'_, '_> {
     ) -> Result<usize> {
         let style = &graphics.text;
         let font = style.font.as_ref().ok_or(Error::Malformed)?;
-        let (length, raw) = font.read_code(remaining)?;
+        let code = font.read_code(remaining)?;
+        let (length, raw) = (code.length, code.value);
         let scale = style.size / 1000.;
-        let advance = font.advance(raw);
+        let advance = font.advance(code);
         let width = advance.value();
         let word = if length == 1 && raw == 32 {
             style.word_space
@@ -2496,7 +2497,7 @@ impl Interpreter<'_, '_> {
                 ],
                 [0., 0.],
             )
-        } else if let Some(([advance_y, origin_y], origin_x)) = font.vertical_position(raw) {
+        } else if let Some(([advance_y, origin_y], origin_x)) = font.vertical_position(code) {
             let [advance_y, origin_y] = [advance_y.value(), origin_y.value()];
             let origin_x = origin_x.map_or(width / 2., Number::value);
             (
@@ -2510,7 +2511,7 @@ impl Interpreter<'_, '_> {
             &graphics.exact,
             font.type3.as_ref().map(|type3| &type3.source),
             advance,
-            font.vertical_position(raw),
+            font.vertical_position(code),
             if length == 1 && raw == 32 {
                 graphics.exact.word_space
             } else {
@@ -2532,7 +2533,7 @@ impl Interpreter<'_, '_> {
         } else {
             None
         };
-        let (mapped, mapping) = font.lookup(length, raw);
+        let (mapped, mapping) = font.lookup(code)?;
         self.scalar_count = self
             .scalar_count
             .checked_add(mapped.chars().count())
@@ -2543,7 +2544,7 @@ impl Interpreter<'_, '_> {
         let cluster = Cluster {
             source: Some(source),
             code: remaining[..length].to_vec(),
-            cid: font.cid(raw),
+            cid: code.cid,
             text: mapped,
             mapping,
             advance_pt: (end[0] - origin[0]).hypot(end[1] - origin[1]),
@@ -2552,7 +2553,7 @@ impl Interpreter<'_, '_> {
             return Err(Error::InvalidGeometry);
         }
         let top = transform.point([0., style.size])?;
-        let outline = match font.outline(raw, &self.resolver.pool(), self.cancel) {
+        let outline = match font.outline(code, &self.resolver.pool(), self.cancel) {
             // 字形無法解讀時仍保留文字。
             Err(code) if recoverable(code) => None,
             outline => outline?,
@@ -2586,7 +2587,7 @@ impl Interpreter<'_, '_> {
         };
         let synthetic_blank = outline
             .is_none()
-            .then(|| font.synthetic_blank(raw))
+            .then(|| font.synthetic_blank(code))
             .flatten();
         if mode >= 4 {
             if let Some(glyph) = &outline {

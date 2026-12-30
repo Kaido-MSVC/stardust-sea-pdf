@@ -16,6 +16,7 @@ use super::xref::{Entry, MAX_ENTRIES, Xref};
 use crate::buffers::{BufferPool, BufferUsage, ManagedVec};
 use crate::content::Layers;
 use crate::filters::Decoded;
+use crate::font::cmaps::Library;
 use crate::font::installed::{self, InstalledFonts};
 use crate::password::{Access, Password};
 use crate::{Budget, Error, Limits, Result, filters, jpx};
@@ -75,6 +76,8 @@ pub(crate) struct Resolver<'a> {
     /// 未嵌入字型的替代來源。沒有啟用時為 `None`。
     installed: Option<Arc<InstalledFonts>>,
     font_files: installed::Files,
+    /// 已解開的預先定義 `CMap` 與字集對照。
+    cmaps: Rc<Library>,
     /// 首次用到圖層時讀入的預設狀態。
     pub(crate) layers: Option<Rc<Layers>>,
     /// 由物件標頭重建索引時的串流終點。正常開啟的文件為 `None`。
@@ -247,6 +250,7 @@ impl<'a> Resolver<'a> {
         let mut meter = Meter::new(cancel, depth);
         let mut budget = Budget::for_input(limits, input.len());
         let pool = BufferPool::new(limits.buffers);
+        let cmaps = Library::new(&pool);
         let xref = read(&mut meter, &mut budget, &pool)?;
         Ok(Self {
             input,
@@ -266,6 +270,7 @@ impl<'a> Resolver<'a> {
             partial: Cell::new(false),
             installed: None,
             font_files: HashMap::new(),
+            cmaps,
             layers: None,
             rebuilt: None,
             misplaced: false,
@@ -290,6 +295,10 @@ impl<'a> Resolver<'a> {
     pub(crate) fn use_installed_fonts(&mut self, fonts: Arc<InstalledFonts>) {
         self.installed = Some(fonts);
         self.font_files.clear();
+    }
+
+    pub(crate) fn cmaps(&self) -> Rc<Library> {
+        Rc::clone(&self.cmaps)
     }
 
     pub(crate) fn uses_installed_fonts(&self) -> bool {
