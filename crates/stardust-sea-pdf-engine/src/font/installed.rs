@@ -143,6 +143,7 @@ impl InstalledFonts {
 
     /// 掃描的統計。尚未需要字型時為 `None`。
     #[must_use]
+    #[doc(hidden)]
     pub fn scan(&self) -> Option<FontScan> {
         self.index.get().map(|index| index.scan)
     }

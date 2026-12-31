@@ -140,7 +140,10 @@ fn passwords_and_unsupported_methods_are_told_apart() {
 fn permissions(pdf: &[u8]) -> (bool, Vec<WarningCause>) {
     let cancel = AtomicBool::new(false);
     let document = PdfDocument::open(pdf, Limits::default(), &cancel).expect("文件");
-    let causes = document.warnings().iter().map(|warning| warning.cause);
+    let causes = document
+        .warnings()
+        .iter()
+        .map(|warning| warning.cause.clone());
     (document.allows_copying(), causes.collect())
 }
 
@@ -211,7 +214,10 @@ fn open<'a>(
 fn opened(pdf: &[u8], password: Option<&str>) -> Result<(Access, bool, Vec<WarningCause>), Error> {
     let cancel = AtomicBool::new(false);
     let document = open(pdf, password, &cancel).map_err(|error| error.code)?;
-    let causes = document.warnings().iter().map(|warning| warning.cause);
+    let causes = document
+        .warnings()
+        .iter()
+        .map(|warning| warning.cause.clone());
     Ok((
         document.access(),
         document.allows_copying(),

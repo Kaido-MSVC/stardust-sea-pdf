@@ -13,9 +13,7 @@ use std::time::Duration;
 
 use stardust_sea_pdf::pages::{self, PageReport, Quality};
 use stardust_sea_pdf::reader::Reader;
-use stardust_sea_pdf::{
-    Dpi, InstalledFonts, Password, PasswordTooLong, Result, convert, output, text,
-};
+use stardust_sea_pdf::{Dpi, InstalledFonts, Password, Result, convert, output, text};
 use stardust_sea_pdf_engine::document::{PdfDocument, ReadError};
 use stardust_sea_pdf_engine::{Limits, MAX_INPUT_BYTES};
 
@@ -53,7 +51,8 @@ fn options(rest: &[OsString]) -> Option<Options> {
         let value = rest.next()?;
         if name == "--dpi" && dpi.is_none() {
             let found = Dpi::ALL
-                .into_iter()
+                .iter()
+                .copied()
                 .find(|dpi| *value == *dpi.value().to_string());
             dpi = Some(found?);
         } else if name == "--quality" && quality.is_none() {
@@ -110,10 +109,8 @@ fn read_line(input: impl BufRead) -> std::result::Result<Line, String> {
             Line::Blank
         });
     }
-    // 截斷可能落在字元中間，因此先檢查長度。
-    if text.len() > Password::MAX_BYTES {
-        return Err(PasswordTooLong.to_string());
-    }
+    // 截斷可能落在字元中間，因此先檢查長度，再檢查編碼。
+    Password::new(" ".repeat(text.len())).map_err(|error| error.to_string())?;
     let text = std::str::from_utf8(text).map_err(|_| "標準輸入的密碼不是 UTF-8")?;
     let password = Password::new(text).map_err(|error| error.to_string())?;
     Ok(Line::Password(password))
@@ -125,7 +122,7 @@ fn read_pdf(path: &Path) -> io::Result<Vec<u8>> {
     let file = File::open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "需要一般檔案"));
     }
     let mut input = Vec::new();
     // 先配置所需的大小，讀取大檔時不必反覆搬移。
@@ -238,8 +235,8 @@ fn convert(
 fn print_warnings(warnings: &[convert::Warning]) {
     for warning in warnings {
         match warning.page {
-            0 => println!("警告：{warning}"),
-            page => println!("第 {page} 頁警告：{warning}"),
+            None => println!("警告：{warning}"),
+            Some(page) => println!("第 {page} 頁警告：{warning}"),
         }
     }
 }
@@ -252,7 +249,7 @@ fn write_text(
     cancel: &AtomicBool,
 ) -> Result<()> {
     let mut reader = Reader::open(input, password, cancel)?;
-    let warnings = output::commit_text(target, &mut reader, &text::Options::default())?;
+    let warnings = output::commit_text(target, &mut reader, &text::Options::default(), |_| {})?;
     print_warnings(&warnings);
     Ok(())
 }
@@ -333,6 +330,20 @@ fn main() -> ExitCode {
     report(command.run())
 }
 
+fn page_options(
+    options: &Options,
+    installed_fonts: Option<Arc<InstalledFonts>>,
+    password: Option<Password>,
+) -> pages::Options {
+    pages::Options {
+        dpi: options.dpi.unwrap_or_default(),
+        quality: options.quality.unwrap_or_default(),
+        installed_fonts,
+        password,
+        ..pages::Options::default()
+    }
+}
+
 /// 只有一個輸入檔、不改變頁面的命令。
 fn convert_file(command: &OsStr, args: Vec<OsString>) -> ExitCode {
     let mut args = args.into_iter();
@@ -368,8 +379,10 @@ fn convert_file(command: &OsStr, args: Vec<OsString>) -> ExitCode {
     }
 
     let wanted = options.as_ref().filter(|options| options.password);
-    let password = wanted.map(|_| read_password(io::stdin().lock()));
-    let password = match password.transpose() {
+    let password = wanted
+        .map(|_| read_password(io::stdin().lock()))
+        .transpose();
+    let password = match password {
         Ok(password) => password,
         Err(message) => {
             eprintln!("{message}");
@@ -380,7 +393,7 @@ fn convert_file(command: &OsStr, args: Vec<OsString>) -> ExitCode {
     let input = match read_pdf(Path::new(&path)) {
         Ok(input) => input,
         Err(error) => {
-            eprintln!("無法讀取 PDF（{:?}）", error.kind());
+            eprintln!("無法讀取 PDF（{error}）");
             return ExitCode::FAILURE;
         }
     };
@@ -401,12 +414,7 @@ fn convert_file(command: &OsStr, args: Vec<OsString>) -> ExitCode {
             .system_fonts
             .then(|| Arc::new(InstalledFonts::system()));
         let Some(format) = format else {
-            let options = pages::Options {
-                dpi: options.dpi.unwrap_or_default(),
-                quality: options.quality.unwrap_or_default(),
-                installed_fonts,
-                password,
-            };
+            let options = page_options(&options, installed_fonts, password);
             let mut out = io::stdout().lock();
             // 沒有人讀取結果時停止處理。
             let on_page = |page: &PageReport, _| {
@@ -431,6 +439,7 @@ fn convert_file(command: &OsStr, args: Vec<OsString>) -> ExitCode {
                 .unwrap_or(convert::Options::default().picture_dpi),
             installed_fonts,
             password,
+            ..convert::Options::default()
         };
         return report(convert(&input, folder, format, &options, &cancel));
     }

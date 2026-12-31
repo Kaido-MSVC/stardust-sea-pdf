@@ -31,10 +31,14 @@ pub use search::{Query, QueryTooLong};
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     pub invisible: Invisible,
+    /// 保留給日後的欄位，請勿使用。
+    #[doc(hidden)]
+    pub __more: (),
 }
 
 /// 是否包含看不見的文字，例如掃描檔的辨識文字。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Invisible {
     /// 包含，並以 [`Char::visible`] 標示。
     #[default]

@@ -116,6 +116,7 @@ pub struct Destination {
 #[non_exhaustive]
 pub enum View {
     /// 指定倍率，1 為實際大小。沒有指定時為 `None`，表示維持目前的倍率。
+    #[non_exhaustive]
     Xyz { zoom: Option<f64> },
     /// 整頁。
     Fit,
@@ -227,7 +228,7 @@ pub struct Attachment {
 }
 
 /// 沒有完整列出的部分。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InfoWarning {
     pub part: InfoPart,
@@ -254,16 +255,22 @@ pub enum InfoPart {
 #[non_exhaustive]
 pub enum InfoCause {
     /// 損壞、循環參照或使用未支援的功能，該處已略過。
+    #[non_exhaustive]
     Skipped { count: usize },
     /// 超過數量、長度或工作量的上限，只有前面的部分。
     Truncated,
 }
 
 impl InfoWarning {
-    /// 供其他解析階段附加警告。
-    #[must_use]
-    pub fn new(part: InfoPart, cause: InfoCause) -> Self {
+    pub(crate) fn new(part: InfoPart, cause: InfoCause) -> Self {
         Self { part, cause }
+    }
+
+    /// 供主套件附加略過的內容，不屬於穩定介面。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn skipped(part: InfoPart, count: usize) -> Self {
+        Self::new(part, InfoCause::Skipped { count })
     }
 }
 
@@ -696,7 +703,7 @@ impl<'r, 'a> Walker<'r, 'a> {
         let names = self.names.clone().unwrap_or_default();
         for warning in &names.warnings {
             if !self.warnings.contains(warning) {
-                self.warnings.push(*warning);
+                self.warnings.push(warning.clone());
             }
         }
         Ok(names)

@@ -5,18 +5,21 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use stardust_sea_pdf_engine::DecryptWarning;
 use stardust_sea_pdf_engine::document::PdfDocument;
-use stardust_sea_pdf_engine::{DecryptWarning, Limits};
 
 use crate::convert::{Prepared, Warning, WarningCause};
 use crate::edit::{self, PageItem, Sources};
+use crate::error::open;
 use crate::reader::Reader;
 use crate::text;
 use crate::writer::markdown::{self, Pictures};
+use crate::writer::{docx, odt};
 use crate::{Error, Password, Progress};
 
 /// 圖片的檔案格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PictureFormat {
     Png,
     Jpeg,
@@ -24,6 +27,7 @@ pub enum PictureFormat {
 
 /// 文件內的圖片檔。相同內容只有一份。
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Picture {
     pub format: PictureFormat,
     pub data: Vec<u8>,
@@ -60,18 +64,18 @@ impl Drop for TempFile {
 ///
 /// # Errors
 ///
-/// 取消、版面無法表示、超過大小上限或寫入失敗。
-pub fn write_docx<W: Write>(document: &Prepared, out: W, cancel: &AtomicBool) -> io::Result<W> {
-    crate::writer::docx::write(document, out, cancel)
+/// 取消、版面無法表示、超過大小上限或寫入失敗。寫入失敗時，[`Error::Write`] 沒有路徑。
+pub fn write_docx<W: Write>(document: &Prepared, out: W, cancel: &AtomicBool) -> crate::Result<W> {
+    docx::write(document, out, cancel).map_err(|error| Error::write(None, error))
 }
 
 /// 將 ODT 寫入 `out`，說明同 [`write_docx`]。
 ///
 /// # Errors
 ///
-/// 取消、版面無法表示、超過大小上限或寫入失敗。
-pub fn write_odt<W: Write>(document: &Prepared, out: W, cancel: &AtomicBool) -> io::Result<W> {
-    crate::writer::odt::write(document, out, cancel)
+/// 取消、版面無法表示、超過大小上限或寫入失敗。寫入失敗時，[`Error::Write`] 沒有路徑。
+pub fn write_odt<W: Write>(document: &Prepared, out: W, cancel: &AtomicBool) -> crate::Result<W> {
+    odt::write(document, out, cancel).map_err(|error| Error::write(None, error))
 }
 
 /// 將 Markdown 寫入 `out`，不含圖片檔。
@@ -81,14 +85,15 @@ pub fn write_odt<W: Write>(document: &Prepared, out: W, cancel: &AtomicBool) -> 
 ///
 /// # Errors
 ///
-/// 取消、版面無法表示、與圖片合計超過大小上限或寫入失敗。
+/// 取消、版面無法表示、與圖片合計超過大小上限或寫入失敗。寫入失敗時，[`Error::Write`] 沒有路徑。
 pub fn write_markdown<W: Write>(
     document: &Prepared,
     out: W,
     pictures: &str,
     cancel: &AtomicBool,
-) -> io::Result<W> {
-    markdown::write(document, out, pictures, cancel)
+) -> crate::Result<W> {
+    let written = markdown::write(document, out, pictures, cancel);
+    written.map_err(|error| Error::write(None, error))
 }
 
 /// Markdown 引用的圖片，依序為檔名與內容。
@@ -104,7 +109,7 @@ pub fn markdown_pictures(document: &Prepared) -> Vec<(String, &Picture)> {
 /// 副檔名不是 `.docx`、取消、目標已存在、檔案系統不支援、版面無法表示或寫入失敗。
 pub fn commit_docx(target: &Path, document: &Prepared, cancel: &AtomicBool) -> crate::Result<()> {
     commit_as(target, "docx", cancel, |file| {
-        write_docx(document, file, cancel).map(drop)
+        docx::write(document, file, cancel).map(drop)
     })
 }
 
@@ -115,7 +120,7 @@ pub fn commit_docx(target: &Path, document: &Prepared, cancel: &AtomicBool) -> c
 /// 副檔名不是 `.odt`、取消、目標已存在、檔案系統不支援、版面無法表示或寫入失敗。
 pub fn commit_odt(target: &Path, document: &Prepared, cancel: &AtomicBool) -> crate::Result<()> {
     commit_as(target, "odt", cancel, |file| {
-        write_odt(document, file, cancel).map(drop)
+        odt::write(document, file, cancel).map(drop)
     })
 }
 
@@ -147,7 +152,7 @@ pub fn commit_markdown(
         let name = name
             .to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "檔名含有無法表示的字元"))?;
-        write_markdown(document, out, name, cancel)?;
+        markdown::write(document, out, name, cancel)?;
         let pictures = markdown_pictures(document);
         if pictures.is_empty() {
             return Ok(());
@@ -156,7 +161,7 @@ pub fn commit_markdown(
     });
     if let Err(error) = result {
         return Err(Error::write(
-            created.place.as_deref().unwrap_or(target),
+            Some(created.place.as_deref().unwrap_or(target)),
             error,
         ));
     }
@@ -166,30 +171,32 @@ pub fn commit_markdown(
 
 /// 將所有頁面的純文字寫入 `out`。編碼為 UTF-8，以 `\n` 換行，頁與頁之間空一行。
 ///
-/// 無法讀取的頁面留空並列入警告。寫入檔案請用 [`commit_text`]。
+/// 無法讀取的頁面留空並列入警告。每寫完一頁呼叫一次 `on_progress`。寫入檔案請用 [`commit_text`]。
 ///
 /// # Errors
 ///
-/// 見 [`commit_text`]。寫入失敗時，[`Error::Write`] 的路徑是空的。
+/// 見 [`commit_text`]。寫入失敗時，[`Error::Write`] 沒有路徑。
 pub fn write_text<W: Write>(
     reader: &mut Reader<'_>,
     options: &text::Options,
     mut out: W,
+    mut on_progress: impl FnMut(Progress),
 ) -> crate::Result<(W, Vec<Warning>)> {
     if !reader.allows_copying() {
         return Err(Error::CopyingProhibited);
     }
-    let failed = |error| Error::write(Path::new(""), error);
+    let failed = |error| Error::write(None, error);
     let document = reader.warnings().iter().cloned();
     let mut warnings: Vec<_> = document
         .map(|warning| Warning {
-            page: 0,
+            page: None,
             cause: WarningCause::Document(warning),
         })
         .collect();
     let mut first_error = None;
     let mut unread = 0_usize;
-    for page in 1..=reader.page_count() {
+    let total = reader.page_count();
+    for page in 1..=total {
         if page > 1 {
             out.write_all(b"\n").map_err(failed)?;
         }
@@ -213,10 +220,14 @@ pub fn write_text<W: Write>(
             }
             Err(error) => return Err(error),
         };
-        warnings.extend(causes.into_iter().map(|cause| Warning { page, cause }));
+        warnings.extend(causes.into_iter().map(|cause| Warning {
+            page: Some(page),
+            cause,
+        }));
+        on_progress(Progress::new(page, total));
     }
     match first_error {
-        Some(error) if unread == reader.page_count() => Err(error),
+        Some(error) if unread == total => Err(error),
         _ => Ok((out, warnings)),
     }
 }
@@ -231,9 +242,10 @@ pub fn commit_text(
     target: &Path,
     reader: &mut Reader<'_>,
     options: &text::Options,
+    on_progress: impl FnMut(Progress),
 ) -> crate::Result<Vec<Warning>> {
     commit_with(target, "txt", reader.cancel(), |out| {
-        write_text(reader, options, out).map(|(_, warnings)| warnings)
+        write_text(reader, options, out, on_progress).map(|(_, warnings)| warnings)
     })
 }
 
@@ -244,7 +256,7 @@ pub fn commit_text(
 ///
 /// # Errors
 ///
-/// 見 [`commit_decrypted`]。寫入失敗時，[`Error::Write`] 的路徑是空的。
+/// 見 [`commit_decrypted`]。寫入失敗時，[`Error::Write`] 沒有路徑。
 pub fn write_decrypted<W: Write>(
     input: &[u8],
     out: W,
@@ -252,8 +264,8 @@ pub fn write_decrypted<W: Write>(
     cancel: &AtomicBool,
     on_progress: impl FnMut(Progress),
 ) -> crate::Result<(W, Vec<DecryptWarning>)> {
-    let document = PdfDocument::open_with_password(input, Limits::default(), cancel, password)?;
-    decrypt(document, Path::new(""), out, on_progress)
+    let document = open(input, password, cancel)?;
+    decrypt(document, None, out, on_progress)
 }
 
 /// 將加密的 `input` 解密後寫入 `target`。提交方式同 [`commit_docx`]。
@@ -273,11 +285,11 @@ pub fn commit_decrypted(
     on_progress: impl FnMut(Progress),
 ) -> crate::Result<Vec<DecryptWarning>> {
     check_target(target, "pdf")?;
-    let document = PdfDocument::open_with_password(input, Limits::default(), cancel, password)?;
+    let document = open(input, password, cancel)?;
     let check = document.check_decryptable();
-    check.map_err(|error| Error::decrypt(target, error))?;
+    check.map_err(|error| Error::decrypt(Some(target), error))?;
     commit_with(target, "pdf", cancel, |out| {
-        decrypt(document, target, out, on_progress).map(|(_, warnings)| warnings)
+        decrypt(document, Some(target), out, on_progress).map(|(_, warnings)| warnings)
     })
 }
 
@@ -288,7 +300,7 @@ pub fn commit_decrypted(
 ///
 /// # Errors
 ///
-/// 見 [`commit_pages`]。寫入失敗時，[`Error::Write`] 的路徑是空的。
+/// 見 [`commit_pages`]。寫入失敗時，[`Error::Write`] 沒有路徑。
 pub fn write_pages<W: Write>(
     sources: &mut Sources<'_>,
     pages: &[PageItem],
@@ -381,16 +393,16 @@ fn commit_with<T: Default>(
     });
     match (outcome, committed) {
         // 寫入時還不知道路徑。
-        (Some(Err(Error::Write { source, .. })), _) => Err(Error::write(target, source)),
+        (Some(Err(Error::Write { source, .. })), _) => Err(Error::write(Some(target), source)),
         (Some(Err(error)), _) => Err(error),
-        (_, Err(error)) => Err(Error::write(target, error)),
+        (_, Err(error)) => Err(Error::write(Some(target), error)),
         (found, Ok(())) => found.unwrap_or_else(|| Ok(T::default())),
     }
 }
 
 fn decrypt<W: Write>(
     document: PdfDocument<'_>,
-    target: &Path,
+    target: Option<&Path>,
     out: W,
     mut on_progress: impl FnMut(Progress),
 ) -> crate::Result<(W, Vec<DecryptWarning>)> {
@@ -466,7 +478,7 @@ fn commit_as(
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> crate::Result<()> {
     check_extension(target, extension)?;
-    commit(target, cancel, write).map_err(|error| Error::write(target, error))
+    commit(target, cancel, write).map_err(|error| Error::write(Some(target), error))
 }
 
 fn check_extension(target: &Path, extension: &str) -> crate::Result<()> {
@@ -477,7 +489,7 @@ fn check_extension(target: &Path, extension: &str) -> crate::Result<()> {
     {
         let message = format!("輸出副檔名須為 .{extension}");
         let error = io::Error::new(io::ErrorKind::InvalidInput, message);
-        return Err(Error::write(target, error));
+        return Err(Error::write(Some(target), error));
     }
     Ok(())
 }

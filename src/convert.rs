@@ -6,10 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use stardust_sea_pdf_engine::candidate::Dpi;
 use stardust_sea_pdf_engine::content::{self, Scene};
-use stardust_sea_pdf_engine::document::PdfDocument;
-use stardust_sea_pdf_engine::{self as engine, InstalledFonts, Limits, Password, Request};
+use stardust_sea_pdf_engine::{self as engine, InstalledFonts, Password, Request};
 
-use crate::error::{Error, Progress, Result};
+use crate::error::{Error, Progress, Result, open};
 use crate::model::{Figure, PageData, PageLayout, Placement, Rect};
 use crate::output::Picture;
 use crate::pictures::{Forecast, MAX_TOTAL, Refusal, Source, Store};
@@ -28,6 +27,9 @@ pub struct Options {
     pub installed_fonts: Option<Arc<InstalledFonts>>,
     /// 開啟加密檔案的密碼，擁有者或使用者密碼皆可。沒有加密的檔案不使用。
     pub password: Option<Password>,
+    /// 保留給日後的欄位，請勿使用。
+    #[doc(hidden)]
+    pub __more: (),
 }
 
 impl Default for Options {
@@ -36,6 +38,7 @@ impl Default for Options {
             picture_dpi: Dpi::D200,
             installed_fonts: None,
             password: None,
+            __more: (),
         }
     }
 }
@@ -59,7 +62,7 @@ impl Prepared {
         self.warnings
             .iter()
             .filter(|warning| warning.cause == WarningCause::PageAsPicture)
-            .map(|warning| warning.page)
+            .filter_map(|warning| warning.page)
     }
 }
 
@@ -70,8 +73,8 @@ const MAX_GLYPHS: usize = 3_000_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Warning {
-    /// 由 1 起算的頁碼。整份文件的警告為 0，並排在最前面。
-    pub page: usize,
+    /// 由 1 起算的頁碼。整份文件的警告為 `None`，並排在最前面。
+    pub page: Option<usize>,
     pub cause: WarningCause,
 }
 
@@ -86,20 +89,27 @@ pub enum WarningCause {
     /// 檔案的瑕疵影響了這一頁，例如資料損壞、資源不存在或圖片無法解碼。
     Content(content::Warning),
     /// 圖形已轉成圖片，放在原本的位置。獨立的點陣圖不計入。
+    #[non_exhaustive]
     Redrawn { count: usize },
     /// 沒有 Unicode 對照的字形已轉成圖片。
+    #[non_exhaustive]
     GlyphsAsPicture { count: usize },
     /// 字形的形狀不像對應的文字，例如做成字型的標誌，已轉成圖片。
+    #[non_exhaustive]
     ShapesAsPicture { count: usize },
     /// 整頁改為圖片，沒有可編輯的文字。
     PageAsPicture,
     /// 圖形含有無法繪製的內容，沒有納入。
+    #[non_exhaustive]
     NotDrawn { count: usize },
     /// 頁面上看不見的文字，沒有納入。
+    #[non_exhaustive]
     HiddenText { count: usize },
     /// 沒有 Unicode 對照也沒有字形的文字，沒有納入。
+    #[non_exhaustive]
     MissingText { count: usize },
     /// 輸出純文字時，沒有 Unicode 對照的字沒有納入。
+    #[non_exhaustive]
     UnmappedText { count: usize },
 }
 
@@ -169,12 +179,7 @@ pub(crate) fn prepare_within(
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Prepared> {
-    let mut pdf = PdfDocument::open_with_password(
-        bytes,
-        Limits::default(),
-        cancel,
-        options.password.as_ref(),
-    )?;
+    let mut pdf = open(bytes, options.password.as_ref(), cancel)?;
     if !pdf.allows_copying() {
         return Err(Error::CopyingProhibited);
     }
@@ -185,7 +190,7 @@ pub(crate) fn prepare_within(
     let document = pdf.warnings().iter().cloned();
     let mut warnings: Vec<_> = document
         .map(|warning| Warning {
-            page: 0,
+            page: None,
             cause: WarningCause::Document(warning),
         })
         .collect();
@@ -201,9 +206,9 @@ pub(crate) fn prepare_within(
         let scene = match pdf.read_scene(page - 1) {
             Err(error) if error.code.is_recoverable() => {
                 unread.push(error);
-                pdf.blank_scene(page - 1)?
+                pdf.blank_scene(page - 1).map_err(Error::read)?
             }
-            scene => scene?,
+            scene => scene.map_err(Error::read)?,
         };
         let source = Source {
             pdf: &pdf,
@@ -212,7 +217,10 @@ pub(crate) fn prepare_within(
             dpi: f64::from(options.picture_dpi.value()),
         };
         let (data, causes) = read_page(&source, page, &mut store)?;
-        warnings.extend(causes.into_iter().map(|cause| Warning { page, cause }));
+        warnings.extend(causes.into_iter().map(|cause| Warning {
+            page: Some(page),
+            cause,
+        }));
         count = count
             .checked_add(data.glyphs.len())
             .filter(|&count| count <= MAX_GLYPHS)
@@ -230,7 +238,7 @@ pub(crate) fn prepare_within(
     }
     if unread.len() == total {
         if let Some(error) = unread.into_iter().next() {
-            return Err(error.into());
+            return Err(Error::read(error));
         }
     }
     if cancel.load(Ordering::Relaxed) {
@@ -393,7 +401,9 @@ mod tests {
     use super::*;
     use crate::model::Block;
     use crate::testing::{assemble, stream};
+    use stardust_sea_pdf_engine::Limits;
     use stardust_sea_pdf_engine::content::Event;
+    use stardust_sea_pdf_engine::document::PdfDocument;
     use std::fmt::Write as _;
 
     fn words(pages: &[PageLayout]) -> String {
@@ -569,7 +579,7 @@ mod tests {
             prepare(&pdf, &Options::default(), &AtomicBool::new(false), |_| {}).expect("版面");
         assert_eq!(words(&document.pages), "PageNameClipMemo******");
         let texts = document.warnings.iter().map(|warning| {
-            assert_eq!(warning.page, 1);
+            assert_eq!(warning.page, Some(1));
             warning.to_string()
         });
         assert_eq!(

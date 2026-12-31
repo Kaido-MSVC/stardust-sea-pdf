@@ -167,7 +167,7 @@ fn causes(document: &Prepared) -> Vec<WarningCause> {
         .warnings
         .iter()
         .filter_map(|warning| match &warning.cause {
-            Converted::Content(content) => Some(content.cause),
+            Converted::Content(content) => Some(content.cause.clone()),
             Converted::Redrawn { .. } => None,
             other => panic!("其他警告 {other:?}"),
         })
@@ -229,7 +229,7 @@ fn pictures_are_written_for_every_page() {
         let mut found: Vec<_> = reports
             .iter()
             .flat_map(|report| &report.warnings)
-            .map(|warning| warning.cause)
+            .map(|warning| warning.cause.clone())
             .collect();
         found.dedup();
         if name == "missing_font" {
@@ -249,7 +249,7 @@ fn a_broken_page_keeps_its_place() {
         .iter()
         .map(|warning| (warning.page, warning.to_string()))
         .collect();
-    assert_eq!(warned.keys().copied().collect::<Vec<_>>(), [2]);
+    assert_eq!(warned.keys().copied().collect::<Vec<_>>(), [Some(2)]);
 }
 
 /// 頁面清單中不存在的物件不是頁面，也不改變頁碼。

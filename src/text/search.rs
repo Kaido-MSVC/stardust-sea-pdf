@@ -23,6 +23,7 @@ pub struct Query {
 
 /// 查詢超過 [`Query::MAX_CHARS`] 個字元。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct QueryTooLong;
 
 impl fmt::Display for QueryTooLong {

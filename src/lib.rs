@@ -55,8 +55,8 @@
 //! let document = convert::prepare(pdf, &convert::Options::default(), &cancel, |_| {})?;
 //! for warning in &document.warnings {
 //!     match warning.page {
-//!         0 => eprintln!("整份文件：{warning}"),
-//!         page => eprintln!("第 {page} 頁：{warning}"),
+//!         None => eprintln!("整份文件：{warning}"),
+//!         Some(page) => eprintln!("第 {page} 頁：{warning}"),
 //!     }
 //! }
 //! output::commit_docx(&target, &document, &cancel)?;

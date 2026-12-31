@@ -48,11 +48,12 @@ use std::time::SystemTime;
 use std::{fmt, mem};
 
 use stardust_sea_pdf_engine::document::PdfDocument;
-use stardust_sea_pdf_engine::{Assembler, EditError, Limits, MAX_INPUT_BYTES, Placement, Profile};
+use stardust_sea_pdf_engine::{Assembler, EditError, MAX_INPUT_BYTES, Placement, Profile};
 
 #[doc(inline)]
 pub use stardust_sea_pdf_engine::{EditWarning as WarningCause, MAX_OUTPUT_PAGES, Rotation};
 
+use crate::error::open;
 use crate::{Error, Password, Progress, Result};
 
 /// 來源的數量上限。
@@ -186,7 +187,7 @@ impl<'a> Source<'a> {
 }
 
 /// 輸出中的一頁。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PageItem {
     /// 來源的索引，由 0 起算，順序同 [`Sources::open`]。
@@ -216,7 +217,7 @@ impl PageItem {
 }
 
 /// 輸出檔與某個來源的差別。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Warning {
     /// 來源的索引，由 0 起算。
@@ -348,13 +349,7 @@ impl<'a> Sources<'a> {
         self.load(index)?;
         let input = self.loaded.as_ref().map_or(&[][..], |file| &file.bytes);
         let password = self.items[index].password.as_ref();
-        let limits = Limits::default();
-        run(PdfDocument::open_with_password(
-            input,
-            limits,
-            self.cancel,
-            password,
-        )?)
+        run(open(input, password, self.cancel)?)
     }
 
     /// 讀取一個來源。第一次讀取時記下內容的雜湊值，之後確認沒有改變。

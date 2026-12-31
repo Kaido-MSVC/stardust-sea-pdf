@@ -50,7 +50,11 @@ fn drawn(bytes: &[u8]) -> Drawn {
         }
         missing = scene.missing.len();
         warnings = scene.warnings.iter().map(ToString::to_string).collect();
-        causes = scene.warnings.iter().map(|warning| warning.cause).collect();
+        causes = scene
+            .warnings
+            .iter()
+            .map(|warning| warning.cause.clone())
+            .collect();
     });
     Drawn {
         text,

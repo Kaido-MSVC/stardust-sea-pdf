@@ -2257,7 +2257,11 @@ mod replay_tests {
         let cancel = AtomicBool::new(false);
         let mut doc = PdfDocument::open(&bytes, Limits::default(), &cancel).expect("PDF");
         let scene = doc.read_scene(0).expect("保留文字與圖形");
-        let causes: Vec<_> = scene.warnings.iter().map(|warning| warning.cause).collect();
+        let causes: Vec<_> = scene
+            .warnings
+            .iter()
+            .map(|warning| warning.cause.clone())
+            .collect();
         assert_eq!(causes, [crate::content::WarningCause::MissingGlyphs]);
     }
 

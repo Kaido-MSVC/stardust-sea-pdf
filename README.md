@@ -116,8 +116,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     output::commit_markdown(Path::new("output.md"), &document, &cancel)?;
     for warning in &document.warnings {
         match warning.page {
-            0 => eprintln!("警告：{warning}"),
-            page => eprintln!("第 {page} 頁警告：{warning}"),
+            None => eprintln!("警告：{warning}"),
+            Some(page) => eprintln!("第 {page} 頁警告：{warning}"),
         }
     }
     Ok(())
@@ -125,7 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 - 目標檔案已存在時報錯，不覆寫。無法讀取的頁面以空白頁保留位置並警告，所有頁面都無法讀取或超過資源上限時才不輸出。
-- 警告的 `page` 為 0 時屬於整份文件，例如檔案結構損壞而重建。
+- 警告的 `page` 為 `None` 時屬於整份文件，例如檔案結構損壞而重建。
 - `document.picture_pages()` 列出整頁改為圖片的頁碼。
 - `convert::Options` 可設定圖形轉成圖片的解析度（預設 200 DPI），是否使用已安裝的字型，以及開啟加密檔案的密碼。
 - 不寫入檔案時，可用 `output::write_docx`、`output::write_odt` 與 `output::write_markdown` 寫到任何 `Write`。

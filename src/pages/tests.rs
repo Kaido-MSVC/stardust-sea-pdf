@@ -1,4 +1,5 @@
 use super::*;
+use stardust_sea_pdf_engine::Limits;
 use std::fs;
 use std::io::Write;
 
@@ -64,11 +65,11 @@ fn rebuilt_files_match_the_original_and_carry_one_warning() {
     let options = crate::convert::Options::default();
     let document = crate::convert::prepare(&damaged, &options, &cancel, |_| {}).expect("版面");
     let first = &document.warnings[0];
-    assert_eq!((first.page, first.to_string()), (0, texts[0].clone()));
+    assert_eq!((first.page, first.to_string()), (None, texts[0].clone()));
     assert!(
         document.warnings[1..]
             .iter()
-            .all(|warning| warning.page > 0)
+            .all(|warning| warning.page.is_some())
     );
 }
 
@@ -153,7 +154,12 @@ fn passwords_allow_every_format() {
         let document = prepare(pdf, Some(password)).expect("版面");
         let shown: Vec<_> = document.warnings.iter().map(ToString::to_string).collect();
         assert_eq!(shown, Vec::from_iter(warning));
-        assert!(document.warnings.iter().all(|warning| warning.page == 0));
+        assert!(
+            document
+                .warnings
+                .iter()
+                .all(|warning| warning.page.is_none())
+        );
         assert!(files(&document) == expected, "內容不受密碼影響");
     }
 
@@ -330,8 +336,7 @@ fn style(dpi: Dpi, quality: u8) -> Options {
     Options {
         dpi,
         quality: Quality::new(quality).expect("品質"),
-        installed_fonts: None,
-        password: None,
+        ..Options::default()
     }
 }
 
@@ -430,11 +435,14 @@ fn oversized_pages_are_exported_at_the_highest_possible_dpi() {
     let [warning] = reports[1].warnings.as_slice() else {
         panic!("{:?}", reports[1].warnings);
     };
-    let cause = WarningCause::ReducedDpi {
-        requested: 144,
-        actual: 69,
-    };
-    assert_eq!(warning.cause, cause);
+    assert!(matches!(
+        warning.cause,
+        WarningCause::ReducedDpi {
+            requested: 144,
+            actual: 69,
+            ..
+        }
+    ));
     assert_eq!(
         warning.to_string(),
         "頁面太大，解析度由 144 DPI 降為 69 DPI"
@@ -615,7 +623,7 @@ fn cmyk_jpegs_keep_their_direction() {
         let cancel = AtomicBool::new(false);
         let mut pdf = PdfDocument::open(&pdf, Limits::default(), &cancel).expect("PDF");
         let warnings = pdf.read_scene(0).expect("頁面").warnings;
-        let causes: Vec<_> = warnings.iter().map(|warning| warning.cause).collect();
-        assert_eq!(causes, [WarningCause::BlankImage]);
+        let causes: Vec<_> = warnings.iter().map(|warning| &warning.cause).collect();
+        assert_eq!(causes, [&WarningCause::BlankImage]);
     }
 }

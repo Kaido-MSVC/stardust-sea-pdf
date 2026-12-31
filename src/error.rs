@@ -1,11 +1,12 @@
 //! 公開函式的錯誤與進度。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::{fmt, io};
 
 use stardust_sea_pdf_engine::candidate::Failure;
-use stardust_sea_pdf_engine::document::ReadError;
-use stardust_sea_pdf_engine::{self as engine, DecryptError, EditError};
+use stardust_sea_pdf_engine::document::{PdfDocument, ReadError};
+use stardust_sea_pdf_engine::{self as engine, DecryptError, EditError, Limits, Password};
 
 /// 本函式庫的結果型別。
 pub type Result<T> = std::result::Result<T, Error>;
@@ -44,10 +45,12 @@ pub enum Error {
     /// 沒有這個來源。索引由 0 起算。
     NoSuchSource(usize),
     /// 無法讀取來源檔。
+    #[non_exhaustive]
     Input { path: PathBuf, source: io::Error },
     /// 來源檔在開啟後被修改或替換，須重新開啟。一律包在 [`Self::Source`] 內，以指出是哪一個。
     SourceChanged,
     /// 某一個來源的問題。只有一個來源時，除了 [`Self::SourceChanged`] 都直接回報。
+    #[non_exhaustive]
     Source {
         /// 由 0 起算。
         index: usize,
@@ -58,7 +61,12 @@ pub enum Error {
     /// 輸出檔案已存在，沒有覆寫。
     AlreadyExists(PathBuf),
     /// 無法寫入輸出。
-    Write { path: PathBuf, source: io::Error },
+    #[non_exhaustive]
+    Write {
+        /// 輸出的檔案或資料夾。寫到 `Write` 的函式不知道路徑，因此為 `None`。
+        path: Option<PathBuf>,
+        source: io::Error,
+    },
 }
 
 /// 錯誤的位置與說明。
@@ -126,7 +134,7 @@ impl Error {
 
     /// 無法轉為可編輯版面的頁面。
     pub(crate) fn projection(code: engine::Error, page: usize) -> Self {
-        let message = format!("第 {page} 頁相容投影失敗（{code:?}）");
+        let message = format!("第 {page} 頁無法轉換：{}", projection_reason(code));
         Self::classify(code, Problem::new(Some(page), message))
     }
 
@@ -159,11 +167,11 @@ impl Error {
     }
 
     /// 輸出解密檔到 `path` 的結果。
-    pub(crate) fn decrypt(path: &Path, error: DecryptError) -> Self {
+    pub(crate) fn decrypt(path: Option<&Path>, error: DecryptError) -> Self {
         match error {
             DecryptError::NotEncrypted => Self::NotEncrypted,
             DecryptError::Restricted => Self::RestrictionsNeedPassword,
-            DecryptError::Read(error) => error.into(),
+            DecryptError::Read(error) => Self::read(error),
             DecryptError::Write(error) => Self::write(path, error),
             error => Self::write(path, io::Error::other(error)),
         }
@@ -176,32 +184,33 @@ impl Error {
             EditError::NoSuchPage(page) => Self::NoSuchPage(page),
             EditError::IncompletePages => Self::NoPages,
             EditError::Limit(what) => Self::limit(what),
-            EditError::Read(error) => error.into(),
-            EditError::Write(error) => Self::write(Path::new(""), error),
+            EditError::Read(error) => Self::read(error),
+            EditError::Write(error) => Self::write(None, error),
             // 由物件重建的檔案。
             error => Self::Damaged(Problem::new(None, error.to_string())),
         }
     }
 
     /// 依寫入 `path` 的結果分類。
-    pub(crate) fn write(path: &Path, source: io::Error) -> Self {
-        match source.kind() {
-            io::ErrorKind::Interrupted => Self::Cancelled,
-            io::ErrorKind::AlreadyExists => Self::AlreadyExists(path.into()),
-            io::ErrorKind::FileTooLarge => Self::limit(&source.to_string()),
-            io::ErrorKind::InvalidData => {
+    pub(crate) fn write(path: Option<&Path>, source: io::Error) -> Self {
+        match (source.kind(), path) {
+            (io::ErrorKind::Interrupted, _) => Self::Cancelled,
+            (io::ErrorKind::AlreadyExists, Some(path)) => Self::AlreadyExists(path.into()),
+            (io::ErrorKind::FileTooLarge, _) => Self::limit(&source.to_string()),
+            (io::ErrorKind::InvalidData, _) => {
                 Self::Unsupported(Problem::new(None, format!("無法表示為輸出格式：{source}")))
             }
             _ => Self::Write {
-                path: path.into(),
+                path: path.map(Into::into),
                 source,
             },
         }
     }
 }
 
-impl From<ReadError> for Error {
-    fn from(error: ReadError) -> Self {
+impl Error {
+    /// 引擎讀取檔案的錯誤。
+    pub(crate) fn read(error: ReadError) -> Self {
         let page = error.page_index.map(|index| index.saturating_add(1));
         let mut problem = Problem::new(page, error.to_string());
         problem.feature = error.feature;
@@ -222,7 +231,7 @@ impl fmt::Display for Error {
             Self::NoSuchPage(page) => write!(f, "沒有第 {page} 頁"),
             Self::NoPages => f.write_str("沒有要輸出的頁面"),
             Self::NoSuchSource(index) => write!(f, "沒有第 {} 個檔案", index.saturating_add(1)),
-            Self::Input { source, .. } => write!(f, "無法讀取 PDF（{:?}）", source.kind()),
+            Self::Input { source, .. } => write!(f, "無法讀取 PDF（{}）", reason(source)),
             Self::SourceChanged => f.write_str("檔案在開啟後已被修改或替換，請重新開啟"),
             Self::Source { index, name, error } => {
                 let index = index.saturating_add(1);
@@ -237,7 +246,7 @@ impl fmt::Display for Error {
             Self::Write { source, .. } => match source.kind() {
                 io::ErrorKind::NotFound => f.write_str("輸出資料夾不存在"),
                 io::ErrorKind::InvalidInput => source.fmt(f),
-                kind => write!(f, "無法寫入（{kind}）"),
+                _ => write!(f, "無法寫入（{}）", reason(source)),
             },
         }
     }
@@ -251,6 +260,50 @@ impl std::error::Error for Error {
             _ => None,
         }
     }
+}
+
+/// 開啟 `input`，採用預設的資源上限。
+pub(crate) fn open<'a>(
+    input: &'a [u8],
+    password: Option<&Password>,
+    cancel: &'a AtomicBool,
+) -> Result<PdfDocument<'a>> {
+    PdfDocument::open_with_password(input, Limits::default(), cancel, password).map_err(Error::read)
+}
+
+/// 頁面無法轉換的說明。
+fn projection_reason(code: engine::Error) -> &'static str {
+    match code {
+        engine::Error::Limit => "超過資源上限",
+        engine::Error::Allocation(_) => "記憶體不足",
+        engine::Error::Unsupported | engine::Error::Render => "使用未支援的功能",
+        engine::Error::InvalidGeometry => "座標無效",
+        engine::Error::Cancelled => "已取消",
+        _ => "內容無效",
+    }
+}
+
+/// 讀寫失敗的說明。
+fn reason(error: &io::Error) -> String {
+    let reason = match error.kind() {
+        io::ErrorKind::NotFound => "檔案或資料夾不存在",
+        io::ErrorKind::PermissionDenied => "沒有存取權限，或檔案正由其他程式使用",
+        io::ErrorKind::ResourceBusy => "檔案正由其他程式使用",
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => "磁碟空間不足",
+        io::ErrorKind::ReadOnlyFilesystem => "磁碟是唯讀的",
+        io::ErrorKind::InvalidInput => "不是一般檔案，或路徑無效",
+        io::ErrorKind::IsADirectory => "路徑是資料夾",
+        io::ErrorKind::NotADirectory => "路徑中有不是資料夾的項目",
+        io::ErrorKind::Unsupported => "系統不支援這項操作",
+        io::ErrorKind::OutOfMemory => "記憶體不足",
+        io::ErrorKind::WriteZero | io::ErrorKind::UnexpectedEof => "資料不完整",
+        _ => {
+            return error
+                .raw_os_error()
+                .map_or_else(|| "原因不明".into(), |code| format!("系統錯誤代碼 {code}"));
+        }
+    };
+    reason.into()
 }
 
 /// 已完成的頁數。輸出 PDF 時為物件數，分割時為份數。
@@ -311,7 +364,7 @@ mod tests {
     #[test]
     fn io_errors_are_classified() {
         let path = Path::new("x");
-        let error = |kind| Error::write(path, io::Error::new(kind, "原因"));
+        let error = |kind| Error::write(Some(path), io::Error::new(kind, "原因"));
         assert!(matches!(
             error(io::ErrorKind::Interrupted),
             Error::Cancelled

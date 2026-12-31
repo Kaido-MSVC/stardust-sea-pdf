@@ -36,7 +36,7 @@ fn show(annots: &str, acro: &str, page: &str, objects: &[Vec<u8>]) -> (Vec<[u8; 
 fn summary(warnings: &[Warning]) -> Vec<(WarningCause, AnnotationKind, usize)> {
     warnings
         .iter()
-        .map(|warning| (warning.cause, warning.kind, warning.count))
+        .map(|warning| (warning.cause.clone(), warning.kind, warning.count))
         .collect()
 }
 
@@ -293,24 +293,27 @@ fn broken_appearances_are_reported() {
     let broken = WarningCause::BrokenAppearance;
     let causes: Vec<_> = warnings
         .iter()
-        .map(|w| (w.cause, w.feature.as_deref(), w.count))
+        .map(|w| (w.cause.clone(), w.feature.as_deref(), w.count))
         .collect();
     assert_eq!(
         causes,
         [
             (WarningCause::SkippedContent, Some("運算子 Do"), 1),
             (WarningCause::SkippedContent, Some("不認得的運算子"), 1),
-            (broken, Some("串流濾鏡 JPXDecode"), 1),
+            (broken.clone(), Some("串流濾鏡 JPXDecode"), 1),
         ]
     );
     // Parent 循環。
     let cyclic = "<< /Subtype /Widget /Parent 8 0 R /Rect [0 0 8 8] >>";
     let (_, warnings) = show(cyclic, "", "", &[b"<< /Parent 8 0 R >>".to_vec()]);
-    assert_eq!(summary(&warnings), [(broken, AnnotationKind::Field, 1)]);
+    assert_eq!(
+        summary(&warnings),
+        [(broken.clone(), AnnotationKind::Field, 1)]
+    );
     // Annots 本身不是陣列，或項目不是字典。
     let bytes = page_with("", 16., "", ["", "/Annots 5"], &[]);
     let kinds = |bytes: &[u8]| summary(&scene(bytes).expect("Scene").warnings);
-    assert_eq!(kinds(&bytes), [(broken, AnnotationKind::Other, 1)]);
+    assert_eq!(kinds(&bytes), [(broken.clone(), AnnotationKind::Other, 1)]);
     let bytes = file("7 null 99 0 R", "", "", &[]);
     assert_eq!(kinds(&bytes), [(broken, AnnotationKind::Other, 1)]);
 }

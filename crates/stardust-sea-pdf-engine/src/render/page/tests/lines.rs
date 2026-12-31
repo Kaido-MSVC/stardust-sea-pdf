@@ -79,7 +79,7 @@ fn thickness_matches_the_pdf_at_every_resolution() {
     let lines = lines();
     assert!(lines.len() <= COLUMNS * COLUMNS);
     let bytes = document(&content(&lines), SIDE, &[]);
-    for dpi in Dpi::ALL {
+    for dpi in Dpi::ALL.iter().copied() {
         let cancel = AtomicBool::new(false);
         let mut doc = PdfDocument::open(&bytes, Parsing::default(), &cancel).expect("PDF");
         let page = Page::read(&mut doc, 0, dpi).expect("頁面");

@@ -85,6 +85,7 @@ pub struct DateTime {
 
 impl Date {
     /// 解析 PDF 的 `D:20261230120000+08'00'`，或 XMP 的 `2026-12-30T12:00:00+08:00`。
+    #[doc(hidden)]
     #[must_use]
     pub fn new(raw: String) -> Self {
         let text = raw.trim();

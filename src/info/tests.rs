@@ -182,11 +182,17 @@ fn bookmarks_keep_their_structure_and_targets() {
     let first = &found.bookmarks[0];
     let place = page_of(first.target.as_ref());
     assert_eq!((place.page, place.x, place.y), (1, Some(10.), Some(10.)));
-    assert_eq!(place.view, View::Xyz { zoom: Some(1.5) });
+    assert!(matches!(
+        place.view,
+        View::Xyz {
+            zoom: Some(1.5),
+            ..
+        }
+    ));
     // 旋轉 90 度時，頁面的左右成為顯示的上下。
     let named = page_of(first.children[0].target.as_ref());
     assert_eq!((named.page, named.x, named.y), (2, None, Some(20.)));
-    assert_eq!(named.view, View::Xyz { zoom: None });
+    assert!(matches!(named.view, View::Xyz { zoom: None, .. }));
     let old = page_of(found.bookmarks[1].target.as_ref());
     assert_eq!((old.page, old.x, old.y), (2, Some(60.), None));
     assert_eq!(old.view, View::FitH);

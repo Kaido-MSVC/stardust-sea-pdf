@@ -26,7 +26,7 @@ pub enum Dpi {
 
 impl Dpi {
     /// 所有可選的解析度，由低至高。
-    pub const ALL: [Self; 3] = [Self::D144, Self::D200, Self::D300];
+    pub const ALL: &[Self] = &[Self::D144, Self::D200, Self::D300];
 
     /// 每英寸像素數。
     #[must_use]

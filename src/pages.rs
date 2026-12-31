@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 pub use stardust_sea_pdf_engine::FontSubstitution;
 use stardust_sea_pdf_engine::candidate::{Dpi, Failure, Image, Page};
 use stardust_sea_pdf_engine::document::PdfDocument;
-use stardust_sea_pdf_engine::{self as engine, InstalledFonts, Limits, Password};
+use stardust_sea_pdf_engine::{self as engine, InstalledFonts, Password};
 
 pub use crate::jpg::Quality;
 
 use crate::PageWarning;
-use crate::error::{Error, Progress, Result};
+use crate::error::{Error, Progress, Result, open};
 use crate::jpg;
 use crate::output;
 use crate::png::Encoder;
@@ -75,6 +75,9 @@ pub struct Options {
     pub installed_fonts: Option<Arc<InstalledFonts>>,
     /// 開啟加密檔案的密碼，擁有者或使用者密碼皆可。沒有加密的檔案不使用。
     pub password: Option<Password>,
+    /// 保留給日後的欄位，請勿使用。
+    #[doc(hidden)]
+    pub __more: (),
 }
 
 /// 將每頁寫成 `page-0001.png` 等檔案。
@@ -95,7 +98,7 @@ pub fn render(
         let target = folder.join(format!("page-{number:04}.png"));
         match save_png(image, &target, cancel) {
             Ok(()) => Ok(target),
-            Err(error) => Err(Error::write(&target, error)),
+            Err(error) => Err(Error::write(Some(&target), error)),
         }
     };
     each(bytes, folder, options, cancel, on_page, (Page::read, save))
@@ -149,7 +152,7 @@ pub fn export(
         });
         match saved {
             Ok(()) => Ok(target),
-            Err(error) => Err(Error::write(&target, error)),
+            Err(error) => Err(Error::write(Some(&target), error)),
         }
     };
     let read = Page::read_to_fit;
@@ -178,14 +181,9 @@ fn each(
 ) -> Result<Vec<PageReport>> {
     if !folder.is_dir() {
         let missing = io::ErrorKind::NotFound.into();
-        return Err(Error::write(folder, missing));
+        return Err(Error::write(Some(folder), missing));
     }
-    let mut pdf = PdfDocument::open_with_password(
-        bytes,
-        Limits::default(),
-        cancel,
-        options.password.as_ref(),
-    )?;
+    let mut pdf = open(bytes, options.password.as_ref(), cancel)?;
     if let Some(fonts) = &options.installed_fonts {
         pdf.use_installed_fonts(Arc::clone(fonts));
     }
@@ -221,7 +219,10 @@ fn each(
         let image = page.and_then(|page| page.render(cancel));
         let render_time = start.elapsed();
         if let Ok(image) = &image {
-            let known: Vec<_> = warnings.iter().map(|warning| warning.cause).collect();
+            let known: Vec<_> = warnings
+                .iter()
+                .map(|warning| warning.cause.clone())
+                .collect();
             let found = image.warnings().into_iter();
             warnings.extend(found.filter(|warning| !known.contains(&warning.cause)));
         }

@@ -23,14 +23,13 @@
 //! ```
 
 use std::io::Write;
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+use stardust_sea_pdf_engine::Password;
 use stardust_sea_pdf_engine::document::PdfDocument;
-use stardust_sea_pdf_engine::{Limits, Password};
 
 use crate::PageWarning;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, open};
 use crate::info::{Attachment, Info, PageLinks};
 use crate::text::{self, PageText};
 
@@ -57,7 +56,7 @@ impl<'a> Reader<'a> {
         password: Option<&Password>,
         cancel: &'a AtomicBool,
     ) -> Result<Self> {
-        let pdf = PdfDocument::open_with_password(input, Limits::default(), cancel, password)?;
+        let pdf = open(input, password, cancel)?;
         Ok(Self { pdf, cancel })
     }
 
@@ -95,7 +94,7 @@ impl<'a> Reader<'a> {
             return Err(Error::CopyingProhibited);
         }
         let index = self.index(page)?;
-        let scene = self.pdf.read_text_scene(index)?;
+        let scene = self.pdf.read_text_scene(index).map_err(Error::read)?;
         text::project(&scene, page, options).map_err(|code| Error::projection(code, page))
     }
 
@@ -108,7 +107,7 @@ impl<'a> Reader<'a> {
     ///
     /// 已取消。
     pub fn info(&mut self) -> Result<Info> {
-        Ok(Info::new(self.pdf.info()?))
+        self.pdf.info().map(Info::new).map_err(Error::read)
     }
 
     /// 讀取一頁的所有連結，包含文件內的目的地。`page` 由 1 起算。
@@ -120,7 +119,7 @@ impl<'a> Reader<'a> {
     /// 沒有這一頁，或已取消。
     pub fn links(&mut self, page: usize) -> Result<PageLinks> {
         let index = self.index(page)?;
-        Ok(self.pdf.links(index)?)
+        self.pdf.links(index).map_err(Error::read)
     }
 
     /// 將附件的內容讀到記憶體，最多 `limit` 個位元組，且不超過 [`Self::MAX_ATTACHMENT_BYTES`]。
@@ -136,14 +135,15 @@ impl<'a> Reader<'a> {
             return Err(Error::CopyingProhibited);
         }
         let limit = limit.min(Self::MAX_ATTACHMENT_BYTES);
-        Ok(self.pdf.read_attachment(attachment, limit)?)
+        let content = self.pdf.read_attachment(attachment, limit);
+        content.map_err(Error::read)
     }
 
     /// 將附件的內容寫入 `out`，說明同 [`Self::read_attachment`]。內容完整時才開始寫入。
     ///
     /// # Errors
     ///
-    /// 與 [`Self::read_attachment`] 相同，或寫入失敗。寫入失敗時，[`Error::Write`] 的路徑是空的。
+    /// 與 [`Self::read_attachment`] 相同，或寫入失敗。寫入失敗時，[`Error::Write`] 沒有路徑。
     pub fn write_attachment(
         &mut self,
         attachment: &Attachment,
@@ -152,7 +152,7 @@ impl<'a> Reader<'a> {
     ) -> Result<()> {
         let bytes = self.read_attachment(attachment, limit)?;
         let written = out.write_all(&bytes);
-        written.map_err(|error| Error::write(Path::new(""), error))
+        written.map_err(|error| Error::write(None, error))
     }
 
     pub(crate) fn cancel(&self) -> &'a AtomicBool {
@@ -161,7 +161,8 @@ impl<'a> Reader<'a> {
 
     /// 無法讀取的頁面所附的警告。
     pub(crate) fn blank_warnings(&self, page: usize) -> Result<Vec<PageWarning>> {
-        Ok(self.pdf.blank_scene(self.index(page)?)?.warnings)
+        let blank = self.pdf.blank_scene(self.index(page)?);
+        blank.map(|scene| scene.warnings).map_err(Error::read)
     }
 
     fn index(&self, page: usize) -> Result<usize> {

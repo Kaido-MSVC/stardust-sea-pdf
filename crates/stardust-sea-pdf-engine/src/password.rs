@@ -57,6 +57,7 @@ impl fmt::Debug for Password {
 
 /// 密碼超過 [`Password::MAX_BYTES`]。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PasswordTooLong;
 
 impl fmt::Display for PasswordTooLong {

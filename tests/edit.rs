@@ -233,6 +233,18 @@ fn number(pages: &[usize]) -> Vec<PageItem> {
     pages.iter().map(|&page| PageItem::new(0, page)).collect()
 }
 
+/// 列出的警告都有出現。
+macro_rules! assert_warned {
+    ($warnings:expr, $($expected:pat),+ $(,)?) => {$(
+        assert!(
+            $warnings.iter().any(|warning| matches!(warning, $expected)),
+            "{}：{:?}",
+            stringify!($expected),
+            $warnings
+        );
+    )+};
+}
+
 /// 輸出的檔案與警告。
 fn edit(inputs: &[&[u8]], pages: &[PageItem]) -> (Vec<u8>, Vec<WarningCause>) {
     let cancel = AtomicBool::new(false);
@@ -357,16 +369,15 @@ fn removing_a_page_removes_everything_that_points_to_it() {
     let cancel = AtomicBool::new(false);
     let all = number(&[1, 2, 3]);
     let (output, warnings) = edit(&[&pdf], &without_pages(all.clone(), 0, &[3]));
-    for expected in [
-        WarningCause::BookmarksRemoved { count: 1 },
-        WarningCause::LinksRemoved { count: 1 },
-        WarningCause::DestinationsRemoved { count: 1 },
-        WarningCause::ActionsRemoved { count: 1 },
+    assert_warned!(
+        warnings,
+        WarningCause::BookmarksRemoved { count: 1, .. },
+        WarningCause::LinksRemoved { count: 1, .. },
+        WarningCause::DestinationsRemoved { count: 1, .. },
+        WarningCause::ActionsRemoved { count: 1, .. },
         WarningCause::StructureRemoved,
         WarningCause::ScriptsRemoved,
-    ] {
-        assert!(warnings.contains(&expected), "{expected:?}：{warnings:?}");
-    }
+    );
     assert_eq!(count(&output, "OnlyOnThird"), 0, "沒有用到的內容");
     assert_eq!(
         count(&output, "/Type /Page\n") + count(&output, "/Type /Page "),
@@ -386,10 +397,7 @@ fn removing_a_page_removes_everything_that_points_to_it() {
     let info = reader.info().expect("資訊");
     assert_eq!(outline(&info.bookmarks), "Parent:-[Child:1[]] Third:2[]");
     assert_eq!(info.page_labels, ["ii", "A-1"]);
-    assert!(
-        warnings.contains(&WarningCause::FieldsRemoved { count: 1 }),
-        "{warnings:?}"
-    );
+    assert_warned!(warnings, WarningCause::FieldsRemoved { count: 1, .. });
 }
 
 #[test]
@@ -402,14 +410,13 @@ fn merging_separates_fields_and_destinations_with_the_same_name() {
     let (output, warnings) = edit(&[&first, &second], &items);
     let expected = [render(&first), render(&second)].concat();
     assert!(render(&output) == expected, "像素");
-    for expected in [
-        WarningCause::FieldsRenamed { count: 2 },
-        WarningCause::DestinationsRenamed { count: 2 },
-        WarningCause::AttachmentsRenamed { count: 1 },
+    assert_warned!(
+        warnings,
+        WarningCause::FieldsRenamed { count: 2, .. },
+        WarningCause::DestinationsRenamed { count: 2, .. },
+        WarningCause::AttachmentsRenamed { count: 1, .. },
         WarningCause::MetadataRemoved,
-    ] {
-        assert!(warnings.contains(&expected), "{expected:?}：{warnings:?}");
-    }
+    );
     assert!(
         !warnings.contains(&WarningCause::LanguageRemoved),
         "語言相同"
@@ -459,10 +466,7 @@ fn repeated_pages_have_their_own_annotations() {
     let pages = render(&output);
     assert!(pages[0] == expected[0] && pages[2] == expected[0], "像素");
     assert!(pages[1] == expected[1] && pages[3] == expected[1], "像素");
-    assert!(
-        warnings.contains(&WarningCause::FieldsRenamed { count: 2 }),
-        "{warnings:?}"
-    );
+    assert_warned!(warnings, WarningCause::FieldsRenamed { count: 2, .. });
     for (text, times) in [
         ("/T (name)", 1),
         ("/T (name-2)", 1),

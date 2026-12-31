@@ -403,6 +403,7 @@ fn invisible_text_is_marked_and_can_be_left_out() {
     let pdf = pdf("/MediaBox [0 0 600 800]", content);
     let options = Options {
         invisible: Invisible::Exclude,
+        ..Options::default()
     };
     assert_eq!(page_text(&pdf, &options).text(), "seen");
 
@@ -462,7 +463,7 @@ fn permissions_and_page_numbers_are_checked() {
     assert!(!reader.allows_copying());
     let refused = reader.page_text(1, &options);
     assert!(matches!(refused, Err(Error::CopyingProhibited)));
-    let refused = output::write_text(&mut reader, &options, Vec::new());
+    let refused = output::write_text(&mut reader, &options, Vec::new(), |_| {});
     assert!(matches!(refused, Err(Error::CopyingProhibited)));
 
     let password = crate::Password::new("owner").expect("密碼");
@@ -487,19 +488,20 @@ fn text_files_are_utf8_and_never_overwritten() {
     let cancel = AtomicBool::new(false);
     let options = Options::default();
     let mut reader = Reader::open(&pdf, None, &cancel).expect("PDF");
-    let (bytes, warnings) = output::write_text(&mut reader, &options, Vec::new()).expect("純文字");
+    let (bytes, warnings) =
+        output::write_text(&mut reader, &options, Vec::new(), |_| {}).expect("純文字");
     assert_eq!(bytes, "中文\n".as_bytes());
     let warnings: Vec<_> = warnings.iter().map(ToString::to_string).collect();
     assert_eq!(warnings, ["1 個字元沒有對應的文字，未納入"]);
 
     let name = format!("stardust-sea-text-{}.txt", std::process::id());
     let target = std::env::temp_dir().join(name);
-    output::commit_text(&target, &mut reader, &options).expect("寫出");
-    let again = output::commit_text(&target, &mut reader, &options);
+    output::commit_text(&target, &mut reader, &options, |_| {}).expect("寫出");
+    let again = output::commit_text(&target, &mut reader, &options, |_| {});
     let written = std::fs::read(&target);
     std::fs::remove_file(&target).expect("清理");
     assert!(matches!(again, Err(Error::AlreadyExists(path)) if path == target));
     assert_eq!(written.expect("內容"), bytes);
-    let wrong = output::commit_text(&target.with_extension("md"), &mut reader, &options);
+    let wrong = output::commit_text(&target.with_extension("md"), &mut reader, &options, |_| {});
     assert!(matches!(wrong, Err(Error::Write { .. })));
 }

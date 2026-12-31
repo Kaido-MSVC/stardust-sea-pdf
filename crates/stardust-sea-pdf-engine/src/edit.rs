@@ -88,30 +88,38 @@ impl std::error::Error for EditError {
 }
 
 /// 輸出檔與來源的差別，需要告知使用者。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EditWarning {
     /// 來源設有限制，輸出檔沒有。
     RestrictionsRemoved,
     /// 來源的頁面清單指到不存在的物件，可能缺頁。
+    #[non_exhaustive]
     MissingPages { count: usize },
     /// 數位簽章失效，簽章值已移除，外觀保留。
     SignaturesRemoved,
     /// 書籤的目標不在輸出中，或無法解讀。
+    #[non_exhaustive]
     BookmarksRemoved { count: usize },
     /// 連結或按鈕的目標不在輸出中。
+    #[non_exhaustive]
     LinksRemoved { count: usize },
     /// 具名目的地的頁面不在輸出中，或無法解讀。
+    #[non_exhaustive]
     DestinationsRemoved { count: usize },
     /// 具名目的地與其他來源同名，已改名。
+    #[non_exhaustive]
     DestinationsRenamed { count: usize },
     /// 表單欄位不在輸出的頁面上。
+    #[non_exhaustive]
     FieldsRemoved { count: usize },
     /// 表單欄位與其他來源或重複的頁面同名，已改名。
+    #[non_exhaustive]
     FieldsRenamed { count: usize },
     /// 自動執行的 JavaScript 與動作，包含欄位的自動計算與格式。
     ScriptsRemoved,
     /// 註解與書籤上執行程式碼、送出或重設表單等動作。
+    #[non_exhaustive]
     ActionsRemoved { count: usize },
     /// XFA 表單，一般的表單欄位保留。
     XfaRemoved,
@@ -120,8 +128,10 @@ pub enum EditWarning {
     /// 圖層的其他設定組，或無法解讀的圖層設定。
     LayerSettingsRemoved,
     /// 附件與其他來源同名，識別名稱已更改，檔名不變。
+    #[non_exhaustive]
     AttachmentsRenamed { count: usize },
     /// 附件清單有無法解讀的部分。
+    #[non_exhaustive]
     AttachmentsRemoved { count: usize },
     /// 標題、作者等資訊採用第一個來源，這個來源的沒有保留。
     MetadataRemoved,

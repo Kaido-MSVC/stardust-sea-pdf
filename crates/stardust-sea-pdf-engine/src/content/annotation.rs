@@ -139,7 +139,7 @@ impl fmt::Display for AnnotationKind {
 }
 
 /// 內容沒有如實畫出，或輸出與要求不同的原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum WarningCause {
     /// 有可見內容，但檔案沒有提供對應的外觀，也無法由欄位值產生。
@@ -151,6 +151,7 @@ pub enum WarningCause {
     /// 檔案的交叉引用損壞，索引由物件重建。屬於整份文件，與註解無關。
     Rebuilt,
     /// 頁面長邊超過上限，改用較低的解析度輸出。屬於整頁，沒有註解類型與數量。
+    #[non_exhaustive]
     ReducedDpi { requested: u16, actual: u16 },
     /// 檔案的權限設定禁止複製內容。屬於整份文件，沒有註解類型與數量。
     CopyingProhibited,
@@ -185,7 +186,7 @@ pub enum WarningCause {
 impl WarningCause {
     /// 與註解或表單欄位有關。
     #[must_use]
-    pub fn is_annotation(self) -> bool {
+    pub fn is_annotation(&self) -> bool {
         matches!(
             self,
             Self::MissingAppearance | Self::StaleAppearance | Self::BrokenAppearance
@@ -194,7 +195,7 @@ impl WarningCause {
 
     /// 屬於整份文件，不是特定頁面。
     #[must_use]
-    pub fn is_document_wide(self) -> bool {
+    pub fn is_document_wide(&self) -> bool {
         matches!(
             self,
             Self::Rebuilt

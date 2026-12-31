@@ -45,10 +45,7 @@ impl Info {
             let is_whole;
             (xmp, is_whole) = xmp::read(&bytes);
             if !is_whole {
-                warnings.push(Warning::new(
-                    WarningPart::Xmp,
-                    WarningCause::Skipped { count: 1 },
-                ));
+                warnings.push(Warning::skipped(WarningPart::Xmp, 1));
             }
         }
         // PDF 2.0 之前，多數軟體修改標題時只更新文件資訊字典。
