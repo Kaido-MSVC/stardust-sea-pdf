@@ -23,13 +23,15 @@
 //! println!("{}", info.title.as_deref().unwrap_or("沒有標題"));
 //! for bookmark in &info.bookmarks {
 //!     if let Some(Target::Page(place)) = &bookmark.target {
-//!         println!("{:?} 在第 {} 頁", bookmark.title, place.page);
+//!         let title = bookmark.title.as_deref().unwrap_or("沒有標題");
+//!         println!("{title:?} 在第 {} 頁", place.page);
 //!     }
 //! }
 //! for file in &info.attachments {
 //!     // 名稱只供顯示，不可直接當作路徑。
 //!     let content = reader.read_attachment(file, 10 << 20)?;
-//!     println!("{:?}：{} 位元組", file.name, content.len());
+//!     let name = file.name.as_deref().unwrap_or("沒有名稱");
+//!     println!("{name:?}：{} 位元組", content.len());
 //! }
 //! # Ok(())
 //! # }

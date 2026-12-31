@@ -213,13 +213,15 @@ let info = reader.info()?;
 println!("{:?}", info.title);
 for bookmark in &info.bookmarks {
     if let Some(Target::Page(place)) = &bookmark.target {
-        println!("{} → 第 {} 頁 {:?}", bookmark.title, place.page, place.y);
+        let title = bookmark.title.as_deref().unwrap_or("沒有標題");
+        println!("{title} → 第 {} 頁 {:?}", place.page, place.y);
     }
 }
 for file in &info.attachments {
     // 最多 10 MiB。檔名不可直接當作路徑。
     let bytes = reader.read_attachment(file, 10 << 20)?;
-    println!("{:?} {}", file.name, bytes.len());
+    let name = file.name.as_deref().unwrap_or("沒有名稱");
+    println!("{name:?} {}", bytes.len());
 }
 let links = reader.links(1)?.links;
 println!("{}", links.len());
@@ -353,13 +355,14 @@ let mut sources = Sources::open(files, &cancel)?;
 let pages = sources.all_pages();
 let warnings = output::commit_pages(Path::new("merged.pdf"), &mut sources, &pages, |_progress| {})?;
 for warning in warnings {
-    eprintln!("{}：{warning}", sources.name(warning.source).display());
+    let name = sources.name(warning.source).unwrap_or("".as_ref());
+    eprintln!("{}：{warning}", name.display());
 }
 
 // 刪除第 2 頁，並將第 3 頁起順時針旋轉 90 度。
 let mut sources = Sources::open(vec![Source::from_path("a.pdf")], &cancel)?;
 let mut pages = edit::without_pages(sources.pages(0), 0, &[2]);
-let turned = edit::parse_pages("3-", sources.page_count(0))?;
+let turned = edit::parse_pages("3-", sources.page_count(0).unwrap_or(0))?;
 edit::rotate_pages(&mut pages, 0, &turned, Rotation::R90);
 output::commit_pages(Path::new("edited.pdf"), &mut sources, &pages, |_| {})?;
 

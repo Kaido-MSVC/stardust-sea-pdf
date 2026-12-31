@@ -29,7 +29,8 @@
 //! let mut pages = sources.all_pages();
 //! pages.push(PageItem::new(0, 1).rotated(Rotation::R90));
 //! for warning in output::commit_pages(&target, &mut sources, &pages, |_| {})? {
-//!     eprintln!("{}：{warning}", sources.name(warning.source).display());
+//!     let name = sources.name(warning.source).unwrap_or("".as_ref());
+//!     eprintln!("{}：{warning}", name.display());
 //! }
 //! # assert!(target.is_file());
 //! # std::fs::remove_dir_all(&folder)?;
@@ -308,23 +309,22 @@ impl<'a> Sources<'a> {
         self.items.len()
     }
 
-    /// 來源的名稱或路徑。沒有這個來源時是空的。
+    /// 來源的名稱或路徑。沒有這個來源時為 `None`。
     #[must_use]
-    pub fn name(&self, source: usize) -> &Path {
-        let item = self.items.get(source);
-        item.map_or(Path::new(""), |item| &item.name)
+    pub fn name(&self, source: usize) -> Option<&Path> {
+        self.items.get(source).map(|item| &*item.name)
     }
 
-    /// 來源的頁數。沒有這個來源時為 0。
+    /// 來源的頁數。沒有這個來源時為 `None`。
     #[must_use]
-    pub fn page_count(&self, source: usize) -> usize {
-        self.profiles.get(source).map_or(0, Profile::page_count)
+    pub fn page_count(&self, source: usize) -> Option<usize> {
+        self.profiles.get(source).map(Profile::page_count)
     }
 
-    /// 一個來源的所有頁面。
+    /// 一個來源的所有頁面。沒有這個來源時沒有頁面，輸出時會回報 [`Error::NoPages`]。
     #[must_use]
     pub fn pages(&self, source: usize) -> Vec<PageItem> {
-        let pages = 1..=self.page_count(source);
+        let pages = 1..=self.page_count(source).unwrap_or(0);
         pages.map(|page| PageItem::new(source, page)).collect()
     }
 
@@ -386,7 +386,7 @@ impl<'a> Sources<'a> {
         }
         Error::Source {
             index,
-            name: self.name(index).into(),
+            name: self.name(index).unwrap_or("".as_ref()).into(),
             error: Box::new(error),
         }
     }
@@ -404,7 +404,7 @@ impl<'a> Sources<'a> {
         for (position, item) in pages.iter().enumerate() {
             let place = places.get_mut(item.source);
             let place = place.ok_or(Error::NoSuchSource(item.source))?;
-            if item.page == 0 || item.page > self.page_count(item.source) {
+            if item.page == 0 || Some(item.page) > self.page_count(item.source) {
                 return Err(self.blame(item.source, Error::NoSuchPage(item.page)));
             }
             let at = *place.get_or_insert_with(|| {

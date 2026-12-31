@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use super::annotation::{AnnotationKind, Mark, WarningCause, recoverable};
+use super::annotation::{Mark, WarningCause, recoverable};
 use super::pattern::{Pattern, Tally};
 use super::{Frame, Interpreter, Marked, Matrix};
 use crate::font::Font;
@@ -86,7 +86,7 @@ impl Interpreter<'_, '_> {
         if self.muted > 0 {
             return Ok(());
         }
-        self.warn(cause, AnnotationKind::Other, feature)
+        self.warn(cause, None, feature)
     }
 
     /// 錯誤可略過時記錄並繼續，否則往外傳。

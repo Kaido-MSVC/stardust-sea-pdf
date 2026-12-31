@@ -76,8 +76,8 @@ pub struct Fields {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Bookmark {
-    /// 標題。
-    pub title: String,
+    /// 標題。檔案沒有提供或無法讀取時為 `None`。
+    pub title: Option<String>,
     /// 預設展開下層。沒有下層時為 `false`。
     pub is_open: bool,
     /// 沒有設定目的地時為 `None`。
@@ -101,7 +101,7 @@ pub enum Target {
 }
 
 /// 文件內的位置。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Destination {
     /// 由 1 起算的頁碼。
@@ -115,7 +115,7 @@ pub struct Destination {
 }
 
 /// 目的地的縮放方式，名稱與 PDF 規格相同。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum View {
     /// 指定倍率，1 為實際大小。沒有指定時為 `None`，表示維持目前的倍率。
@@ -141,7 +141,7 @@ pub enum View {
 }
 
 /// 沒有執行的動作種類，名稱與 PDF 規格相同。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ActionKind {
     /// 開啟另一份 PDF。
@@ -229,10 +229,10 @@ pub struct PageLinks {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Attachment {
-    /// 檔案提供的名稱，原樣回傳。
+    /// 檔案提供的名稱，原樣回傳。沒有名稱時為 `None`。
     ///
     /// **不可直接當作路徑。** 可能含有 `..`、磁碟代號、路徑分隔符號或控制字元。
-    pub name: String,
+    pub name: Option<String>,
     /// 說明文字。
     pub description: Option<String>,
     /// 檔案宣告的內容種類，例如 `text/plain`。
@@ -279,7 +279,7 @@ pub enum InfoPart {
 }
 
 /// 沒有完整列出的原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum InfoCause {
     /// 損壞、循環參照或使用未支援的功能，該處已略過。
@@ -326,9 +326,9 @@ impl fmt::Display for InfoWarning {
 /// 記下略過或截斷的部分，相同的合併計算。
 fn note_info(warnings: &mut Vec<InfoWarning>, part: InfoPart, cause: InfoCause) {
     for warning in warnings.iter_mut().filter(|warning| warning.part == part) {
-        match (&mut warning.cause, cause) {
+        match (&mut warning.cause, &cause) {
             (InfoCause::Skipped { count }, InfoCause::Skipped { count: more }) => {
-                *count = count.saturating_add(more);
+                *count = count.saturating_add(*more);
                 return;
             }
             (InfoCause::Truncated, InfoCause::Truncated) => return,
@@ -623,7 +623,7 @@ impl<'r, 'a> Walker<'r, 'a> {
                 None => Vec::new(),
             };
             output.push(Bookmark {
-                title: title.unwrap_or_default(),
+                title,
                 is_open: count.is_some_and(|count| count > 0) && !children.is_empty(),
                 target: target.unwrap_or(Some(Target::Missing)),
                 children,
@@ -1003,11 +1003,10 @@ impl<'r, 'a> Walker<'r, 'a> {
             }
         }
         let mut found = Attachment {
-            name: match (file_name, key) {
-                (Some(name), _) => name,
-                (None, Some(key)) => string::text(key, MAX_NAME).0,
-                (None, None) => String::new(),
-            },
+            name: file_name.or_else(|| {
+                let name = string::text(key?, MAX_NAME).0;
+                Some(name).filter(|name| !name.is_empty())
+            }),
             description: self.string(dict, b"Desc", PART, MAX_TEXT)?,
             media_type: None,
             size: None,

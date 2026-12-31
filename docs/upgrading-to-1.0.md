@@ -30,9 +30,13 @@
 | `write_docx`、`write_odt`、`write_markdown` 的錯誤 | `io::Error` | `Error` |
 | `write_text`、`commit_text` | | 最後多一個 `on_progress`，不需要時傳入 `\|_\| {}` |
 | `Error::Write` 的 `path` | `PathBuf`，`write_*` 失敗時是空的 | `Option<PathBuf>`，`write_*` 失敗時為 `None` |
+| `PageWarning::kind` | `AnnotationKind`，與註解無關時是 `Other` | `Option<AnnotationKind>`，與註解無關時為 `None` |
+| `PageWarning::count` | `usize`，沒有數量時是 1 | `Option<usize>`，沒有數量時為 `None` |
+| `info::Bookmark::title`、`info::Attachment::name` | `String`，沒有時是空的 | `Option<String>` |
+| `edit::Sources::name`、`page_count` | 沒有這個來源時是空的路徑與 0 | `Option<&Path>`、`Option<usize>` |
 | `Dpi::ALL` | `[Dpi; 3]` | `&'static [Dpi]` |
 | `PageWarningCause::is_annotation`、`is_document_wide` | 傳入值 | 傳入參考 |
-| `PageItem`、`edit::Warning`、`edit::WarningCause`、`info::Warning`、`PageWarningCause` | 有 `Copy` | 沒有，需要時使用 `clone` |
+| `PageItem`、`edit::Warning`、`edit::WarningCause`、`info::Warning`、`info::WarningCause`、`info::Destination`、`info::View`、`info::ActionKind`、`PageWarningCause`、`DecryptWarning` | 有 `Copy` | 沒有，需要時使用 `clone` |
 
 `write_docx`、`write_odt` 與 `write_markdown` 的錯誤分類：
 
@@ -79,7 +83,7 @@
 | `src/stardust.rs` 的匯入 | `engine::InstalledFonts` 改為 `InstalledFonts`，`engine::content::WarningCause` 改為 `PageWarningCause`，移除 `model` |
 | `src/stardust.rs` 的 `convert`、`write_temp` | 寫出的閉包由 `io::Result<()>` 改為 `Result<(), Error>` |
 | `src/stardust.rs` 的 `write_error` | 拆成兩個：引擎回傳的 `Error`（`Unsupported` 是無法表示的內容，`Write` 取 `source`），以及 pdfword 自己寫檔時的 `io::Error` |
-| `src/stardust.rs` 的 `diagnostic`、`blank_images` | 頁碼改為 `Option<usize>` |
+| `src/stardust.rs` 的 `diagnostic`、`blank_images` | 頁碼改為 `Option<usize>`。`PageWarning::count` 已經是 `Option`，不再包一層 `Some` |
 | `src/stardust.rs` 的 `is_rebuilt`、`is_incomplete` | `WarningCause::Rebuilt` 改為 `WarningCause::Document` |
 | `src/stardust.rs` 的 `outcome`、`nearly_empty` | 改用 `Prepared::summaries`，刪除走訪版面的 8 個函式 |
 | `src/stardust.rs` 的測試 | 外部不能再建立 `Prepared` 與版面。計算側欄文字與圖片的 2 個測試移到本專案，另外以數字測試 `nearly_empty`。外部也不能建立 `Error::Unsupported` 與 `Error::Write`，寫入失敗的測試改用 pdfword 自己的錯誤，「無法表示為 DOCX」等訊息因此不再有單元測試 |

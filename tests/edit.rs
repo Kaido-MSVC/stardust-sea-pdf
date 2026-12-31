@@ -298,7 +298,8 @@ fn outline(items: &[Bookmark]) -> String {
             Some(Target::Page(destination)) => destination.page.to_string(),
             _ => "-".into(),
         };
-        format!("{}:{page}[{}]", item.title, outline(&item.children))
+        let title = item.title.as_deref().unwrap_or("?");
+        format!("{title}:{page}[{}]", outline(&item.children))
     });
     items.collect::<Vec<_>>().join(" ")
 }
@@ -721,7 +722,7 @@ fn damaged_trees_and_lists_do_not_loop() {
     let sources = Sources::open(vec![Source::from_bytes("a", &looped)], &cancel);
     let mut sources = sources.expect("來源");
     // 無法讀取的頁面占有頁碼，但不可用空白頁代替。
-    assert_eq!(sources.page_count(0), 2);
+    assert_eq!(sources.page_count(0), Some(2));
     let error = write_pages(&mut sources, &number(&[1, 2]), Vec::new(), |_| {});
     let error = error.expect_err("第 2 頁");
     assert!(matches!(error, Error::Damaged(_)), "{error}");

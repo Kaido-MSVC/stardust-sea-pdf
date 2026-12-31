@@ -85,7 +85,7 @@ pub enum AnnotationKind {
     Redact,
     /// 浮水印。
     Watermark,
-    /// 其他類型的註解。
+    /// 其他類型的註解，或類型無法得知。
     Other,
 }
 
@@ -222,6 +222,31 @@ impl WarningCause {
         )
     }
 
+    /// 有發生的次數。
+    fn is_counted(&self) -> bool {
+        match self {
+            Self::Rebuilt
+            | Self::CopyingProhibited
+            | Self::UsageRestricted
+            | Self::PermissionsMismatch
+            | Self::ReducedDpi { .. }
+            | Self::PartialContent
+            | Self::PartialPage
+            | Self::DefaultPageSize
+            | Self::IgnoredRotation => false,
+            Self::MissingAppearance
+            | Self::StaleAppearance
+            | Self::BrokenAppearance
+            | Self::SkippedContent
+            | Self::ApproximatedContent
+            | Self::MissingResource
+            | Self::BlankImage
+            | Self::PartialImage
+            | Self::MissingGlyphs
+            | Self::PartialShading => true,
+        }
+    }
+
     /// 屬於整份文件，不是特定頁面。
     #[must_use]
     pub fn is_document_wide(&self) -> bool {
@@ -241,12 +266,26 @@ impl WarningCause {
 pub struct Warning {
     /// 原因。
     pub cause: WarningCause,
-    /// 註解或表單欄位的類型。與註解無關的警告請忽略。
-    pub kind: AnnotationKind,
+    /// 註解或表單欄位的類型。
+    ///
+    /// 只有 [`MissingAppearance`](WarningCause::MissingAppearance)、
+    /// [`StaleAppearance`](WarningCause::StaleAppearance) 與
+    /// [`BrokenAppearance`](WarningCause::BrokenAppearance) 有值，也就是
+    /// [`WarningCause::is_annotation`] 為 `true` 的原因。其他原因與註解無關，為 `None`。
+    pub kind: Option<AnnotationKind>,
     /// 未支援的功能、不存在的資源或無法執行的運算子。
     pub feature: Option<String>,
-    /// 發生的次數。沒有數量的警告請忽略。
-    pub count: usize,
+    /// 發生的次數，有值時至少為 1。
+    ///
+    /// 描述整份文件或整頁的原因沒有數量，為 `None`：[`Rebuilt`](WarningCause::Rebuilt)、
+    /// [`CopyingProhibited`](WarningCause::CopyingProhibited)、
+    /// [`UsageRestricted`](WarningCause::UsageRestricted)、
+    /// [`PermissionsMismatch`](WarningCause::PermissionsMismatch)、
+    /// [`ReducedDpi`](WarningCause::ReducedDpi)、[`PartialContent`](WarningCause::PartialContent)、
+    /// [`PartialPage`](WarningCause::PartialPage)、
+    /// [`DefaultPageSize`](WarningCause::DefaultPageSize) 與
+    /// [`IgnoredRotation`](WarningCause::IgnoredRotation)。其他原因都有值。
+    pub count: Option<usize>,
 }
 
 impl Warning {
@@ -262,19 +301,27 @@ impl Warning {
         Self::of(WarningCause::Rebuilt)
     }
 
+    /// 與註解無關的原因。
     pub(crate) fn of(cause: WarningCause) -> Self {
         Self {
+            count: cause.is_counted().then_some(1),
             cause,
-            kind: AnnotationKind::Other,
+            kind: None,
             feature: None,
-            count: 1,
         }
+    }
+
+    /// 解讀時每個原因都計數，完成後移除沒有意義的數量。
+    pub(super) fn settle(mut self) -> Self {
+        self.count = self.count.filter(|_| self.cause.is_counted());
+        self
     }
 }
 
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self.count;
+        // 需要數量與類型的原因都有值。
+        let count = self.count.unwrap_or(1);
         let reason = match self.cause {
             WarningCause::Rebuilt => {
                 return f.write_str("檔案結構損壞，已重建，請核對內容");
@@ -334,7 +381,11 @@ impl fmt::Display for Warning {
             WarningCause::StaleAppearance => "的現有外觀與欄位值不同，畫出的是現有外觀",
             WarningCause::BrokenAppearance => "的外觀無法解譯，未畫出",
         };
-        write!(f, "{count} 個{}", self.kind)?;
+        write!(
+            f,
+            "{count} 個{}",
+            self.kind.unwrap_or(AnnotationKind::Other)
+        )?;
         f.write_str(reason)?;
         self.write_feature(f)
     }
@@ -460,14 +511,18 @@ impl<'pdf> Interpreter<'_, 'pdf> {
         }
         let direct = match self.resolver.direct_value(value) {
             Err(code) if recoverable(code) => {
-                return self.warn(WarningCause::BrokenAppearance, AnnotationKind::Other, None);
+                let kind = Some(AnnotationKind::Other);
+                return self.warn(WarningCause::BrokenAppearance, kind, None);
             }
             direct => direct?,
         };
         let items = match direct.as_deref().unwrap_or(value) {
             Value::Array(items) => items.as_slice(),
             Value::Null => return Ok(()),
-            _ => return self.warn(WarningCause::BrokenAppearance, AnnotationKind::Other, None),
+            _ => {
+                let kind = Some(AnnotationKind::Other);
+                return self.warn(WarningCause::BrokenAppearance, kind, None);
+            }
         };
         if items.len() > MAX_ANNOTATIONS {
             return Err(Error::Limit);
@@ -490,14 +545,14 @@ impl<'pdf> Interpreter<'_, 'pdf> {
             self.resolver.take_feature();
             match self.annotation(item, &form, (page.id, resources), geometry, &mut kind) {
                 Ok(None) => {}
-                Ok(Some(cause)) => self.warn(cause, kind, None)?,
+                Ok(Some(cause)) => self.warn(cause, Some(kind), None)?,
                 Err(code) if recoverable(code) => {
                     self.rollback(&mark);
                     self.current = None;
                     let feature = self.resolver.take_feature();
                     self.warn(
                         WarningCause::BrokenAppearance,
-                        kind,
+                        Some(kind),
                         feature.filter(|_| code == Error::Unsupported),
                     )?;
                 }
@@ -515,14 +570,14 @@ impl<'pdf> Interpreter<'_, 'pdf> {
     pub(super) fn warn(
         &mut self,
         cause: WarningCause,
-        kind: AnnotationKind,
+        kind: Option<AnnotationKind>,
         feature: Option<String>,
     ) -> Result<()> {
         let known = self.warnings.iter_mut().find(|warning| {
             warning.cause == cause && warning.kind == kind && warning.feature == feature
         });
         if let Some(warning) = known {
-            warning.count += 1;
+            warning.count = warning.count.map(|count| count + 1);
         } else if self.warnings.len() < MAX_WARNINGS {
             push(
                 &mut self.warnings,
@@ -530,16 +585,16 @@ impl<'pdf> Interpreter<'_, 'pdf> {
                     cause,
                     kind,
                     feature,
-                    count: 1,
+                    count: Some(1),
                 },
             )?;
         } else if let Some(last) = self.warnings.last_mut() {
-            last.kind = AnnotationKind::Other;
             if last.cause != cause {
                 last.cause = WarningCause::SkippedContent;
             }
+            last.kind = last.cause.is_annotation().then_some(AnnotationKind::Other);
             last.feature = None;
-            last.count += 1;
+            last.count = last.count.map(|count| count + 1);
         }
         Ok(())
     }
@@ -1107,4 +1162,102 @@ fn upright(rotation: Rotation, [x, y]: [f64; 2]) -> Result<Matrix> {
         Rotation::R270 => [0., -1.],
     };
     Matrix([cos, sin, -sin, cos, x, y]).compose(Matrix::translate(-x, -y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 每個原因的類型、次數與顯示文字。文字與 0.16.0 相同。
+    #[test]
+    fn only_causes_that_have_a_kind_or_count_report_one() {
+        use WarningCause as Cause;
+        let shown = |cause: Cause, kind: Option<AnnotationKind>| {
+            let feature = Some("X".to_owned());
+            // 解讀時每個原因都計數。
+            let count = Some(3);
+            let warning = Warning {
+                cause,
+                kind,
+                feature,
+                count,
+            };
+            let warning = warning.settle();
+            assert_eq!(warning.kind.is_some(), warning.cause.is_annotation());
+            (warning.count, warning.to_string())
+        };
+        for (cause, text) in [
+            (
+                Cause::MissingAppearance,
+                "有可見內容但檔案沒有提供外觀，未畫出",
+            ),
+            (
+                Cause::StaleAppearance,
+                "的現有外觀與欄位值不同，畫出的是現有外觀",
+            ),
+            (Cause::BrokenAppearance, "的外觀無法解譯，未畫出"),
+        ] {
+            for (kind, name) in [
+                (AnnotationKind::Stamp, "印章（Stamp）"),
+                (AnnotationKind::Other, "其他類型的註解"),
+            ] {
+                let expected = (Some(3), format!("3 個{name}{text}：X"));
+                assert_eq!(shown(cause.clone(), Some(kind)), expected);
+            }
+        }
+        for (cause, text) in [
+            (Cause::SkippedContent, "3 處內容無法解讀，已略過：X"),
+            (Cause::ApproximatedContent, "3 處內容以近似方式表示：X"),
+            (Cause::MissingResource, "3 處引用了檔案中不存在的資源：X"),
+            (Cause::BlankImage, "3 張圖片無法解碼，只保留空白的位置：X"),
+            (Cause::PartialImage, "3 張圖片的資料不完整，缺少的部分留白"),
+            (Cause::MissingGlyphs, "3 個字沒有字形，未畫出：X"),
+            (
+                Cause::PartialShading,
+                "3 個漸層的資料不完整，只畫出可讀取的部分",
+            ),
+        ] {
+            assert_eq!(Warning::of(cause.clone()).count, Some(1));
+            assert_eq!(shown(cause, None), (Some(3), text.to_owned()));
+        }
+        let reduced = Cause::ReducedDpi {
+            requested: 300,
+            actual: 90,
+        };
+        for (cause, text) in [
+            (Cause::Rebuilt, "檔案結構損壞，已重建，請核對內容"),
+            (
+                Cause::CopyingProhibited,
+                "檔案的權限設定禁止複製內容，使用輸出的圖片前請確認已獲授權",
+            ),
+            (
+                Cause::UsageRestricted,
+                "此檔案設有使用限制，請確認你有權使用其內容",
+            ),
+            (
+                Cause::PermissionsMismatch,
+                "檔案的權限設定前後不一致或無法驗證，採用較嚴格的設定",
+            ),
+            (reduced, "頁面太大，解析度由 300 DPI 降為 90 DPI"),
+            (
+                Cause::PartialContent,
+                "頁面的內容資料不完整，只有前面的部分",
+            ),
+            (
+                Cause::PartialPage,
+                "頁面無法完整解讀，只保留已取得的內容：X",
+            ),
+            (
+                Cause::DefaultPageSize,
+                "頁面沒有有效的尺寸，採用 Letter（612×792 點）",
+            ),
+            (
+                Cause::IgnoredRotation,
+                "頁面的旋轉角度不是 90 的倍數，視為不旋轉",
+            ),
+        ] {
+            assert_eq!(Warning::of(cause.clone()).count, None);
+            assert_eq!(shown(cause, None), (None, text.to_owned()));
+        }
+    }
 }

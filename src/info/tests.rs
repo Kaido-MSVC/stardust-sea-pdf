@@ -64,14 +64,14 @@ fn object(text: &str) -> Vec<u8> {
     text.as_bytes().to_vec()
 }
 
-/// 標題、展開狀態與下層，例如 `a+(b c)`。
+/// 標題、展開狀態與下層，例如 `a+(b c)`。沒有標題的寫成 `?`。
 fn outline(items: &[Bookmark]) -> String {
     let mut output = String::new();
     for item in items {
         if !output.is_empty() {
             output.push(' ');
         }
-        output.push_str(&item.title);
+        output.push_str(item.title.as_deref().unwrap_or("?"));
         if item.is_open {
             output.push('+');
         }
@@ -84,7 +84,7 @@ fn outline(items: &[Bookmark]) -> String {
 
 fn page_of(target: Option<&Target>) -> Destination {
     match target {
-        Some(Target::Page(found)) => *found,
+        Some(Target::Page(found)) => found.clone(),
         other => panic!("{other:?}"),
     }
 }
@@ -288,8 +288,8 @@ fn links_resolve_names_and_missing_targets() {
     let rest: Vec<_> = found[3..].iter().map(|link| link.target.clone()).collect();
     let fit = page_of(Some(&rest[2]));
     assert_eq!(
-        (fit.page, fit.x, fit.y, fit.view),
-        (2, None, None, View::Fit)
+        (fit.page, fit.x, fit.y, &fit.view),
+        (2, None, None, &View::Fit)
     );
     let expected = [
         Target::Missing,
@@ -336,6 +336,30 @@ fn page_labels_support_every_style() {
     assert_eq!(labels("", 2), "");
 }
 
+/// 沒有標題或名稱時為 `None`，與空白的標題不同。
+#[test]
+fn missing_titles_and_names_are_none() {
+    let note = "/Annots [<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 9 9] \
+                /FS << /EF << /F 8 0 R >> >> >>]";
+    let file = pdf(
+        "/Outlines 5 0 R /Names << /EmbeddedFiles << /Names [() << /EF << /F 9 0 R >> >>] >> >>",
+        ["", note],
+        &[
+            object("<< /First 6 0 R >>"),
+            object("<< /Dest [3 0 R /Fit] /Next 7 0 R >>"),
+            object("<< /Title () >>"),
+            stream("", b"a"),
+            stream("", b"b"),
+        ],
+    );
+    let found = info(&file);
+    assert_eq!(shown(&found), [""; 0]);
+    let titles = found.bookmarks.iter().map(|item| item.title.as_deref());
+    assert_eq!(titles.collect::<Vec<_>>(), [None, Some("")]);
+    let names = found.attachments.iter().map(|file| &file.name);
+    assert_eq!(names.collect::<Vec<_>>(), [&None, &None]);
+}
+
 #[test]
 fn attachments_come_from_the_tree_and_annotations() {
     let note = "/Annots [<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 9 9] /FS 6 0 R >> \
@@ -365,7 +389,10 @@ fn attachments_come_from_the_tree_and_annotations() {
         panic!("{:?}", found.attachments);
     };
     // 檔名原樣回傳。
-    assert_eq!((first.name.as_str(), first.page), ("../檔", Some(2)));
+    assert_eq!(
+        (first.name.as_deref(), first.page),
+        (Some("../檔"), Some(2))
+    );
     assert_eq!(first.description.as_deref(), Some("about"));
     assert_eq!(first.media_type.as_deref(), Some("text/plain"));
     assert_eq!(first.size, Some(99));
@@ -373,7 +400,10 @@ fn attachments_come_from_the_tree_and_annotations() {
         first.modified.as_ref().map(|date| date.raw.as_str()),
         Some("D:2026")
     );
-    assert_eq!((second.name.as_str(), second.page), ("note.txt", Some(2)));
+    assert_eq!(
+        (second.name.as_deref(), second.page),
+        (Some("note.txt"), Some(2))
+    );
 
     let cancel = AtomicBool::new(false);
     let mut reader = Reader::open(&file, None, &cancel).expect("PDF");
@@ -403,7 +433,7 @@ fn compressed_attachments_respect_the_limit() {
         &[stream("/Filter /FlateDecode", &data)],
     );
     let found = info(&file).attachments;
-    assert_eq!(found[0].name, "zeros");
+    assert_eq!(found[0].name.as_deref(), Some("zeros"));
     let cancel = AtomicBool::new(false);
     let mut reader = Reader::open(&file, None, &cancel).expect("PDF");
     let whole = reader.read_attachment(&found[0], 1 << 20).expect("內容");
@@ -481,7 +511,11 @@ fn repeated_strings_do_not_multiply() {
         rest.push(object(&format!("<< /Title 6 0 R /Next {id} 0 R >>")));
     }
     let found = info(&pdf("/Outlines 5 0 R", ["", ""], &rest));
-    let total: usize = found.bookmarks.iter().map(|item| item.title.len()).sum();
+    let total: usize = found
+        .bookmarks
+        .iter()
+        .map(|item| item.title.as_ref().map_or(0, String::len))
+        .sum();
     assert_eq!(total, 16 << 20);
     assert_eq!(found.bookmarks.len(), count);
     assert_eq!(shown(&found), ["書籤超過處理上限，只列出前面的部分"]);
@@ -525,7 +559,7 @@ fn files_written_by_qpdf_keep_their_labels_and_attachments() {
         assert_eq!(info.warnings, []);
         assert_eq!(info.attachments.len(), expected.len());
         for (found, (name, description, kind, bytes)) in info.attachments.iter().zip(&expected) {
-            assert_eq!(found.name, *name);
+            assert_eq!(found.name.as_deref(), Some(*name));
             assert_eq!(found.description.as_deref(), *description, "{name}");
             assert_eq!(found.media_type.as_deref(), Some(*kind), "{name}");
             assert_eq!(found.size, u64::try_from(bytes.len()).ok(), "{name}");

@@ -33,10 +33,14 @@ fn show(annots: &str, acro: &str, page: &str, objects: &[Vec<u8>]) -> (Vec<[u8; 
     (pixels.expect("渲染"), warnings)
 }
 
+/// 註解的警告，都有類型與次數。
 fn summary(warnings: &[Warning]) -> Vec<(WarningCause, AnnotationKind, usize)> {
     warnings
         .iter()
-        .map(|warning| (warning.cause.clone(), warning.kind, warning.count))
+        .map(|warning| {
+            let kind = warning.kind.expect("註解的類型");
+            (warning.cause.clone(), kind, warning.count.expect("次數"))
+        })
         .collect()
 }
 
@@ -293,14 +297,29 @@ fn broken_appearances_are_reported() {
     let broken = WarningCause::BrokenAppearance;
     let causes: Vec<_> = warnings
         .iter()
-        .map(|w| (w.cause.clone(), w.feature.as_deref(), w.count))
+        .map(|w| (w.cause.clone(), w.feature.as_deref(), w.kind, w.count))
         .collect();
     assert_eq!(
         causes,
         [
-            (WarningCause::SkippedContent, Some("運算子 Do"), 1),
-            (WarningCause::SkippedContent, Some("不認得的運算子"), 1),
-            (broken.clone(), Some("串流濾鏡 JPXDecode"), 1),
+            (
+                WarningCause::SkippedContent,
+                Some("運算子 Do"),
+                None,
+                Some(1)
+            ),
+            (
+                WarningCause::SkippedContent,
+                Some("不認得的運算子"),
+                None,
+                Some(1)
+            ),
+            (
+                broken.clone(),
+                Some("串流濾鏡 JPXDecode"),
+                Some(AnnotationKind::Stamp),
+                Some(1)
+            ),
         ]
     );
     // Parent 循環。

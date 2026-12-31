@@ -138,8 +138,6 @@ fn types_keep_their_traits() {
     plain::<Invisible>();
     plain::<PictureFormat>();
     plain::<DateTime>();
-    plain::<Destination>();
-    plain::<View>();
     key::<AnnotationKind>();
     key::<ActionKind>();
     key::<DecryptWarning>();
@@ -159,6 +157,8 @@ fn types_keep_their_traits() {
     value::<Date>();
     value::<PageLink>();
     value::<PageLinks>();
+    value::<Destination>();
+    value::<View>();
     value::<Target>();
     value::<info::Warning>();
     value::<FontSubstitution>();
@@ -219,7 +219,8 @@ fn errors(error: &Error) -> Option<usize> {
 
 fn page_warning(warning: &PageWarning) -> usize {
     use PageWarningCause as Cause;
-    let _: (&AnnotationKind, &Option<String>) = (&warning.kind, &warning.feature);
+    let _: (Option<AnnotationKind>, &Option<String>) = (warning.kind, &warning.feature);
+    assert_eq!(warning.kind.is_some(), warning.cause.is_annotation());
     let _ = (
         warning.cause.is_annotation(),
         warning.cause.is_document_wide(),
@@ -245,7 +246,7 @@ fn page_warning(warning: &PageWarning) -> usize {
         | Cause::DefaultPageSize
         | Cause::IgnoredRotation
         | Cause::MissingGlyphs
-        | Cause::PartialShading => warning.count,
+        | Cause::PartialShading => warning.count.unwrap_or(0),
         _ => 0,
     }
 }
@@ -317,7 +318,7 @@ fn information(info: &Info) -> usize {
     }
     let _: &Vec<String> = &info.page_labels;
     for file in &info.attachments {
-        let _: (&String, &Option<String>) = (&file.name, &file.description);
+        let _: [&Option<String>; 2] = [&file.name, &file.description];
         let _: (&Option<String>, Option<u64>) = (&file.media_type, file.size);
         let _: (&Option<Date>, &Option<Date>) = (&file.created, &file.modified);
         let _: Option<usize> = file.page;
@@ -350,7 +351,7 @@ fn info_warnings(warnings: &[info::Warning]) -> usize {
 
 fn bookmarks(items: &[Bookmark]) -> usize {
     let counts = items.iter().map(|item| {
-        let _: (&String, bool) = (&item.title, item.is_open);
+        let _: (&Option<String>, bool) = (&item.title, item.is_open);
         item.target.as_ref().map_or(0, target) + bookmarks(&item.children)
     });
     counts.sum()
@@ -609,9 +610,11 @@ fn pages_can_be_arranged() {
     ];
     assert!(items.len() <= edit::MAX_SOURCES);
     let mut sources: Sources<'_> = Sources::open(items, &cancel).expect("成功");
-    assert_eq!((sources.count(), sources.page_count(0)), (2, 1));
-    let name: &Path = sources.name(1);
-    assert_eq!(name, Path::new("b.pdf"));
+    assert_eq!((sources.count(), sources.page_count(0)), (2, Some(1)));
+    let name: Option<&Path> = sources.name(1);
+    assert_eq!(name, Some(Path::new("b.pdf")));
+    assert_eq!((sources.name(2), sources.page_count(2)), (None, None));
+    assert_eq!(sources.pages(2), []);
     let mut pages: Vec<PageItem> = sources.all_pages();
     assert!(pages.len() <= edit::MAX_OUTPUT_PAGES);
     pages.push(PageItem::new(0, 1).rotated(Rotation::R90));

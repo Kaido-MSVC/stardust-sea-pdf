@@ -51,7 +51,7 @@ pub(crate) fn print(out: &mut impl Write, info: &Info) -> io::Result<()> {
         writeln!(out, "附件：")?;
     }
     for file in &info.attachments {
-        write!(out, "  {}", safe(&file.name))?;
+        write!(out, "  {}", safe(file.name.as_deref().unwrap_or_default()))?;
         if let Some(size) = file.size {
             write!(out, "，{size} 位元組")?;
         }
@@ -78,7 +78,7 @@ fn bookmarks(out: &mut impl Write, items: &[Bookmark], depth: usize) -> io::Resu
             out,
             "{:indent$}{}",
             "",
-            safe(&item.title),
+            safe(item.title.as_deref().unwrap_or_default()),
             indent = depth * 2
         )?;
         match &item.target {

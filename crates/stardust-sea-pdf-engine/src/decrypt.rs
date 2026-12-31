@@ -45,7 +45,7 @@ impl fmt::Display for DecryptError {
 impl std::error::Error for DecryptError {}
 
 /// 解密檔與原檔的差別，需要告知使用者。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DecryptWarning {
     /// 原檔設有限制，輸出檔沒有。

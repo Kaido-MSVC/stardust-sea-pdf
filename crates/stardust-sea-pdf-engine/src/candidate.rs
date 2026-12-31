@@ -420,7 +420,7 @@ impl Image {
         .into_iter()
         .filter(|&(_, count)| count > 0)
         .map(|(cause, count)| Warning {
-            count,
+            count: Some(count),
             ..Warning::of(cause)
         })
         .collect()

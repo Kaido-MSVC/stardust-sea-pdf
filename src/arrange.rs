@@ -122,7 +122,7 @@ impl Command {
         let cancel = AtomicBool::new(false);
         let sources = Sources::open(sources.collect(), &cancel);
         let mut sources = sources.map_err(|error| error.to_string())?;
-        let count = sources.page_count(0);
+        let count = sources.page_count(0).unwrap_or(0);
         let mut items = sources.all_pages();
         let parse = |pages: &str| parse_pages(pages, count).map_err(|error| error.to_string());
         let listed = |pages: Vec<usize>| -> Vec<_> {
@@ -220,7 +220,8 @@ fn print(sources: &Sources<'_>, warnings: &[edit::Warning]) {
         if sources.count() == 1 {
             println!("警告：{warning}");
         } else {
-            let (number, name) = (warning.source + 1, sources.name(warning.source));
+            let number = warning.source + 1;
+            let name = sources.name(warning.source).unwrap_or("".as_ref());
             println!("第 {number} 個檔案「{}」警告：{warning}", name.display());
         }
     }

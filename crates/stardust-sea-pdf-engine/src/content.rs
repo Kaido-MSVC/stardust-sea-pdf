@@ -916,6 +916,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         if let Err(code) = self.annotations(page, resources, geometry) {
             self.excuse(code, WarningCause::PartialPage, "註解")?;
         }
+        let warnings = std::mem::take(&mut self.warnings);
         Ok(Scene {
             geometry,
             events: std::mem::take(&mut self.events),
@@ -925,7 +926,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             installable: self.installable,
             substitutions: std::mem::take(&mut self.substitutions),
             annotations: std::mem::take(&mut self.drawn),
-            warnings: std::mem::take(&mut self.warnings),
+            warnings: warnings.into_iter().map(Warning::settle).collect(),
             links: std::mem::take(&mut self.links),
         })
     }

@@ -29,7 +29,7 @@ mod stardust_sea_pdf
   enum DecryptWarning [ne]
     |RestrictionsRemoved
     |SignaturesInvalidated
-    impl Clone, Copy, Debug, Display, Eq, Hash, PartialEq
+    impl Clone, Debug, Display, Eq, Hash, PartialEq
   enum Dpi [ne]
     |D144
     |D200
@@ -73,9 +73,9 @@ mod stardust_sea_pdf
     impl Debug
   struct PageWarning [ne]
     .cause: PageWarningCause
-    .kind: AnnotationKind
+    .kind: Option<AnnotationKind>
     .feature: Option<String>
-    .count: usize
+    .count: Option<usize>
     impl Clone, Debug, Display, Eq, PartialEq
   enum PageWarningCause [ne]
     |MissingAppearance
@@ -196,9 +196,9 @@ mod stardust_sea_pdf::edit
     .(私有欄位)
     fn all_pages(self: &Self) -> Vec<edit::PageItem>
     fn count(self: &Self) -> usize
-    fn name(self: &Self, source: usize) -> &Path
+    fn name(self: &Self, source: usize) -> Option<&Path>
     fn open(items: Vec<edit::Source<'a>>, cancel: &'a AtomicBool) -> Result<Self>
-    fn page_count(self: &Self, source: usize) -> usize
+    fn page_count(self: &Self, source: usize) -> Option<usize>
     fn pages(self: &Self, source: usize) -> Vec<edit::PageItem>
     impl Debug
   struct Warning [ne]
@@ -260,9 +260,9 @@ mod stardust_sea_pdf::info
     |Movie
     |Rendition
     |Other
-    impl Clone, Copy, Debug, Display, Eq, Hash, PartialEq
+    impl Clone, Debug, Display, Eq, Hash, PartialEq
   struct Attachment [ne]
-    .name: String
+    .name: Option<String>
     .description: Option<String>
     .media_type: Option<String>
     .size: Option<u64>
@@ -272,7 +272,7 @@ mod stardust_sea_pdf::info
     .(私有欄位)
     impl Clone, Debug, Eq, PartialEq
   struct Bookmark [ne]
-    .title: String
+    .title: Option<String>
     .is_open: bool
     .target: Option<info::Target>
     .children: Vec<info::Bookmark>
@@ -296,7 +296,7 @@ mod stardust_sea_pdf::info
     .x: Option<f64>
     .y: Option<f64>
     .view: info::View
-    impl Clone, Copy, Debug, PartialEq
+    impl Clone, Debug, PartialEq
   struct Info [ne]
     .title: Option<String>
     .author: Option<String>
@@ -335,7 +335,7 @@ mod stardust_sea_pdf::info
     |FitB
     |FitBH
     |FitBV
-    impl Clone, Copy, Debug, PartialEq
+    impl Clone, Debug, PartialEq
   struct Warning [ne]
     .part: info::WarningPart
     .cause: info::WarningCause
@@ -345,7 +345,7 @@ mod stardust_sea_pdf::info
     |Skipped {} [ne]
       .count: usize
     |Truncated
-    impl Clone, Copy, Debug, Eq, Hash, PartialEq
+    impl Clone, Debug, Eq, Hash, PartialEq
   enum WarningPart [ne]
     |Fields
     |Xmp
