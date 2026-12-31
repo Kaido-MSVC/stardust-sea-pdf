@@ -9,19 +9,19 @@ use crate::model::Rect;
 const MAX_HISTOGRAM_WIDTH: f32 = 100_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ItemKind {
+pub(crate) enum ItemKind {
     Text,
     Other,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Item {
+pub(crate) struct Item {
     pub bbox: Rect,
     pub kind: ItemKind,
 }
 
 /// 排序結果：(項目索引, 群組編號)。同一群組代表同一欄的連續內容。
-pub fn reading_order(items: &[Item]) -> Vec<(usize, usize)> {
+pub(crate) fn reading_order(items: &[Item]) -> Vec<(usize, usize)> {
     if items.is_empty() {
         return Vec::new();
     }
@@ -82,7 +82,7 @@ pub fn reading_order(items: &[Item]) -> Vec<(usize, usize)> {
 }
 
 /// 文字排成多欄。
-pub fn is_multi(items: &[Item]) -> bool {
+pub(crate) fn is_multi(items: &[Item]) -> bool {
     !find_gutters(items).is_empty()
 }
 

@@ -13,7 +13,7 @@ const EDGE: f32 = 0.08;
 
 /// 一頁的頁首與頁尾。
 #[derive(Debug, Default)]
-pub struct Running {
+pub(crate) struct Running {
     pub header: Vec<Paragraph>,
     pub footer: Vec<Paragraph>,
     pub header_bottom: f32,
@@ -38,7 +38,7 @@ struct Entry {
 /// 取出重複的頁首與頁尾，並由頁面內容移除。
 ///
 /// 只接受各頁內容相同、差異只有連續頁碼的文字。其他文字留在正文，不會捨棄。
-pub fn extract(pages: &mut [PageData]) -> Vec<Running> {
+pub(crate) fn extract(pages: &mut [PageData]) -> Vec<Running> {
     // 只有一頁時無從判斷是否重複。
     if pages.len() < 2 {
         return pages.iter().map(|_| Running::default()).collect();

@@ -13,7 +13,7 @@ use stardust_sea_pdf_engine::{Error, Geometry, Mapping, Request, Result, Rotatio
 use crate::model::Rect;
 use crate::raw_page::{
     FillRule, PathPoint, PathPointKind, PathRole, RawGlyph, RawLink, RawPage, RawPath, RawPicture,
-    RawPictureKind, Rgba, SourceGroup, TextPaint,
+    RawPictureKind, Rgba, TextPaint,
 };
 
 /// 低於此不透明度的內容視為看不見。
@@ -95,7 +95,7 @@ struct Walker<'a> {
 /// # Errors
 ///
 /// 頁框無效、超過資源上限或事件結構不一致。
-pub fn project(scene: &Scene, view: Request) -> Result<RawPage> {
+pub(crate) fn project(scene: &Scene, view: Request) -> Result<RawPage> {
     let (projection, page) = prepare(scene, view)?;
     let inked = inked(scene);
     let mut walker = Walker {
@@ -214,7 +214,6 @@ fn prepare(scene: &Scene, view: Request) -> Result<(Projection, RawPage)> {
         paths: Vec::new(),
         pictures: Vec::new(),
         links,
-        source_map: Vec::new(),
         skip: vec![false; scene.events.len()],
         hidden: 0,
         concealed: Vec::new(),
@@ -815,6 +814,9 @@ fn append_text(
     shape: &Shape,
     page: &mut RawPage,
 ) -> Result<()> {
+    if text.cluster.source.is_none() {
+        return Err(Error::Malformed);
+    }
     let count = text.cluster.text.chars().count();
     if page.glyphs.len() + count > 1_000_000 {
         return Err(Error::Limit);
@@ -827,7 +829,6 @@ fn append_text(
     }
     let symbols = symbol_font(&text.font);
     let size = coord(text.font_size * proj.geometry.unit)?;
-    let source = text.cluster.source.ok_or(Error::Malformed)?;
     let paint = match text.mode & 3 {
         1 => TextPaint::Stroke,
         2 => TextPaint::FillStroke,
@@ -838,7 +839,6 @@ fn append_text(
     let angle = -dy.atan2(dx).to_degrees();
     let level = angle.abs() < 1.;
     let advance = coord(text.cluster.advance_pt * proj.geometry.unit)?;
-    let first = page.glyphs.len();
     let base_count = text
         .cluster
         .text
@@ -865,7 +865,6 @@ fn append_text(
             (origin.0 + dx * offset, origin.1 + dy * offset)
         };
         let glyph = RawGlyph {
-            index: page.glyphs.len(),
             event: index,
             ch: symbol(ch).filter(|_| symbols).unwrap_or(ch),
             generated: Some(false),
@@ -884,17 +883,7 @@ fn append_text(
         append(&mut page.glyphs, glyph)?;
         offset += width;
     }
-    append(
-        &mut page.source_map,
-        SourceGroup {
-            source,
-            glyph_start: first,
-            glyph_end: page.glyphs.len(),
-            bounds,
-            advance_pt: text.cluster.advance_pt * proj.geometry.unit,
-            estimated: count > 1,
-        },
-    )
+    Ok(())
 }
 
 pub(crate) fn combining(ch: char) -> bool {
@@ -1058,21 +1047,17 @@ mod tests {
         };
         let original = project(&scene, Request::Original).expect("來源檢視可建立");
         let display = project(&scene, Request::Compatibility).expect("相容檢視可建立");
-        assert_eq!(original.source_map.len(), 1);
-        assert_eq!(display.source_map.len(), 1);
-        assert_eq!(original.source_map[0].bounds, Rect::new(40., 58., 52., 78.));
-        assert_eq!(
-            display.source_map[0].bounds,
-            Rect::new(18., 168., 38., 180.)
-        );
-        assert_eq!(
-            (
-                display.source_map[0].glyph_start,
-                display.source_map[0].glyph_end
-            ),
-            (0, 2)
-        );
-        assert_eq!(display.source_map[0].source, source);
-        assert!((display.source_map[0].advance_pt - 12.).abs() < f64::EPSILON);
+        // 重疊的第二個只算一次，「fi」分成兩個字。
+        let bounds = |page: &RawPage| {
+            let cells = page.glyphs.iter().filter_map(|glyph| glyph.loose_bounds);
+            cells.reduce(|all, cell| all.union(&cell))
+        };
+        for (page, expected) in [
+            (&original, Rect::new(40., 58., 52., 78.)),
+            (&display, Rect::new(18., 168., 38., 180.)),
+        ] {
+            let text: String = page.glyphs.iter().map(|glyph| glyph.ch).collect();
+            assert_eq!((text.as_str(), bounds(page)), ("fi", Some(expected)));
+        }
     }
 }

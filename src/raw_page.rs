@@ -2,22 +2,19 @@
 
 use std::ops::Range;
 
-use stardust_sea_pdf_engine::Source;
-
 use crate::model::Rect;
 
-pub type Rgba = [u8; 4];
+pub(crate) type Rgba = [u8; 4];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextPaint {
+pub(crate) enum TextPaint {
     Fill,
     Stroke,
     FillStroke,
 }
 
 #[derive(Debug)]
-pub struct RawGlyph {
-    pub index: usize,
+pub(crate) struct RawGlyph {
     /// 來源文字事件。
     pub event: usize,
     pub ch: char,
@@ -37,35 +34,29 @@ pub struct RawGlyph {
     pub fill: Option<Rgba>,
 }
 
-impl RawGlyph {
-    pub fn character(&self) -> Option<char> {
-        Some(self.ch)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PathPointKind {
+pub(crate) enum PathPointKind {
     Move,
     Line,
     Bezier,
 }
 
 #[derive(Debug)]
-pub struct PathPoint {
+pub(crate) struct PathPoint {
     pub kind: PathPointKind,
     pub point: (f32, f32),
     pub closes_subpath: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FillRule {
+pub(crate) enum FillRule {
     None,
     NonZero,
     EvenOdd,
 }
 
 #[derive(Debug)]
-pub struct RawPath {
+pub(crate) struct RawPath {
     /// 來源路徑事件。
     pub event: usize,
     pub role: PathRole,
@@ -80,7 +71,7 @@ pub struct RawPath {
 
 /// 路徑可以轉成的原生格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PathRole {
+pub(crate) enum PathRole {
     /// 頁面內容，可作為表格框線、底色與底線。
     Content,
     /// 螢光筆註解。
@@ -91,14 +82,14 @@ pub enum PathRole {
 
 /// 只能以像素表達的內容。
 #[derive(Debug, Clone)]
-pub struct RawPicture {
+pub(crate) struct RawPicture {
     pub events: Range<usize>,
     pub bounds: Rect,
     pub kind: RawPictureKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RawPictureKind {
+pub(crate) enum RawPictureKind {
     /// 沒有混合模式與複雜裁切的單一點陣圖。
     Bitmap,
     /// 漸層、圖樣、透明群組，以及使用混合模式或複雜裁切的內容。
@@ -109,31 +100,19 @@ pub enum RawPictureKind {
 
 /// 指向外部位址的範圍。
 #[derive(Debug)]
-pub struct RawLink {
+pub(crate) struct RawLink {
     pub bounds: Rect,
     pub uri: String,
 }
 
-/// 保留多純量字碼的單一來源、完整邊界與總位移。
 #[derive(Debug)]
-pub struct SourceGroup {
-    pub source: Source,
-    pub glyph_start: usize,
-    pub glyph_end: usize,
-    pub bounds: Rect,
-    pub advance_pt: f64,
-    pub estimated: bool,
-}
-
-#[derive(Debug)]
-pub struct RawPage {
+pub(crate) struct RawPage {
     pub width: f32,
     pub height: f32,
     pub glyphs: Vec<RawGlyph>,
     pub paths: Vec<RawPath>,
     pub pictures: Vec<RawPicture>,
     pub links: Vec<RawLink>,
-    pub source_map: Vec<SourceGroup>,
     /// 與 Scene 事件對應，已保留為文字或另行表達而不需畫進圖片的事件。
     pub skip: Vec<bool>,
     /// 看不見的字元數：不可見的文字，或被後來的內容完全遮住。

@@ -18,6 +18,10 @@ use crate::{extract, layout};
 /// 無法對照文字的字形達到此數量，且多於可取出的文字時，整頁改為圖片。
 const MIN_UNREADABLE: usize = 20;
 
+mod summary;
+
+pub use summary::PageSummary;
+
 /// 轉換的選項。
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -47,11 +51,11 @@ impl Default for Options {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Prepared {
-    pub pages: Vec<PageLayout>,
+    pub(crate) pages: Vec<PageLayout>,
     /// 文件主要字級。
-    pub body_size: f32,
+    pub(crate) body_size: f32,
     /// 版面引用的圖片，相同內容只有一份。
-    pub pictures: Vec<Picture>,
+    pub(crate) pictures: Vec<Picture>,
     /// 以圖片表達或沒有納入的內容，依頁碼排列。
     pub warnings: Vec<Warning>,
 }
@@ -838,5 +842,30 @@ mod tests {
         let docx =
             crate::writer::docx::write(&document, Vec::new(), &cancel).expect("垂直文字輸出 DOCX");
         assert!(docx.starts_with(b"PK\x03\x04"));
+    }
+
+    /// 公開的空白與範例表格，確認頁數與表格數。
+    #[test]
+    #[ignore = "以 STARDUST_BASELINE 指定六份基準檔的資料夾"]
+    fn baseline_forms_keep_their_tables() {
+        let root = std::env::var_os("STARDUST_BASELINE").expect("STARDUST_BASELINE");
+        for (name, pages, tables) in [
+            ("填表範例(贈與稅).pdf", 1, 1),
+            ("減免房屋稅申報書(填寫範例).pdf", 2, 3),
+            ("減免房屋稅申報書(空白書表).pdf", 2, 3),
+            ("空白書表(中英並列).pdf", 1, 1),
+            // 第 3 頁的表格接續第 2 頁，合併成一張。
+            ("遺產稅延期申報申請書(中英文併列).pdf", 3, 2),
+            ("遺產稅案件委任書(中英併列).pdf", 1, 0),
+        ] {
+            let bytes = std::fs::read(std::path::Path::new(&root).join(name)).expect("基準檔");
+            let cancel = AtomicBool::new(false);
+            let document = prepare(&bytes, &Options::default(), &cancel, |_| {}).expect("版面");
+            let blocks = document.pages.iter().flat_map(|page| &page.blocks);
+            let count = blocks
+                .filter(|block| matches!(block, Block::Table(_)))
+                .count();
+            assert_eq!((document.pages.len(), count), (pages, tables), "{name}");
+        }
     }
 }

@@ -16,7 +16,7 @@ const MAX_LABEL_GLYPHS: usize = 600;
 
 /// 字形與其基線方向。
 #[derive(Debug, Clone)]
-pub struct Placed {
+pub(crate) struct Placed {
     pub glyph: Glyph,
     pub event: usize,
     /// 基線起點。
@@ -27,7 +27,7 @@ pub struct Placed {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum MarkKind {
+pub(crate) enum MarkKind {
     Line(Ruling),
     /// 水平與垂直邊圍成的填色。
     Fill([u8; 3]),
@@ -43,7 +43,7 @@ pub enum MarkKind {
 
 /// 一個圖形，或圖形中的一條線。
 #[derive(Debug, Clone)]
-pub struct Mark {
+pub(crate) struct Mark {
     /// 來源事件。
     pub events: Range<usize>,
     pub bbox: Rect,
@@ -52,7 +52,7 @@ pub struct Mark {
 
 /// 尚未決定歸屬的頁面。
 #[derive(Debug, Default)]
-pub struct Sheet {
+pub(crate) struct Sheet {
     pub width: f32,
     pub height: f32,
     pub glyphs: Vec<Placed>,
@@ -61,7 +61,7 @@ pub struct Sheet {
 
 /// 需要轉成圖片的範圍。
 #[derive(Debug)]
-pub struct Region {
+pub(crate) struct Region {
     pub bounds: Rect,
     pub events: Vec<Range<usize>>,
     /// 只含一張點陣圖，可直接取用像素。
@@ -73,7 +73,7 @@ pub struct Region {
 }
 
 /// 決定所有圖形的歸屬。沒有以原生格式表達的都列為區域。
-pub fn assign(sheet: Sheet) -> (PageData, Vec<Region>) {
+pub(crate) fn assign(sheet: Sheet) -> (PageData, Vec<Region>) {
     let Sheet {
         width,
         height,

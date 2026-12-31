@@ -200,7 +200,11 @@ fn documents_keep_everything_outside_the_damage() {
     for &(name, words, pictures, expected) in CASES {
         let document = prepare(&read(name)).unwrap_or_else(|error| panic!("{name}：{error}"));
         assert_eq!(causes(&document), expected, "{name} 的警告");
-        assert_eq!(document.pictures.len(), pictures, "{name} 的圖片數");
+        assert_eq!(
+            output::markdown_pictures(&document).len(),
+            pictures,
+            "{name} 的圖片數"
+        );
         let docx = output::write_docx(&document, Vec::new(), &cancel).expect("DOCX");
         let odt = output::write_odt(&document, Vec::new(), &cancel).expect("ODT");
         for xml in [part(&docx, "word/document.xml"), part(&odt, "content.xml")] {
@@ -243,7 +247,7 @@ fn pictures_are_written_for_every_page() {
 #[test]
 fn a_broken_page_keeps_its_place() {
     let document = prepare(&read("one_broken_page")).expect("其他頁可讀取");
-    assert_eq!(document.pages.len(), 3);
+    assert_eq!(document.summaries().len(), 3);
     let warned: BTreeMap<_, _> = document
         .warnings
         .iter()
@@ -256,7 +260,7 @@ fn a_broken_page_keeps_its_place() {
 #[test]
 fn missing_pages_are_not_counted() {
     let document = prepare(&read("missing_kids")).expect("其他頁可讀取");
-    assert_eq!(document.pages.len(), 2);
+    assert_eq!(document.summaries().len(), 2);
 }
 
 #[test]

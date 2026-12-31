@@ -12,7 +12,7 @@ fn line_height(paragraph: &Paragraph) -> f32 {
 }
 
 /// 區塊的頂端與高度。
-pub fn extent(block: &Block) -> (f32, f32) {
+pub(crate) fn extent(block: &Block) -> (f32, f32) {
     match block {
         // 圖片段落以上下緣記錄位置。
         Block::Paragraph(p) if p.lines == 0 => (p.baselines[0], p.baselines[1] - p.baselines[0]),
@@ -53,12 +53,12 @@ fn growth(table: &Table) -> f32 {
 }
 
 /// 第一個區塊的頂端。
-pub fn top(blocks: &[Block]) -> Option<f32> {
+pub(crate) fn top(blocks: &[Block]) -> Option<f32> {
     blocks.first().map(|block| extent(block).0)
 }
 
 /// 頁首或頁尾段落的上下緣。
-pub fn span(paragraphs: &[Paragraph]) -> Option<(f32, f32)> {
+pub(crate) fn span(paragraphs: &[Paragraph]) -> Option<(f32, f32)> {
     paragraphs
         .iter()
         .map(|p| {
@@ -73,14 +73,14 @@ pub fn span(paragraphs: &[Paragraph]) -> Option<(f32, f32)> {
 
 /// 內容的排列方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Flow {
+pub(crate) enum Flow {
     Single,
     /// 多欄依序接成單欄，後一欄會回到上方。
     Columns,
 }
 
 /// 由 `start` 起依序決定段前距與段後距，使區塊落在原本的高度。
-pub fn arrange(blocks: &mut [Block], start: f32, flow: Flow) {
+pub(crate) fn arrange(blocks: &mut [Block], start: f32, flow: Flow) {
     let mut cursor = start;
     for index in 0..blocks.len() {
         let (mut top, mut height) = extent(&blocks[index]);
@@ -122,7 +122,7 @@ pub fn arrange(blocks: &mut [Block], start: f32, flow: Flow) {
 }
 
 /// 段落或表格跨頁時，把下一頁開頭的延續部分接回上一頁。
-pub fn merge_across_pages(pages: &mut [PageLayout]) {
+pub(crate) fn merge_across_pages(pages: &mut [PageLayout]) {
     let mut target = 0;
     let mut endings: Vec<Option<f32>> = pages.iter().map(ending).collect();
     let mut tails: Vec<Vec<bool>> = (0..pages.len())

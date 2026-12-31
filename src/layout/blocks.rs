@@ -200,7 +200,7 @@ fn append_line(runs: &mut Vec<Run>, line: &Line) {
 }
 
 /// 把下一行（或下一頁開頭）的文字接到段落後面
-pub fn append_runs(runs: &mut Vec<Run>, next: &[Run]) {
+pub(crate) fn append_runs(runs: &mut Vec<Run>, next: &[Run]) {
     let prev_last = runs.iter().rev().find_map(|r| r.text.chars().last());
     let next_first = next.iter().find_map(|r| r.text.chars().next());
     if let (Some(p), Some(n)) = (prev_last, next_first) {
@@ -304,7 +304,7 @@ fn inset(block: &[Line], col: Rect) -> bool {
     reason = "取樣數量受相容頁面與字形上限約束，保留原版浮點度量"
 )]
 #[expect(clippy::too_many_lines, reason = "保留已驗證的相容版面分析與分組次序")]
-pub fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
+pub(crate) fn paragraphs(lines: &[Line], col: Rect, body_size: f32) -> Vec<Paragraph> {
     let lines = join_same_baseline(lines);
     if lines.is_empty() {
         return Vec::new();

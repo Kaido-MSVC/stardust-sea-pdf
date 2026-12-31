@@ -17,7 +17,7 @@ pub(super) fn below(ruling: &Ruling, g: &Glyph) -> bool {
 }
 
 /// `rulings` 應只含表格以外的線。回傳處理後的字元（含補上的空白）。
-pub fn apply(glyphs: &[&Glyph], rulings: &[Ruling]) -> Vec<Glyph> {
+pub(crate) fn apply(glyphs: &[&Glyph], rulings: &[Ruling]) -> Vec<Glyph> {
     let mut out: Vec<Glyph> = glyphs.iter().map(|&g| g.clone()).collect();
     let n = out.len();
     let mut page_remaining = MAX_PAGE_FILL_GLYPHS;

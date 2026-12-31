@@ -10,7 +10,7 @@ use crate::raw_page::{
 };
 
 /// 投影字形、表格線與填色，其餘圖形列為需要轉圖的區域。
-pub fn project(page: RawPage) -> (PageData, Vec<Region>) {
+pub(crate) fn project(page: RawPage) -> (PageData, Vec<Region>) {
     let height = page.height;
     let mut sheet = Sheet {
         width: page.width,
@@ -65,9 +65,7 @@ fn project_glyphs(raw: Vec<RawGlyph>, height: f32) -> Vec<Placed> {
     let mut glyphs = Vec::new();
     let mut pending_space = false;
     for glyph in raw {
-        let Some(ch) = glyph.character() else {
-            continue;
-        };
+        let ch = glyph.ch;
         // U+FFFE 與 U+FFFF 不是字元，XML 也不接受。
         if ch.is_control() || ch.is_whitespace() || matches!(ch, '\u{fffe}' | '\u{ffff}') {
             if ch == ' ' || ch == '　' {
@@ -252,7 +250,7 @@ fn project_path(path: &RawPath, sheet: &mut Sheet) {
 }
 
 /// 子集字型名稱去除 `ABCDEF+` 字首
-pub fn clean_font_name(name: &str) -> String {
+pub(crate) fn clean_font_name(name: &str) -> String {
     let n = match name.split_once('+') {
         Some((p, rest)) if p.len() == 6 && p.chars().all(|c| c.is_ascii_uppercase()) => rest,
         _ => name,

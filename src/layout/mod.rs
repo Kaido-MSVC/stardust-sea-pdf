@@ -1,16 +1,16 @@
 //! 版面分析：PageData（純資料）→ PageLayout（段落、表格、圖片的閱讀順序）。
 
-pub mod blocks;
-pub mod columns;
+pub(crate) mod blocks;
+pub(crate) mod columns;
 mod fields;
-pub mod figures;
-pub mod flow;
-pub mod lines;
-pub mod lists;
-pub mod running;
+pub(crate) mod figures;
+pub(crate) mod flow;
+pub(crate) mod lines;
+pub(crate) mod lists;
+pub(crate) mod running;
 pub(crate) mod sidebar;
-pub mod tables;
-pub mod underlines;
+pub(crate) mod tables;
+pub(crate) mod underlines;
 
 use crate::model::{
     Block, Borders, Cell, Figure, Glyph, PageData, PageLayout, Paragraph, Placement, Rect, Row,
@@ -31,7 +31,7 @@ use std::collections::HashMap;
     clippy::cast_precision_loss,
     reason = "取樣數量受相容頁面與字形上限約束，保留原版浮點度量"
 )]
-pub fn body_size<'a>(pages: impl IntoIterator<Item = &'a PageData>) -> f32 {
+pub(crate) fn body_size<'a>(pages: impl IntoIterator<Item = &'a PageData>) -> f32 {
     let mut counts: HashMap<i32, usize> = HashMap::new();
     for p in pages {
         for g in &p.glyphs {
@@ -55,7 +55,7 @@ enum Content {
 }
 
 /// 分析整份文件：取出頁首頁尾、逐頁分析、接續跨頁內容並建立清單。
-pub fn document(pages: Vec<PageData>, body_size: f32) -> Vec<PageLayout> {
+pub(crate) fn document(pages: Vec<PageData>, body_size: f32) -> Vec<PageLayout> {
     let mut pages = pages;
     let running = running::extract(&mut pages);
     let mut output: Vec<PageLayout> = pages
@@ -201,7 +201,7 @@ fn accompanies(index: usize, figures: &[&Figure]) -> Option<Placement> {
 }
 
 /// 分析一頁。側欄與正文分開處理。
-pub fn analyze(page: &PageData, body_size: f32) -> PageLayout {
+pub(crate) fn analyze(page: &PageData, body_size: f32) -> PageLayout {
     sidebar::analyze(page, body_size).unwrap_or_else(|| flat(page, body_size))
 }
 
@@ -461,7 +461,7 @@ fn slack(p: &Paragraph, items: &[Item]) -> Option<f32> {
 }
 
 /// 「12」「- 12 -」「12 / 30」「第 12 頁」「Page 12 of 30」等頁碼樣式
-pub fn is_page_number(text: &str) -> bool {
+pub(crate) fn is_page_number(text: &str) -> bool {
     let t: String = text
         .chars()
         .filter(|c| !c.is_whitespace())

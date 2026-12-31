@@ -6,7 +6,7 @@ use crate::model::{Block, Marker, PageLayout, Paragraph, Run, RunKind};
 const ALIGNED: f32 = 2.;
 
 /// 至少兩個連續、縮排相同且編號遞增的項目才視為清單，其餘保留原文。
-pub fn apply(pages: &mut [PageLayout]) {
+pub(crate) fn apply(pages: &mut [PageLayout]) {
     let mut paragraphs: Vec<Option<&mut Paragraph>> = Vec::new();
     for block in pages.iter_mut().flat_map(|page| &mut page.blocks) {
         paragraphs.push(match block {

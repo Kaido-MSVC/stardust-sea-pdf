@@ -159,8 +159,16 @@ impl<'a> Reader<'a> {
         self.cancel
     }
 
-    /// 無法讀取的頁面所附的警告。
-    pub(crate) fn blank_warnings(&self, page: usize) -> Result<Vec<PageWarning>> {
+    /// 無法讀取的頁面以空白頁代替時所附的警告。`page` 由 1 起算。
+    ///
+    /// 逐頁輸出時，[`Self::page_text`] 對某一頁回傳 [`Error::Damaged`] 或 [`Error::Unsupported`] 後，
+    /// 可以略過該頁，並以這裡的警告告知使用者。[`output::write_text`](crate::output::write_text)
+    /// 也採用這個做法。可以讀取的頁面不需要呼叫。
+    ///
+    /// # Errors
+    ///
+    /// 沒有這一頁，或超過資源上限。
+    pub fn unread_page_warnings(&self, page: usize) -> Result<Vec<PageWarning>> {
         let blank = self.pdf.blank_scene(self.index(page)?);
         blank.map(|scene| scene.warnings).map_err(Error::read)
     }

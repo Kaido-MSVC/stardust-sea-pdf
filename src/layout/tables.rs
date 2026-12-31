@@ -3,7 +3,7 @@
 use crate::model::{Borders, Line, Rect, Ruling};
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct GridCell {
+pub(crate) struct GridCell {
     pub row: usize,
     pub col: usize,
     pub row_span: usize,
@@ -11,7 +11,7 @@ pub struct GridCell {
 }
 
 impl GridCell {
-    pub fn rect(&self, g: &TableGrid) -> Rect {
+    pub(crate) fn rect(&self, g: &TableGrid) -> Rect {
         Rect::new(
             g.xs[self.col],
             g.ys[self.row],
@@ -22,7 +22,7 @@ impl GridCell {
 }
 
 #[derive(Debug, Clone)]
-pub struct TableGrid {
+pub(crate) struct TableGrid {
     pub bbox: Rect,
     pub xs: Vec<f32>,
     pub ys: Vec<f32>,
@@ -30,10 +30,11 @@ pub struct TableGrid {
 }
 
 impl TableGrid {
-    pub fn rows(&self) -> usize {
+    pub(crate) fn rows(&self) -> usize {
         self.ys.len() - 1
     }
-    pub fn cols(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn cols(&self) -> usize {
         self.xs.len() - 1
     }
 }
@@ -43,7 +44,7 @@ const TOL: f32 = 2.5;
 /// 單頁框線超過此數量就不做表格偵測（避免網底花紋等耗時）
 const MAX_RULINGS: usize = 4000;
 
-pub fn detect(rulings: &[Ruling], page: Rect) -> Vec<TableGrid> {
+pub(crate) fn detect(rulings: &[Ruling], page: Rect) -> Vec<TableGrid> {
     if rulings.len() > MAX_RULINGS {
         return Vec::new();
     }
@@ -109,7 +110,7 @@ pub fn detect(rulings: &[Ruling], page: Rect) -> Vec<TableGrid> {
 }
 
 /// 所有表格，包含以垂直分隔線分成左右的內容。
-pub fn find(rulings: &[Ruling], texts: &[Rect], page: Rect) -> Vec<TableGrid> {
+pub(crate) fn find(rulings: &[Ruling], texts: &[Rect], page: Rect) -> Vec<TableGrid> {
     let mut grids = detect(rulings, page);
     if rulings.len() > MAX_RULINGS {
         return grids;
@@ -182,7 +183,7 @@ fn divided(mut lines: Vec<Ruling>, texts: &[Rect], page: Rect) -> Option<TableGr
 }
 
 /// 儲存格四邊實際畫出的線。
-pub fn borders(rulings: &[Ruling], grid: &TableGrid, cell: &GridCell) -> Borders {
+pub(crate) fn borders(rulings: &[Ruling], grid: &TableGrid, cell: &GridCell) -> Borders {
     let find = |horizontal: bool, at: f32, middle: f32| -> Option<Line> {
         rulings
             .iter()

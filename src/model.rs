@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 /// 左上角與右下角座標組成的矩形。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct Rect {
+pub(crate) struct Rect {
     pub x0: f32,
     pub y0: f32,
     pub x1: f32,
@@ -13,7 +13,7 @@ pub struct Rect {
 
 impl Rect {
     /// 由任意兩個對角建立，自動排序座標。
-    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
+    pub(crate) fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
         Rect {
             x0: x0.min(x1),
             y0: y0.min(y1),
@@ -23,33 +23,33 @@ impl Rect {
     }
 
     /// 寬度。
-    pub fn width(&self) -> f32 {
+    pub(crate) fn width(&self) -> f32 {
         self.x1 - self.x0
     }
 
     /// 高度。
-    pub fn height(&self) -> f32 {
+    pub(crate) fn height(&self) -> f32 {
         self.y1 - self.y0
     }
 
     /// 面積。
-    pub fn area(&self) -> f32 {
+    pub(crate) fn area(&self) -> f32 {
         self.width() * self.height()
     }
 
     /// 中心的 x 座標。
-    pub fn cx(&self) -> f32 {
+    pub(crate) fn cx(&self) -> f32 {
         f32::midpoint(self.x0, self.x1)
     }
 
     /// 中心的 y 座標。
-    pub fn cy(&self) -> f32 {
+    pub(crate) fn cy(&self) -> f32 {
         f32::midpoint(self.y0, self.y1)
     }
 
     /// 同時包含兩者的最小矩形。
     #[must_use]
-    pub fn union(&self, o: &Rect) -> Rect {
+    pub(crate) fn union(&self, o: &Rect) -> Rect {
         Rect {
             x0: self.x0.min(o.x0),
             y0: self.y0.min(o.y0),
@@ -59,11 +59,11 @@ impl Rect {
     }
 
     /// 點是否落在矩形內。
-    pub fn contains_point(&self, x: f32, y: f32) -> bool {
+    pub(crate) fn contains_point(&self, x: f32, y: f32) -> bool {
         x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
     }
     /// 兩矩形是否相交（含 `pad` 容差）
-    pub fn intersects(&self, o: &Rect, pad: f32) -> bool {
+    pub(crate) fn intersects(&self, o: &Rect, pad: f32) -> bool {
         self.x0 - pad <= o.x1
             && o.x0 - pad <= self.x1
             && self.y0 - pad <= o.y1
@@ -72,12 +72,12 @@ impl Rect {
 
     /// 四邊向外擴張。
     #[must_use]
-    pub fn expand(&self, pad: f32) -> Rect {
+    pub(crate) fn expand(&self, pad: f32) -> Rect {
         Rect::new(self.x0 - pad, self.y0 - pad, self.x1 + pad, self.y1 + pad)
     }
 
     /// 完整包含另一個矩形（含 `pad` 容差）。
-    pub fn contains(&self, o: &Rect, pad: f32) -> bool {
+    pub(crate) fn contains(&self, o: &Rect, pad: f32) -> bool {
         self.x0 - pad <= o.x0
             && self.y0 - pad <= o.y0
             && self.x1 + pad >= o.x1
@@ -91,7 +91,7 @@ impl Rect {
     clippy::struct_excessive_bools,
     reason = "粗斜體、底線及空白為彼此獨立的呈現屬性"
 )]
-pub struct Glyph {
+pub(crate) struct Glyph {
     pub ch: char,
     pub bbox: Rect,
     pub baseline: f32,
@@ -117,7 +117,7 @@ pub struct Glyph {
 
 /// 圖上的一行可編輯文字。
 #[derive(Debug, Clone, PartialEq)]
-pub struct Label {
+pub(crate) struct Label {
     /// 旋轉前的範圍，以中心為軸旋轉。
     pub bbox: Rect,
     /// 順時針角度。
@@ -127,7 +127,7 @@ pub struct Label {
 
 /// 圖片與文字的相對關係。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Placement {
+pub(crate) enum Placement {
     /// 自成一段。
     #[default]
     Flow,
@@ -143,7 +143,7 @@ pub enum Placement {
 
 /// 圖片與圖上的文字。
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct Figure {
+pub(crate) struct Figure {
     pub bbox: Rect,
     /// [`Prepared::pictures`](crate::convert::Prepared::pictures) 的索引。只有文字時為 `None`。
     pub picture: Option<usize>,
@@ -155,7 +155,7 @@ pub struct Figure {
 
 /// 水平或垂直的線段（表格框線候選）
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Ruling {
+pub(crate) struct Ruling {
     pub x0: f32,
     pub y0: f32,
     pub x1: f32,
@@ -165,7 +165,7 @@ pub struct Ruling {
 
 /// 線條的粗細與顏色。
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Line {
+pub(crate) struct Line {
     /// 寬度（pt）。
     pub width: f32,
     pub color: [u8; 3],
@@ -182,7 +182,7 @@ impl Default for Line {
 
 impl Ruling {
     /// 水平線，兩端自動排序。
-    pub fn horizontal(y: f32, xa: f32, xb: f32) -> Self {
+    pub(crate) fn horizontal(y: f32, xa: f32, xb: f32) -> Self {
         Ruling {
             x0: xa.min(xb),
             y0: y,
@@ -193,7 +193,7 @@ impl Ruling {
     }
 
     /// 垂直線，兩端自動排序。
-    pub fn vertical(x: f32, ya: f32, yb: f32) -> Self {
+    pub(crate) fn vertical(x: f32, ya: f32, yb: f32) -> Self {
         Ruling {
             x0: x,
             y0: ya.min(yb),
@@ -205,24 +205,24 @@ impl Ruling {
 
     /// 指定粗細與顏色。
     #[must_use]
-    pub fn styled(self, line: Line) -> Self {
+    pub(crate) fn styled(self, line: Line) -> Self {
         Self { line, ..self }
     }
 
     /// 水平延伸是否大於垂直延伸。
-    pub fn is_horizontal(&self) -> bool {
+    pub(crate) fn is_horizontal(&self) -> bool {
         (self.y1 - self.y0).abs() < (self.x1 - self.x0).abs()
     }
 
     /// 涵蓋的範圍，不含線寬。
-    pub fn bbox(&self) -> Rect {
+    pub(crate) fn bbox(&self) -> Rect {
         Rect::new(self.x0, self.y0, self.x1, self.y1)
     }
 }
 
 /// 版面分析前的頁面內容。
 #[derive(Debug, Clone, Default)]
-pub struct PageData {
+pub(crate) struct PageData {
     pub width: f32,
     pub height: f32,
     pub glyphs: Vec<Glyph>,
@@ -241,7 +241,7 @@ pub struct PageData {
 
 /// 段落對齊方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Align {
+pub(crate) enum Align {
     #[default]
     Left,
     Center,
@@ -251,7 +251,7 @@ pub enum Align {
 
 /// [`Run`] 代表的內容。
 #[derive(Debug, Clone, PartialEq, Default)]
-pub enum RunKind {
+pub(crate) enum RunKind {
     #[default]
     Text,
     /// 定位點。有值時為下一段文字在頁面上的起點（pt）。
@@ -269,7 +269,7 @@ pub enum RunKind {
     clippy::struct_excessive_bools,
     reason = "粗斜體、底線及刪除線為彼此獨立的呈現屬性"
 )]
-pub struct Run {
+pub(crate) struct Run {
     pub kind: RunKind,
     /// 定位點與圖片為空字串。
     pub text: String,
@@ -289,12 +289,12 @@ pub struct Run {
 
 impl Run {
     /// 此 Run 代表一個定位點。
-    pub fn is_tab(&self) -> bool {
+    pub(crate) fn is_tab(&self) -> bool {
         matches!(self.kind, RunKind::Tab(_))
     }
 
     /// 樣式與種類相同，文字可以合併。
-    pub fn joins(&self, other: &Run) -> bool {
+    pub(crate) fn joins(&self, other: &Run) -> bool {
         self.kind == RunKind::Text
             && other.kind == RunKind::Text
             && self.font == other.font
@@ -312,7 +312,7 @@ impl Run {
 
 /// 清單項目的標記。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Marker {
+pub(crate) enum Marker {
     Bullet(char),
     /// 阿拉伯數字與其後的符號，例如 `1.`。
     Number {
@@ -323,7 +323,7 @@ pub enum Marker {
 
 /// 清單項目。
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ListItem {
+pub(crate) struct ListItem {
     /// 文件內的清單編號，由 0 起算。相同者為同一清單。
     pub list: usize,
     pub marker: Marker,
@@ -335,7 +335,7 @@ pub struct ListItem {
 
 /// 一個段落。
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct Paragraph {
+pub(crate) struct Paragraph {
     pub runs: Vec<Run>,
     pub align: Align,
     /// 1..=3 表示標題層級
@@ -366,7 +366,7 @@ pub struct Paragraph {
 
 /// 段落各行的水平範圍（pt）。沒有資料時都是零。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct Reach {
+pub(crate) struct Reach {
     /// 第一行第一個詞的寬度。
     pub first_word: f32,
     /// 最寬一行的寬度。
@@ -380,7 +380,7 @@ pub struct Reach {
 
 impl Paragraph {
     /// 串接所有文字，定位點以 `\t` 表示，不含清單標記與圖片。
-    pub fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.runs
             .iter()
             .map(|r| if r.is_tab() { "\t" } else { r.text.as_str() })
@@ -388,7 +388,7 @@ impl Paragraph {
     }
 
     /// 沒有文字、定位點與圖片。
-    pub fn is_blank(&self) -> bool {
+    pub(crate) fn is_blank(&self) -> bool {
         self.runs
             .iter()
             .all(|r| r.kind == RunKind::Text && r.text.trim().is_empty())
@@ -397,7 +397,7 @@ impl Paragraph {
 
 /// 表格儲存格的垂直合併狀態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VMerge {
+pub(crate) enum VMerge {
     #[default]
     None,
     Restart,
@@ -406,7 +406,7 @@ pub enum VMerge {
 
 /// 儲存格四邊的框線。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct Borders {
+pub(crate) struct Borders {
     pub top: Option<Line>,
     pub right: Option<Line>,
     pub bottom: Option<Line>,
@@ -415,7 +415,7 @@ pub struct Borders {
 
 /// 表格儲存格。
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct Cell {
+pub(crate) struct Cell {
     pub col_span: usize,
     pub vmerge: VMerge,
     pub shading: Option<[u8; 3]>,
@@ -426,14 +426,14 @@ pub struct Cell {
 
 /// 表格列。
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct Row {
+pub(crate) struct Row {
     pub height: f32,
     pub cells: Vec<Cell>,
 }
 
 /// 表格。
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct Table {
+pub(crate) struct Table {
     pub bbox: Rect,
     pub col_widths: Vec<f32>,
     pub rows: Vec<Row>,
@@ -445,14 +445,14 @@ pub struct Table {
 
 /// 段落之間的水平分隔線。
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Separator {
+pub(crate) struct Separator {
     pub ruling: Ruling,
     pub space_before: f32,
 }
 
 /// 頁面上的一個區塊。
 #[derive(Debug, Clone, PartialEq)]
-pub enum Block {
+pub(crate) enum Block {
     Paragraph(Paragraph),
     Table(Table),
     Separator(Separator),
@@ -460,7 +460,7 @@ pub enum Block {
 
 /// 一頁分析後的版面。
 #[derive(Debug, Clone, Default)]
-pub struct PageLayout {
+pub(crate) struct PageLayout {
     pub width: f32,
     pub height: f32,
     /// 內容區域（用於推算頁邊界）

@@ -4,7 +4,7 @@ use crate::model::{Glyph, Rect, Run, RunKind};
 
 /// 一個行片段：同一基線、間距正常的一串字元
 #[derive(Debug, Clone)]
-pub struct Line {
+pub(crate) struct Line {
     pub bbox: Rect,
     pub baseline: f32,
     pub size: f32,
@@ -21,28 +21,28 @@ pub struct Line {
 const HEADS: usize = 8;
 
 impl Line {
-    pub fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.runs
             .iter()
             .map(|r| if r.is_tab() { "\t" } else { r.text.as_str() })
             .collect()
     }
 
-    pub fn has_tab(&self) -> bool {
+    pub(crate) fn has_tab(&self) -> bool {
         self.runs.iter().any(Run::is_tab)
     }
 
-    pub fn first_char(&self) -> Option<char> {
+    pub(crate) fn first_char(&self) -> Option<char> {
         self.runs.iter().find_map(|r| r.text.chars().next())
     }
-    pub fn last_char(&self) -> Option<char> {
+    pub(crate) fn last_char(&self) -> Option<char> {
         self.runs.iter().rev().find_map(|r| r.text.chars().last())
     }
 }
 
 /// 中日韓字元（不以空白分詞）
 #[expect(clippy::as_conversions, reason = "沿用相容版面的小數與取樣換算")]
-pub fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(c as u32,
         0x2E80..=0x2FDF | 0x3000..=0x30FF | 0x3100..=0x312F | 0x31A0..=0x31FF |
         0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF |
@@ -55,7 +55,7 @@ const SCRIPT: f32 = 0.8;
 /// 切成不同片段的最小間距（以字級倍數計）
 const SEGMENT_GAP: f32 = 1.8;
 
-pub fn build_lines(glyphs: &[&Glyph]) -> Vec<Line> {
+pub(crate) fn build_lines(glyphs: &[&Glyph]) -> Vec<Line> {
     segments(glyphs, Region::Plain)
 }
 

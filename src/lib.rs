@@ -72,14 +72,17 @@
 pub mod convert;
 pub mod edit;
 mod error;
+mod extract;
 mod fonts;
 pub mod info;
 mod jpg;
-pub mod model;
+mod layout;
+mod model;
 pub mod output;
 pub mod pages;
 mod pictures;
 mod png;
+mod raw_page;
 pub mod reader;
 #[cfg(test)]
 mod testing;
@@ -100,11 +103,3 @@ pub use stardust_sea_pdf_engine::{DecryptWarning, InstalledFonts, Password, Pass
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
-
-// 轉換流程的內部階段，不屬於穩定介面。
-#[doc(hidden)]
-pub mod extract;
-#[doc(hidden)]
-pub mod layout;
-#[doc(hidden)]
-pub mod raw_page;

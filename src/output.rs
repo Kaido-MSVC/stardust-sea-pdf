@@ -215,7 +215,7 @@ pub fn write_text<W: Write>(
                 out.write_all(b"\n").map_err(failed)?;
                 first_error.get_or_insert(error);
                 unread += 1;
-                let causes = reader.blank_warnings(page)?.into_iter();
+                let causes = reader.unread_page_warnings(page)?.into_iter();
                 causes.map(WarningCause::of_page).collect::<Vec<_>>()
             }
             Err(error) => return Err(error),
@@ -499,7 +499,7 @@ fn check_extension(target: &Path, extension: &str) -> crate::Result<()> {
 /// # Errors
 ///
 /// 取消、目標已存在、檔案系統不支援或寫入失敗。
-pub fn commit(
+pub(crate) fn commit(
     target: &Path,
     cancel: &AtomicBool,
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
