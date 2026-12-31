@@ -23,6 +23,7 @@ mod password;
 mod render;
 pub mod syntax;
 pub mod text;
+mod writer;
 
 pub use buffers::{Buffer, BufferUsage, MAX_MANAGED_BYTES};
 pub use decrypt::{DecryptError, DecryptWarning, MAX_DECRYPTED_BYTES};
