@@ -4,9 +4,40 @@
 
 ## 目前狀態
 
-- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，輸出解密後的 PDF 見 [ADR-031](docs/adr/ADR-031.md)，CMap 與合成粗體見 [ADR-032](docs/adr/ADR-032.md)，文字 API 與文件資訊見 [ADR-033](docs/adr/ADR-033.md)，頁面操作見 [ADR-034](docs/adr/ADR-034.md)，支援範圍見 [README](README.md)。
+- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，輸出解密後的 PDF 見 [ADR-031](docs/adr/ADR-031.md)，CMap 與合成粗體見 [ADR-032](docs/adr/ADR-032.md)，文字 API 與文件資訊見 [ADR-033](docs/adr/ADR-033.md)，頁面操作見 [ADR-034](docs/adr/ADR-034.md)，其餘漸層、合成斜體與表單外觀見 [ADR-035](docs/adr/ADR-035.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
 - 標籤 v0.1.0 至 v0.15.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 0.16 的變更（尚未發布）
+
+補齊類型 1、4、5、6、7 的漸層，已安裝字型沒有斜體時合成斜體，並由欄位值產生缺少或過期的表單外觀。規則與比較結果見 [ADR-035](docs/adr/ADR-035.md)。
+
+27 份測試檔的 996 個輸出與 0.15.0 逐位元組相同，時間與峰值記憶體也相同。執行檔由 5,969,920 增加為 6,173,184 位元組（約 199 KiB）。
+
+### 架構
+
+- 引擎 `appearance`：只負責排版，輸入欄位的樣式與 `Faces`（可用的字型），輸出 form `XObject` 的內容、字型、`BBox` 與 `Matrix`。日後填寫表單時可將同一份結果寫入檔案。
+- 引擎 `content/widget`：讀取欄位屬性、選擇字型並執行產生的內容。`content/annotation` 決定保留、補充或取代現有的外觀。
+- 引擎 `content/mesh` 解析網格，`render/page/layer/mesh` 繪製。
+- 引擎 `font/slant` 傾斜輪廓，`font/marks` 是核取符號的輪廓。
+- `scripts/gaps` 產生與 PDFium 的對照圖，輸出到 `target/gaps`，不提交。
+
+### 公開介面的變化
+
+| 項目 | 內容 |
+|---|---|
+| `FontSubstitution` | 新增 `synthetic_italic` |
+| `WarningCause` | 新增 `PartialShading` |
+| `Gradient` | 新增 `Function` 與 `Mesh`。這個列舉沒有標記 `non_exhaustive`，逐一比對所有變體的程式需要補上 |
+| `Shading` | 新增 `average` |
+
+沒有移除或改變既有的函式。
+
+### pdfword 升級時要注意的地方
+
+1. 沒有外觀的欄位以前只有警告，現在會出現在圖片與文字中，`MissingAppearance` 與 `StaleAppearance` 因此變少。
+2. 顯示替代字型時，`synthetic_italic` 為 `true` 的項目可標示為合成斜體，兩者都為 `true` 時是合成粗斜體。
+3. 密碼欄位只輸出星號。
 
 ## 0.15.0 的變更
 
@@ -558,6 +589,7 @@ pwsh -File scripts/fuzz.ps1 -Target decrypt -Seconds 180
 pwsh -File scripts/fuzz.ps1 -Target cmap -Seconds 180
 pwsh -File scripts/fuzz.ps1 -Target reader -Seconds 180
 pwsh -File scripts/fuzz.ps1 -Target edit -Seconds 420
+pwsh -File scripts/fuzz.ps1 -Target generated -Seconds 240
 ```
 
 Visual Studio 正在更新時，腳本會找不到 AddressSanitizer 的執行環境，可用 `-AsanDir` 指定。
@@ -570,7 +602,9 @@ Visual Studio 正在更新時，腳本會找不到 AddressSanitizer 的執行環
 
 - 未嵌入的直排字型不替代。表 118 以外的 CMap（例如 UTF-8 與 `UniJIS2004`）、Adobe-KR 與 Adobe-Manga1 不支援。
 - 字集為 Identity 或不明，而且沒有 `ToUnicode` 的字型仍取不出文字。
-- 不合成斜體。「名稱,BoldItalic」只在找得到「名稱,Italic」時合成粗體。
+- 合成斜體固定為 12°，不採用描述子的 `ItalicAngle`。
+- 產生的欄位外觀不處理由右到左與需要組字的文字，也不套用 JavaScript 的格式。
+- 網格漸層的邊緣沒有反鋸齒，Lab、CMYK 與多分量 DeviceN 的中間色是近似值。
 - 合成粗體的筆畫交叉處沒有保留空白的規則，筆畫極密的字在小字級仍可能糊在一起。
 - 輸出解密檔時，不保留增量更新的舊版本、trailer 的自訂項目與無法到達的物件。數位簽章會失效。可到達的物件有任何一個無法讀取時整份失敗。
 - 只加密附件的檔案，開啟時仍要求密碼。
@@ -605,7 +639,7 @@ Visual Studio 正在更新時，腳本會找不到 AddressSanitizer 的執行環
 | 0.13 | 預先定義的 CMap、合成粗體（已發布） |
 | 0.14 | 文字 API（逐字座標、搜尋、選取、反白矩形）、文件資訊（書籤、內部連結、標題與作者、頁面標籤、附件）（已發布） |
 | 0.15 | 合併、分割、刪除、重排、旋轉頁面（已發布） |
-| 0.16 | 其餘漸層類型、合成斜體、產生缺少的表單外觀 |
+| 0.16 | 其餘漸層類型、合成斜體、產生缺少的表單外觀（已完成，尚未發布） |
 | 1.0 | 不加新功能，只整理並凍結公開介面 |
 | 1.x | 表單填寫、新增註解、註解平面化，之後再評估頁面內容編輯 |
 
