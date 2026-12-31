@@ -31,7 +31,7 @@ use crate::{Error, Result};
 use super::hint::Interpreter;
 use super::installed::Loaded;
 use super::type1::Type1;
-use super::{bolden, name, with_value};
+use super::{bolden, name, slant, with_value};
 
 #[derive(Debug)]
 pub(super) struct Embedded {
@@ -203,6 +203,10 @@ impl Embedded {
             if font.synthetic_bold {
                 pen.path = bolden::embolden(&pen.path, *units, pool, cancel)?;
                 // 加粗後的座標不再來自字型程式。
+                (pen.extra, pen.lattice) = (f64::INFINITY, false);
+            }
+            if font.synthetic_italic {
+                slant::slant(&mut pen.path, cancel)?;
                 (pen.extra, pen.lattice) = (f64::INFINITY, false);
             }
         }

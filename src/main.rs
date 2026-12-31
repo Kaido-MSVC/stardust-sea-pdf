@@ -144,14 +144,15 @@ fn print_page(mut out: impl Write, page: &PageReport) -> io::Result<()> {
     }
     for used in &page.substitutions {
         let (requested, installed) = (&used.requested, &used.installed);
-        let bold = if used.synthetic_bold {
-            "（合成粗體）"
-        } else {
-            ""
+        let style = match (used.synthetic_bold, used.synthetic_italic) {
+            (true, true) => "（合成粗斜體）",
+            (true, false) => "（合成粗體）",
+            (false, true) => "（合成斜體）",
+            (false, false) => "",
         };
         writeln!(
             out,
-            "第 {number} 頁替代字型：{requested} → {installed}{bold}"
+            "第 {number} 頁替代字型：{requested} → {installed}{style}"
         )?;
     }
     for warning in &page.warnings {

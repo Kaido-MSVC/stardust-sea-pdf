@@ -8,6 +8,7 @@ mod embedded;
 mod hint;
 pub(crate) mod installed;
 mod names;
+mod slant;
 mod standard;
 mod type1;
 
@@ -72,6 +73,7 @@ pub(crate) enum Absence {
     Substituted {
         installed: String,
         synthetic_bold: bool,
+        synthetic_italic: bool,
     },
 }
 
@@ -272,6 +274,7 @@ impl Font {
         self.absence = Absence::Substituted {
             installed: found.name.clone(),
             synthetic_bold: found.synthetic_bold,
+            synthetic_italic: found.synthetic_italic,
         };
         // 沒有 Encoding 的 TrueType 字型以字型內建的對照為準。
         let builtin = field(dict, b"Encoding").is_none()

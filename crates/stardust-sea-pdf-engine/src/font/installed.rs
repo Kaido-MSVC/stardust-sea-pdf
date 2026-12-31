@@ -74,6 +74,8 @@ pub struct FontSubstitution {
     pub installed: String,
     /// 已安裝的字型不是粗體，由程式加粗筆畫。
     pub synthetic_bold: bool,
+    /// 已安裝的字型不是斜體，由程式傾斜字形。
+    pub synthetic_italic: bool,
 }
 
 #[derive(Debug)]
@@ -101,6 +103,8 @@ pub(crate) struct Loaded {
     pub(super) name: String,
     /// 字型本身不是粗體，繪製時須加粗。
     pub(super) synthetic_bold: bool,
+    /// 字型本身不是斜體，繪製時須傾斜。
+    pub(super) synthetic_italic: bool,
 }
 
 /// 同一份文件已讀入的字型檔。
@@ -153,8 +157,8 @@ impl InstalledFonts {
 
     /// 依 PDF 的字型名稱尋找並讀入字型。沒有相符的項目時為 `None`。
     ///
-    /// 名稱要求粗體而沒有粗體時，使用同名的一般字型並標示合成粗體。`declared` 是描述子
-    /// 宣告的樣式。
+    /// 名稱要求粗體或斜體而沒有時，使用同名的其他字型並標示缺少的樣式，見 ADR-035。
+    /// `declared` 是描述子宣告的樣式。
     ///
     /// 找到但無法讀取時回報 [`Error::Render`]。
     pub(crate) fn load(
@@ -171,15 +175,27 @@ impl InstalledFonts {
             names.iter().find_map(|name| index.faces.get(name))
         };
         let (face, wanted) = if let Some(face) = find(name) {
-            // 名稱已指明粗體時，相符的字型就是所要的字型。
-            let named = name
-                .windows(4)
-                .any(|part| part.eq_ignore_ascii_case(b"bold"));
-            (face, declared.bold && !named)
-        } else if let Some(face) = lighter(name).and_then(|name| find(&name)) {
-            (face, true)
+            // 名稱已指明樣式時，相符的字型就是所要的字型。
+            let named = |style: &[u8]| {
+                name.windows(style.len())
+                    .any(|part| part.eq_ignore_ascii_case(style))
+            };
+            let wanted = FontStyle {
+                bold: declared.bold && !named(b"bold"),
+                italic: declared.italic && !named(b"italic") && !named(b"oblique"),
+            };
+            (face, wanted)
         } else {
-            return Ok(None);
+            let mut plainer = plainer(name).into_iter();
+            let Some((face, lost)) = plainer.find_map(|(name, lost)| Some((find(&name)?, lost)))
+            else {
+                return Ok(None);
+            };
+            let wanted = FontStyle {
+                bold: lost.bold || declared.bold,
+                italic: lost.italic || declared.italic,
+            };
+            (face, wanted)
         };
         let data = if let Some(data) = files.get(&face.file) {
             Rc::clone(data)
@@ -190,8 +206,16 @@ impl InstalledFonts {
             files.insert(face.file, Rc::clone(&data));
             data
         };
+        let actual = if wanted.bold || wanted.italic {
+            FontRef::from_index(&data, face.index)
+                .map(|font| super::embedded::face_style(&font))
+                .unwrap_or_default()
+        } else {
+            FontStyle::default()
+        };
         Ok(Some(Loaded {
-            synthetic_bold: wanted && !is_bold(&data, face.index),
+            synthetic_bold: wanted.bold && !actual.bold,
+            synthetic_italic: wanted.italic && !actual.italic,
             data,
             index: face.index,
             name: face.name.to_string(),
@@ -199,17 +223,24 @@ impl InstalledFonts {
     }
 }
 
-/// 去掉名稱要求的粗體，其餘樣式保留。沒有要求粗體時為 `None`。
-fn lighter(name: &[u8]) -> Option<Vec<u8>> {
-    if let Some(family) = name.strip_suffix(b",Bold") {
-        return Some(family.to_vec());
+/// 去掉名稱要求的部分樣式，依序為優先使用的名稱與因此缺少的樣式。
+fn plainer(name: &[u8]) -> Vec<(Vec<u8>, FontStyle)> {
+    let style = |bold, italic| FontStyle { bold, italic };
+    if let Some(family) = name.strip_suffix(b",BoldItalic") {
+        // 真正的斜體字形與一般字形不同，粗體則相近，因此先保留斜體。
+        return vec![
+            ([family, b",Italic"].concat(), style(true, false)),
+            ([family, b",Bold"].concat(), style(false, true)),
+            (family.to_vec(), style(true, true)),
+        ];
     }
-    let family = name.strip_suffix(b",BoldItalic")?;
-    Some([family, b",Italic"].concat())
-}
-
-fn is_bold(data: &[u8], index: u32) -> bool {
-    FontRef::from_index(data, index).is_ok_and(|font| super::embedded::face_style(&font).bold)
+    if let Some(family) = name.strip_suffix(b",Bold") {
+        return vec![(family.to_vec(), style(true, false))];
+    }
+    if let Some(family) = name.strip_suffix(b",Italic") {
+        return vec![(family.to_vec(), style(false, true))];
+    }
+    Vec::new()
 }
 
 /// 依序嘗試的索引名稱。

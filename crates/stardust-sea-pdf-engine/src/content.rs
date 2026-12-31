@@ -847,6 +847,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
         let Absence::Substituted {
             installed,
             synthetic_bold,
+            synthetic_italic,
         } = font.absence()
         else {
             return Ok(());
@@ -856,6 +857,7 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             requested,
             installed: installed.clone(),
             synthetic_bold: *synthetic_bold,
+            synthetic_italic: *synthetic_italic,
         };
         if self.substitutions.contains(&used) {
             return Ok(());

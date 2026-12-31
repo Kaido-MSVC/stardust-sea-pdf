@@ -1,4 +1,4 @@
-//! 以已安裝的一般字型合成粗體。
+//! 以已安裝的一般字型合成粗體與斜體。
 
 use std::sync::Arc;
 
@@ -9,12 +9,14 @@ use crate::content::{Event, PathSegment};
 
 const OTF: &[u8] = include_bytes!("../../../../tests/fixtures/p3-font/test.otf");
 const FORCE_BOLD: u32 = 1 << 18;
+const ITALIC_FLAG: u32 = 1 << 6;
 
 /// 一個字的結果。
 #[derive(Debug, PartialEq)]
 struct Drawn {
     installed: String,
     synthetic: bool,
+    slanted: bool,
     /// 輪廓的左、下、右、上，單位為千分之一字身。
     bounds: [f64; 4],
     advance: f64,
@@ -56,6 +58,7 @@ fn drawn(
     Some(Drawn {
         installed: used.installed.clone(),
         synthetic: used.synthetic_bold,
+        slanted: used.synthetic_italic,
         bounds,
         advance: text.cluster.advance_pt,
     })
@@ -95,10 +98,10 @@ fn missing_bold_names_fall_back_to_the_regular_face() {
         // 有真正的粗體時不合成。
         ("RealSans,Bold", Some(("RealSans-Bd", false))),
         ("Helvetica,Bold", Some(("Arial-BoldMT", false))),
-        // 粗斜體只由斜體合成，斜體不合成。
+        // 粗斜體先由斜體合成。
         ("LeanSans,BoldItalic", Some(("LeanSans-It", true))),
-        ("SomeSans,BoldItalic", None),
-        ("SomeSans,Italic", None),
+        ("SomeSans,BoldItalic", Some(("SomeSans-Regular", true))),
+        ("SomeSans,Italic", Some(("SomeSans-Regular", false))),
         ("LeanSans,Bold", None),
         ("Unknown,Bold", None),
         // 字尾在 Big5 與別名比對之前去掉。
@@ -198,4 +201,69 @@ fn composite_fonts_are_emboldened_but_embedded_ones_are_not() {
         })
     };
     assert_eq!(bounds(32), bounds(32 | FORCE_BOLD));
+}
+
+/// 斜體與粗斜體的尋找順序，以及真正的斜體優先。
+#[test]
+fn missing_italics_are_slanted() {
+    let folder = Folder::with(&[
+        ("a.ttf", font("Some Sans", "SomeSans-Regular", 0, "A")),
+        ("b.ttf", font("Real Sans", "RealSans-Regular", 0, "A")),
+        ("c.ttf", font("Real Sans", "RealSans-It", ITALIC, "A")),
+        ("d.ttf", font("Dark Sans", "DarkSans-Regular", 0, "A")),
+        ("e.ttf", font("Dark Sans", "DarkSans-Bd", BOLD, "A")),
+        ("f.ttf", font("標楷體", "Kai", 0, "A")),
+        ("g.ttf", font("Tilted", "Tilted", ITALIC, "A")),
+    ]);
+    let fonts = folder.fonts();
+    for (name, flags, expected) in [
+        ("SomeSans,Italic", 0, ("SomeSans-Regular", false, true)),
+        ("SomeSans,BoldItalic", 0, ("SomeSans-Regular", true, true)),
+        ("RealSans,Italic", 0, ("RealSans-It", false, false)),
+        ("RealSans,BoldItalic", 0, ("RealSans-It", true, false)),
+        ("DarkSans,BoldItalic", 0, ("DarkSans-Bd", false, true)),
+        ("DFKai-SB,Italic", 0, ("Kai", false, true)),
+        // 只有描述子標示斜體。
+        ("SomeSans", ITALIC_FLAG, ("SomeSans-Regular", false, true)),
+        (
+            "SomeSans,Bold",
+            ITALIC_FLAG,
+            ("SomeSans-Regular", true, true),
+        ),
+        ("Tilted", ITALIC_FLAG, ("Tilted", false, false)),
+        ("SomeSans", 0, ("SomeSans-Regular", false, false)),
+    ] {
+        let found = drawn(&simple(name, &descriptor(flags, 400)), "(A)", &[], &fonts);
+        let found = found.expect(name);
+        let found = (found.installed.as_str(), found.synthetic, found.slanted);
+        assert_eq!(found, expected, "{name}");
+    }
+}
+
+/// 傾斜以基線為軸，字寬與高度不變，粗斜體同時套用兩者。
+#[test]
+fn slanting_keeps_the_baseline_and_the_advance() {
+    let skew = 12_f64.to_radians().tan();
+    for source in [FONT, OTF] {
+        let folder = Folder::with(&[("a.ttf", weighted(source, "Plain", 400))]);
+        let fonts = folder.fonts();
+        let shape = |name: &str| drawn(&simple(name, ""), "(A)", &[], &fonts).expect(name);
+        for (upright, slanted) in [
+            ("Plain", "Plain,Italic"),
+            ("Plain,Bold", "Plain,BoldItalic"),
+        ] {
+            let (plain, italic) = (shape(upright), shape(slanted));
+            assert_eq!(plain.advance, italic.advance, "{slanted}");
+            assert_eq!(
+                [plain.bounds[1], plain.bounds[3]],
+                [italic.bounds[1], italic.bounds[3]],
+                "{slanted}"
+            );
+            // 頂端向右移，位移不超過高度乘上斜率。
+            let shift = italic.bounds[2] - plain.bounds[2];
+            let most = plain.bounds[3] * skew;
+            assert!(shift > 0. && shift <= most + 1e-6, "{slanted}：{shift}");
+            assert_eq!(plain.synthetic, italic.synthetic);
+        }
+    }
 }

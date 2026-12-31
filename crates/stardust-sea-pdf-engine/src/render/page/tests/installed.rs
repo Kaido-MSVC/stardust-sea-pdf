@@ -277,7 +277,7 @@ fn only_exact_names_and_the_fixed_aliases_match() {
         ("ABCDEF+SomeSans", Some("SomeSans-Regular")),
         ("SomeSans,Bold", Some("SomeSans-Bd")),
         ("SomeSans,BoldItalic", Some("SomeSans-BdIt")),
-        ("SomeSans,Italic", None),
+        ("SomeSans,Italic", Some("SomeSans-Regular")),
         ("SomeSansNarrow", None),
         ("somesans", None),
         ("Other", None),
