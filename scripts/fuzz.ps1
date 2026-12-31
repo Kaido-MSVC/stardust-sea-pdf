@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Mandatory)]
-    [ValidateSet('open_document', 'open_encrypted', 'decrypt', 'decode_stream', 'jbig2', 'jpx', 'cmap', 'render_font', 'render_type1', 'render_page', 'convert', 'reader')]
+    [ValidateSet('open_document', 'open_encrypted', 'decrypt', 'decode_stream', 'jbig2', 'jpx', 'cmap', 'render_font', 'render_type1', 'render_page', 'convert', 'reader', 'edit')]
     [string]$Target,
 
     [int]$Seconds = 300,
@@ -33,7 +33,7 @@ try {
     New-Item -ItemType Directory -Force $corpus | Out-Null
     $seeds = @(Join-Path 'fuzz/seeds' $Target)
     # 這些目標直接讀取 PDF，瑕疵檔也是種子。
-    if ($Target -in 'open_document', 'convert', 'reader') {
+    if ($Target -in 'open_document', 'convert', 'reader', 'edit') {
         $seeds += 'tests/fixtures/damaged'
     }
     if ($Target -eq 'jbig2') {

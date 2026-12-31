@@ -1,0 +1,41 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Names << /Dests 5 0 R >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Annots [<< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /Dest [4 0 R /FitR 0 0 50 60] >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /Dest (b) >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /Dest /b >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /Dest (missing) >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /Dest [99 0 R /Fit] >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /Dest [1 /Fit] >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /A << /S /URI /URI (https://example.com/a) >> >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /A << /S /URI /URI (two words) >> >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /A << /S /Launch /F (calc.exe) >> >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /A << /S /GoToR /F (a.pdf) /D [0 /Fit] >> >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /A << /S /GoTo >> >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40]  >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /F 2 /Dest [4 0 R /Fit] >><< /Type /Annot /Subtype /Link /Rect [10 20 30 40] /A 5 >>] >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100]  >>
+endobj
+5 0 obj
+<< /Kids [6 0 R 7 0 R 5 0 R 8 0 R] >>
+endobj
+6 0 obj
+<< /Limits [(x) (z)] /Names [(a) [3 0 R /Fit] (b) [4 0 R /FitV 7]] >>
+endobj
+7 0 obj
+(broken)
+endobj
+8 0 obj
+<< /Names [(b) [3 0 R /Fit] 5 [3 0 R /Fit] (c)] >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000009 00000 n 
+0000000084 00000 n 
+0000000147 00000 n 
+0000001275 00000 n 
+0000001347 00000 n 
+0000001400 00000 n 
+0000001485 00000 n 
+0000001509 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R >>
+startxref
+1575
+%%EOF
