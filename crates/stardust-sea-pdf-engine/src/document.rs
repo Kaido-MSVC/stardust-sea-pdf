@@ -127,6 +127,14 @@ pub(crate) fn object_error(resolver: &mut Resolver<'_>, id: ObjectRef, code: Err
     }
 }
 
+/// 頁面實際採用的值來自哪個節點。頁面本身或上層都有可能，沒有有效的值時為 `None`。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Origins {
+    pub(crate) media: Option<ObjectRef>,
+    pub(crate) crop: Option<ObjectRef>,
+    pub(crate) resources: Option<ObjectRef>,
+}
+
 /// 一頁的頁框、資源與內容串流。
 #[derive(Debug)]
 pub struct PageSpec {
@@ -142,7 +150,8 @@ pub struct PageSpec {
     /// 頁面本身的瑕疵。
     warnings: Vec<Warning>,
     /// 頁面物件或內容參照無法讀取，沒有可用的內容。
-    failure: Option<Error>,
+    pub(crate) failure: Option<Error>,
+    pub(crate) origins: Origins,
 }
 
 impl PageSpec {
@@ -424,6 +433,20 @@ impl<'a> PdfDocument<'a> {
     /// 釋放頁面資料，只保留物件的讀取。
     pub(crate) fn into_resolver(self) -> Resolver<'a> {
         self.resolver
+    }
+
+    /// 拆成物件的讀取與頁面清單。
+    pub(crate) fn into_parts(self) -> (Resolver<'a>, Vec<PageSpec>) {
+        (self.resolver, self.pages)
+    }
+
+    pub(crate) fn resolver_mut(&mut self) -> &mut Resolver<'a> {
+        &mut self.resolver
+    }
+
+    /// 頁面清單指到索引沒有列出的物件數。
+    pub(crate) fn unlisted(&self) -> usize {
+        self.unlisted
     }
 
     pub(crate) fn pool(&self) -> Rc<BufferPool> {
@@ -846,6 +869,7 @@ struct Inherited {
     /// 角度不是 90 的倍數，視為不旋轉。
     odd_rotation: bool,
     resources: Option<Resources>,
+    origins: Origins,
 }
 
 struct PageTree<'a> {
@@ -999,7 +1023,7 @@ impl<'a> PageTree<'a> {
         if node.has_stream() {
             return Err(Error::Malformed);
         }
-        let fields = self.inherit(&node.value, dict, inherited)?;
+        let fields = self.inherit(id, &node.value, dict, inherited)?;
         Ok((node.value, fields))
     }
 
@@ -1088,13 +1112,15 @@ impl<'a> PageTree<'a> {
         };
         let mut warnings = Vec::new();
         let rotation = fields.rotate.unwrap_or(Rotation::R0);
+        let mut origins = fields.origins;
         let boxes = fields.media.and_then(|media| {
             let crop = fields.crop.unwrap_or(media);
             // 裁切框無效或與媒體框沒有交集時不裁切。
-            [(media, crop), (media, media)]
+            [(media, crop, origins.crop), (media, media, None)]
                 .into_iter()
-                .find_map(|(media, crop)| {
+                .find_map(|(media, crop, origin)| {
                     let geometry = geometry(media.value, crop.value, unit, rotation)?;
+                    origins.crop = origin;
                     Some((media, crop, geometry))
                 })
         });
@@ -1102,6 +1128,7 @@ impl<'a> PageTree<'a> {
             found
         } else {
             warnings.push(Warning::of(WarningCause::DefaultPageSize));
+            (origins.media, origins.crop) = (None, None);
             let value = [0., 0., 612., 792.];
             let letter = PageBox { value, exact: None };
             let geometry = geometry(value, value, 1., rotation).ok_or(Error::Malformed)?;
@@ -1134,6 +1161,7 @@ impl<'a> PageTree<'a> {
                 visible,
                 warnings,
                 failure,
+                origins,
             },
         )
     }
@@ -1182,6 +1210,7 @@ impl<'a> PageTree<'a> {
 
     fn inherit(
         &mut self,
+        id: ObjectRef,
         owner: &Rc<Value>,
         dict: &Dict,
         previous: &Inherited,
@@ -1207,7 +1236,16 @@ impl<'a> PageTree<'a> {
             }
             None => previous.resources.clone(),
         };
+        let origins = Origins {
+            media: media.map(|_| id).or(previous.origins.media),
+            crop: crop.map(|_| id).or(previous.origins.crop),
+            resources: match field(dict, b"Resources") {
+                Some(_) => resources.as_ref().map(|_| id),
+                None => previous.origins.resources,
+            },
+        };
         Ok(Inherited {
+            origins,
             media: media.or(previous.media),
             crop: crop.or(previous.crop),
             rotate,

@@ -23,7 +23,7 @@ fn documented(byte: u8) -> char {
 }
 
 /// 解讀文字字串，最多 `limit` 個字元。第二個值表示已截斷。無效的部分改為 U+FFFD。
-pub(super) fn text(bytes: &[u8], limit: usize) -> (String, bool) {
+pub(crate) fn text(bytes: &[u8], limit: usize) -> (String, bool) {
     if let Some(units) = bytes.strip_prefix(b"\xfe\xff") {
         return utf16(units, u16::from_be_bytes, limit);
     }

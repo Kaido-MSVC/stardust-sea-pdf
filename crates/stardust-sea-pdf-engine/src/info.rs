@@ -17,6 +17,7 @@ use crate::{Error, Geometry, Result, Rotation};
 
 mod string;
 
+pub(crate) use string::text;
 pub use string::{Date, DateTime};
 
 /// 書籤的數量與階層。
@@ -303,10 +304,10 @@ fn note_info(warnings: &mut Vec<InfoWarning>, part: InfoPart, cause: InfoCause) 
 #[derive(Debug, Default)]
 pub(crate) struct Names {
     /// `Names` 樹，以字串為鍵。
-    strings: HashMap<Vec<u8>, Value>,
+    pub(crate) strings: HashMap<Vec<u8>, Value>,
     /// 舊式的 `Dests` 字典，以名稱為鍵。
-    legacy: HashMap<Vec<u8>, Value>,
-    warnings: Vec<InfoWarning>,
+    pub(crate) legacy: HashMap<Vec<u8>, Value>,
+    pub(crate) warnings: Vec<InfoWarning>,
     lease: Option<Lease>,
 }
 
@@ -317,7 +318,7 @@ pub(crate) struct Walker<'r, 'a> {
     /// 頁面物件的索引。
     index: HashMap<ObjectRef, usize>,
     names: &'r mut Option<Rc<Names>>,
-    warnings: Vec<InfoWarning>,
+    pub(crate) warnings: Vec<InfoWarning>,
     work: usize,
     text: usize,
 }
@@ -687,7 +688,7 @@ impl<'r, 'a> Walker<'r, 'a> {
     }
 
     /// 具名目的地，第一次使用時讀取。
-    fn names(&mut self) -> Result<Rc<Names>> {
+    pub(crate) fn names(&mut self) -> Result<Rc<Names>> {
         if self.names.is_none() {
             let found = self.read_names()?;
             *self.names = Some(Rc::new(found));
@@ -738,7 +739,7 @@ impl<'r, 'a> Walker<'r, 'a> {
     }
 
     /// `Names` 字典內以字串為鍵的樹。
-    fn named(
+    pub(crate) fn named(
         &mut self,
         catalog: &Dict,
         key: &[u8],
@@ -828,7 +829,8 @@ impl<'r, 'a> Walker<'r, 'a> {
         Ok(self.attempt(part, items)?.unwrap_or_default())
     }
 
-    fn page_labels(&mut self, catalog: &Dict) -> Result<Vec<String>> {
+    /// 頁面標籤的範圍，依第一頁排序。
+    pub(crate) fn label_ranges(&mut self, catalog: &Dict) -> Result<Vec<Range>> {
         const PART: InfoPart = InfoPart::PageLabels;
         let Some(tree) = self.present(catalog, b"PageLabels") else {
             return Ok(Vec::new());
@@ -854,10 +856,16 @@ impl<'r, 'a> Walker<'r, 'a> {
             };
             ranges.push(range);
         }
+        ranges.sort_by_key(|range| range.first);
+        Ok(ranges)
+    }
+
+    fn page_labels(&mut self, catalog: &Dict) -> Result<Vec<String>> {
+        const PART: InfoPart = InfoPart::PageLabels;
+        let ranges = self.label_ranges(catalog)?;
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
-        ranges.sort_by_key(|range| range.first);
         let mut labels = Vec::new();
         for page in 0..self.pages.len() {
             let after = ranges.partition_point(|range| range.first <= page);
@@ -1113,12 +1121,12 @@ fn placed(page: usize, geometry: Geometry, kind: &[u8], numbers: [Option<f64>; 4
 }
 
 /// 同一種編號方式的頁面。
-struct Range {
+pub(crate) struct Range {
     /// 由 0 起算的第一頁。
-    first: usize,
-    style: Vec<u8>,
-    prefix: String,
-    start: usize,
+    pub(crate) first: usize,
+    pub(crate) style: Vec<u8>,
+    pub(crate) prefix: String,
+    pub(crate) start: usize,
 }
 
 impl Range {

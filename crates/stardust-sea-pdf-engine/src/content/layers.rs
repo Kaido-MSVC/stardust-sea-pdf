@@ -24,7 +24,7 @@ pub(crate) struct Layers {
 
 impl Layers {
     /// 只採用預設設定 `D` 的 `BaseState`、`ON` 與 `OFF`。
-    fn read(resolver: &mut Resolver<'_>) -> Result<Self> {
+    pub(crate) fn read(resolver: &mut Resolver<'_>) -> Result<Self> {
         let mut layers = Self {
             shown: true,
             exceptions: HashSet::new(),
@@ -91,7 +91,7 @@ impl Layers {
         })
     }
 
-    fn is_shown(&self, id: ObjectRef) -> bool {
+    pub(crate) fn is_shown(&self, id: ObjectRef) -> bool {
         self.shown != self.exceptions.contains(&id)
     }
 }
