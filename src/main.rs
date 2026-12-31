@@ -2,26 +2,27 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::ffi::OsString;
-use std::fs::File;
-use std::io::{self, BufRead, Read, Write};
+use std::ffi::{OsStr, OsString};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use stardust_sea_pdf::edit::read_pdf;
 use stardust_sea_pdf::jpg::Quality;
 use stardust_sea_pdf::pages::{self, PageReport};
 use stardust_sea_pdf::reader::Reader;
 use stardust_sea_pdf::{Password, PasswordTooLong, Result, convert, output, text};
 use stardust_sea_pdf_engine::candidate::Dpi;
 use stardust_sea_pdf_engine::document::{PdfDocument, ReadError};
-use stardust_sea_pdf_engine::{InstalledFonts, Limits, MAX_INPUT_BYTES};
+use stardust_sea_pdf_engine::{InstalledFonts, Limits};
 
+mod arrange;
 mod summary;
 
-const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑> [--password-stdin]\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（--dpi 為圖形轉成圖片的解析度，預設 200）\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts] [--password-stdin]（逐頁輸出 JPG，預設 144 DPI、品質 90。--system-fonts 以已安裝的同名字型繪製未嵌入的字型）\n      stardust-sea-pdf --text <PDF 路徑> <TXT 路徑> [--password-stdin]（輸出 UTF-8 純文字，包含看不見的辨識文字）\n      stardust-sea-pdf --info <PDF 路徑> [--password-stdin]（列出文件資訊、書籤、頁面標籤與附件）\n      stardust-sea-pdf --decrypt <PDF 路徑> <輸出 PDF 路徑> [--password-stdin]（輸出沒有加密的 PDF）\n--password-stdin 由標準輸入讀取一行作為密碼";
+const USAGE: &str = "用法：stardust-sea-pdf --inspect <PDF 路徑> [--password-stdin]\n      stardust-sea-pdf --convert <PDF 路徑> <DOCX 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --odt <PDF 路徑> <ODT 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]\n      stardust-sea-pdf --markdown <PDF 路徑> <MD 路徑> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（--dpi 為圖形轉成圖片的解析度，預設 200）\n      stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--system-fonts] [--password-stdin]（驗收用，逐頁輸出 PNG，預設 144）\n      stardust-sea-pdf --jpg <PDF 路徑> <既有資料夾> [--dpi 144|200|300] [--quality 1-100] [--system-fonts] [--password-stdin]（逐頁輸出 JPG，預設 144 DPI、品質 90。--system-fonts 以已安裝的同名字型繪製未嵌入的字型）\n      stardust-sea-pdf --text <PDF 路徑> <TXT 路徑> [--password-stdin]（輸出 UTF-8 純文字，包含看不見的辨識文字）\n      stardust-sea-pdf --info <PDF 路徑> [--password-stdin]（列出文件資訊、書籤、頁面標籤與附件）\n      stardust-sea-pdf --decrypt <PDF 路徑> <輸出 PDF 路徑> [--password-stdin]（輸出沒有加密的 PDF）\n      stardust-sea-pdf --merge <PDF 路徑> <PDF 路徑>... <輸出 PDF 路徑> [--password-stdin]（依序合併）\n      stardust-sea-pdf --split <PDF 路徑> <既有資料夾> [--every 頁數 | --ranges 頁碼/頁碼/...] [--password-stdin]（分割，預設每頁一份）\n      stardust-sea-pdf --pages <PDF 路徑> <輸出 PDF 路徑> <頁碼> [--delete] [--password-stdin]（依列出的順序輸出頁面，--delete 則刪除列出的頁面）\n      stardust-sea-pdf --rotate <PDF 路徑> <輸出 PDF 路徑> <90|180|270> [--pages 頁碼] [--password-stdin]（順時針旋轉，預設所有頁面）\n頁碼寫成 1-3,5,8- 的形式，8- 表示到最後一頁，3-1 表示反向\n--password-stdin 由標準輸入讀取一行作為密碼，--merge 則每個 PDF 一行，沒有密碼的留空行";
 
 /// 由標準輸入讀取密碼。參數會留在命令記錄與行程清單，因此不接受直接寫出的密碼。
 const PASSWORD: &str = "--password-stdin";
@@ -77,6 +78,22 @@ fn options(rest: &[OsString]) -> Option<Options> {
 
 /// 讀取一行作為密碼，只去掉結尾的換行。
 fn read_password(input: impl BufRead) -> std::result::Result<Password, String> {
+    match read_line(input)? {
+        Line::Password(password) => Ok(password),
+        Line::Blank | Line::End => Err("標準輸入沒有密碼".into()),
+    }
+}
+
+/// 標準輸入的一行。
+enum Line {
+    Password(Password),
+    Blank,
+    /// 已沒有資料。
+    End,
+}
+
+/// 讀取一行密碼。
+fn read_line(input: impl BufRead) -> std::result::Result<Line, String> {
     // 多讀換行與一個位元組，才能分辨剛好到達上限的密碼。
     let limit = u64::try_from(Password::MAX_BYTES + 3).unwrap_or(u64::MAX);
     let mut line = Vec::new();
@@ -87,14 +104,19 @@ fn read_password(input: impl BufRead) -> std::result::Result<Password, String> {
     let text = line.strip_suffix(b"\n").unwrap_or(&line);
     let text = text.strip_suffix(b"\r").unwrap_or(text);
     if text.is_empty() {
-        return Err("標準輸入沒有密碼".into());
+        return Ok(if line.is_empty() {
+            Line::End
+        } else {
+            Line::Blank
+        });
     }
     // 截斷可能落在字元中間，因此先檢查長度。
     if text.len() > Password::MAX_BYTES {
         return Err(PasswordTooLong.to_string());
     }
     let text = std::str::from_utf8(text).map_err(|_| "標準輸入的密碼不是 UTF-8")?;
-    Password::new(text).map_err(|error| error.to_string())
+    let password = Password::new(text).map_err(|error| error.to_string())?;
+    Ok(Line::Password(password))
 }
 
 fn milliseconds(time: Duration) -> f64 {
@@ -277,25 +299,27 @@ fn report(result: std::result::Result<(), impl std::fmt::Display>) -> ExitCode {
     }
 }
 
-/// 最多讀取上限加一個位元組，超過時由解析器拒絕。
-fn read_pdf(path: &Path) -> io::Result<Vec<u8>> {
-    let read_limit = u64::try_from(MAX_INPUT_BYTES + 1).expect("上限加一可表示為 u64");
-    let file = File::open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "需要一般檔案"));
-    }
-    let mut input = Vec::new();
-    // 先配置所需的大小，讀取大檔時不必反覆搬移。
-    let size = usize::try_from(metadata.len().min(read_limit)).unwrap_or(0);
-    input.try_reserve_exact(size.saturating_add(1))?;
-    file.take(read_limit).read_to_end(&mut input)?;
-    Ok(input)
-}
-
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    let (Some(command), Some(path)) = (args.next(), args.next()) else {
+    let Some(command) = args.next() else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let args: Vec<_> = args.collect();
+    if !arrange::handles(&command) {
+        return convert_file(&command, args);
+    }
+    let Some(command) = arrange::Command::parse(&command, &args) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    report(command.run())
+}
+
+/// 只有一個輸入檔、不改變頁面的命令。
+fn convert_file(command: &OsStr, args: Vec<OsString>) -> ExitCode {
+    let mut args = args.into_iter();
+    let Some(path) = args.next() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };

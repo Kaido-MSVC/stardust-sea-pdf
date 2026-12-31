@@ -5,6 +5,8 @@
 //! 加密的檔案以 [`convert::Options::password`] 或 [`pages::Options::password`] 傳入 [`Password`]。
 //! 要另存為沒有加密的 PDF，請用 [`output::commit_decrypted`]。
 //!
+//! 合併、分割、刪除、重排與旋轉頁面見 [`edit`]。
+//!
 //! # 範例
 //!
 //! 將每頁寫成「`photo-001.jpg`」等檔案：
@@ -68,6 +70,7 @@
 #![forbid(unsafe_code)]
 
 pub mod convert;
+pub mod edit;
 mod error;
 mod fonts;
 pub mod info;

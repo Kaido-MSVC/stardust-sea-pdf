@@ -5,7 +5,7 @@ use std::{fmt, io};
 
 use stardust_sea_pdf_engine::candidate::Failure;
 use stardust_sea_pdf_engine::document::ReadError;
-use stardust_sea_pdf_engine::{self as engine, DecryptError};
+use stardust_sea_pdf_engine::{self as engine, DecryptError, EditError};
 
 /// 本函式庫的結果型別。
 pub type Result<T> = std::result::Result<T, Error>;
@@ -39,6 +39,20 @@ pub enum Error {
     Unsupported(Problem),
     /// 超過記憶體、頁數、尺寸等資源上限。
     LimitExceeded(Problem),
+    /// 沒有要輸出的頁面，或沒有來源。
+    NoPages,
+    /// 沒有這個來源。索引由 0 起算。
+    NoSuchSource(usize),
+    /// 無法讀取來源檔。
+    Input { path: PathBuf, source: io::Error },
+    /// 有多個來源時，某一個來源的問題。
+    Source {
+        /// 由 0 起算。
+        index: usize,
+        /// 來源的名稱或路徑。
+        name: PathBuf,
+        error: Box<Error>,
+    },
     /// 輸出檔案已存在，沒有覆寫。
     AlreadyExists(PathBuf),
     /// 無法寫入輸出。
@@ -88,6 +102,7 @@ impl Error {
             Self::Damaged(problem) | Self::Unsupported(problem) | Self::LimitExceeded(problem) => {
                 Some(problem)
             }
+            Self::Source { error, .. } => error.problem(),
             _ => None,
         }
     }
@@ -152,6 +167,20 @@ impl Error {
         }
     }
 
+    /// 編輯頁面的結果。寫入時還不知道路徑。
+    pub(crate) fn edit(error: EditError) -> Self {
+        match error {
+            EditError::Restricted => Self::RestrictionsNeedPassword,
+            EditError::NoSuchPage(page) => Self::NoSuchPage(page),
+            EditError::IncompletePages => Self::NoPages,
+            EditError::Limit(what) => Self::limit(what),
+            EditError::Read(error) => error.into(),
+            EditError::Write(error) => Self::write(Path::new(""), error),
+            // 由物件重建的檔案。
+            error => Self::Damaged(Problem::new(None, error.to_string())),
+        }
+    }
+
     /// 依寫入 `path` 的結果分類。
     pub(crate) fn write(path: &Path, source: io::Error) -> Self {
         match source.kind() {
@@ -189,6 +218,13 @@ impl fmt::Display for Error {
                 "檔案的權限設定禁止複製內容，不能轉成 DOCX、ODT 或 Markdown，也不能取出文字與附件",
             ),
             Self::NoSuchPage(page) => write!(f, "沒有第 {page} 頁"),
+            Self::NoPages => f.write_str("沒有要輸出的頁面"),
+            Self::NoSuchSource(index) => write!(f, "沒有第 {} 個檔案", index.saturating_add(1)),
+            Self::Input { source, .. } => write!(f, "無法讀取 PDF（{:?}）", source.kind()),
+            Self::Source { index, name, error } => {
+                let index = index.saturating_add(1);
+                write!(f, "第 {index} 個檔案「{}」：{error}", name.display())
+            }
             Self::NotEncrypted => DecryptError::NotEncrypted.fmt(f),
             Self::RestrictionsNeedPassword => DecryptError::Restricted.fmt(f),
             Self::Damaged(problem) | Self::Unsupported(problem) | Self::LimitExceeded(problem) => {
@@ -207,13 +243,14 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Write { source, .. } => Some(source),
+            Self::Write { source, .. } | Self::Input { source, .. } => Some(source),
+            Self::Source { error, .. } => Some(error),
             _ => None,
         }
     }
 }
 
-/// 已完成的頁數。輸出解密檔時為物件數。
+/// 已完成的頁數。輸出 PDF 時為物件數，分割時為份數。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Progress {

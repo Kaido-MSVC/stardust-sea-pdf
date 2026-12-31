@@ -9,6 +9,7 @@ use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::{DecryptWarning, Limits};
 
 use crate::convert::{Prepared, Warning, WarningCause};
+use crate::edit::{self, PageItem, Sources};
 use crate::model::Picture;
 use crate::reader::Reader;
 use crate::text;
@@ -267,6 +268,76 @@ pub fn commit_decrypted(
     })
 }
 
+/// 依 `pages` 的順序將 PDF 寫入 `out`。失敗時 `out` 可能已有部分內容，寫入檔案請用
+/// [`commit_pages`]。
+///
+/// `on_progress` 收到已寫出的物件數。沒有用到的物件不寫出，因此最後一次呼叫才會到達總數。
+///
+/// # Errors
+///
+/// 見 [`commit_pages`]。寫入失敗時，[`Error::Write`] 的路徑是空的。
+pub fn write_pages<W: Write>(
+    sources: &mut Sources<'_>,
+    pages: &[PageItem],
+    out: W,
+    on_progress: impl FnMut(Progress),
+) -> crate::Result<(W, Vec<edit::Warning>)> {
+    sources.write(pages, out, on_progress)
+}
+
+/// 依 `pages` 的順序輸出成 `target`。提交方式同 [`commit_docx`]，來源不會修改。
+///
+/// 輸出檔沒有加密。沒有保留的內容會回傳警告，請顯示給使用者。
+///
+/// # Errors
+///
+/// 沒有頁面、來源或頁碼不存在、頁面用到的內容無法讀取、超過上限、副檔名不是 `.pdf`、取消、
+/// 目標已存在、檔案系統不支援或寫入失敗。失敗時不留下任何檔案。
+pub fn commit_pages(
+    target: &Path,
+    sources: &mut Sources<'_>,
+    pages: &[PageItem],
+    on_progress: impl FnMut(Progress),
+) -> crate::Result<Vec<edit::Warning>> {
+    commit_with(target, "pdf", sources.cancel(), |out| {
+        let written = write_pages(sources, pages, out, on_progress);
+        written.map(|(_, warnings)| warnings)
+    })
+}
+
+/// 將每一份頁面清單輸出成一個檔案，依序回傳各檔的警告。
+///
+/// `on_progress` 收到已完成的份數。
+///
+/// # Errors
+///
+/// 與 [`commit_pages`] 相同。任何一份失敗或取消時，刪除這次已建立的檔案。
+pub fn commit_parts(
+    sources: &mut Sources<'_>,
+    parts: &[(PathBuf, Vec<PageItem>)],
+    mut on_progress: impl FnMut(Progress),
+) -> crate::Result<Vec<Vec<edit::Warning>>> {
+    if parts.is_empty() {
+        return Err(Error::NoPages);
+    }
+    for (target, _) in parts {
+        check_target(target, "pdf")?;
+    }
+    let mut created = Created::new(PathBuf::new());
+    let mut warnings = Vec::new();
+    for (index, (target, pages)) in parts.iter().enumerate() {
+        warnings.push(commit_pages(target, sources, pages, |_| {})?);
+        created.files.push(target.clone());
+        on_progress(Progress::new(index + 1, parts.len()));
+        // 最後一份完成後才取消時，也視為取消。
+        if sources.cancel().load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+    }
+    created.keep();
+    Ok(warnings)
+}
+
 /// 大檔的處理較久，先檢查目標。無法讀取時留給後面的寫入回報。
 fn check_target(target: &Path, extension: &str) -> crate::Result<()> {
     check_extension(target, extension)?;
@@ -315,7 +386,7 @@ fn decrypt<W: Write>(
     result.map_err(|error| Error::decrypt(target, error))
 }
 
-/// 這次建立的圖片。沒有保留時刪除，其他人放入的檔案不受影響。
+/// 這次建立的檔案。沒有保留時刪除，其他人放入的檔案不受影響。
 struct Created {
     folder: PathBuf,
     made: bool,
