@@ -73,11 +73,17 @@ pub struct Date {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DateTime {
+    /// 西元年。
     pub year: u16,
+    /// 1 至 12。
     pub month: Option<u8>,
+    /// 1 至 31。
     pub day: Option<u8>,
+    /// 0 至 23。
     pub hour: Option<u8>,
+    /// 0 至 59。
     pub minute: Option<u8>,
+    /// 0 至 59。
     pub second: Option<u8>,
     /// 與世界協調時間相差的分鐘數，東方為正。
     pub offset: Option<i16>,

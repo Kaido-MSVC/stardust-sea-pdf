@@ -29,7 +29,7 @@ use parts::Label;
 
 /// 輸出檔的大小上限（2 GiB）。
 pub const MAX_EDITED_BYTES: u64 = 2 << 30;
-/// 輸出檔的頁數上限，與開啟檔案的上限相同。
+/// 輸出檔的頁數上限，與開啟檔案的上限相同。日後可能提高。
 pub const MAX_OUTPUT_PAGES: usize = 4096;
 
 /// 頁面樹與名稱樹每個節點的項目數。
@@ -95,32 +95,56 @@ pub enum EditWarning {
     RestrictionsRemoved,
     /// 來源的頁面清單指到不存在的物件，可能缺頁。
     #[non_exhaustive]
-    MissingPages { count: usize },
+    MissingPages {
+        /// 數量。
+        count: usize,
+    },
     /// 數位簽章失效，簽章值已移除，外觀保留。
     SignaturesRemoved,
     /// 書籤的目標不在輸出中，或無法解讀。
     #[non_exhaustive]
-    BookmarksRemoved { count: usize },
+    BookmarksRemoved {
+        /// 數量。
+        count: usize,
+    },
     /// 連結或按鈕的目標不在輸出中。
     #[non_exhaustive]
-    LinksRemoved { count: usize },
+    LinksRemoved {
+        /// 數量。
+        count: usize,
+    },
     /// 具名目的地的頁面不在輸出中，或無法解讀。
     #[non_exhaustive]
-    DestinationsRemoved { count: usize },
+    DestinationsRemoved {
+        /// 數量。
+        count: usize,
+    },
     /// 具名目的地與其他來源同名，已改名。
     #[non_exhaustive]
-    DestinationsRenamed { count: usize },
+    DestinationsRenamed {
+        /// 數量。
+        count: usize,
+    },
     /// 表單欄位不在輸出的頁面上。
     #[non_exhaustive]
-    FieldsRemoved { count: usize },
+    FieldsRemoved {
+        /// 數量。
+        count: usize,
+    },
     /// 表單欄位與其他來源或重複的頁面同名，已改名。
     #[non_exhaustive]
-    FieldsRenamed { count: usize },
+    FieldsRenamed {
+        /// 數量。
+        count: usize,
+    },
     /// 自動執行的 JavaScript 與動作，包含欄位的自動計算與格式。
     ScriptsRemoved,
     /// 註解與書籤上執行程式碼、送出或重設表單等動作。
     #[non_exhaustive]
-    ActionsRemoved { count: usize },
+    ActionsRemoved {
+        /// 數量。
+        count: usize,
+    },
     /// XFA 表單，一般的表單欄位保留。
     XfaRemoved,
     /// 標記結構，供輔助工具使用。
@@ -129,10 +153,16 @@ pub enum EditWarning {
     LayerSettingsRemoved,
     /// 附件與其他來源同名，識別名稱已更改，檔名不變。
     #[non_exhaustive]
-    AttachmentsRenamed { count: usize },
+    AttachmentsRenamed {
+        /// 數量。
+        count: usize,
+    },
     /// 附件清單有無法解讀的部分。
     #[non_exhaustive]
-    AttachmentsRemoved { count: usize },
+    AttachmentsRemoved {
+        /// 數量。
+        count: usize,
+    },
     /// 標題、作者等資訊採用第一個來源，這個來源的沒有保留。
     MetadataRemoved,
     /// 標題、作者等資訊損壞，沒有保留。

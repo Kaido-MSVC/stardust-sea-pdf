@@ -76,11 +76,13 @@ pub struct Fields {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Bookmark {
+    /// 標題。
     pub title: String,
     /// 預設展開下層。沒有下層時為 `false`。
     pub is_open: bool,
     /// 沒有設定目的地時為 `None`。
     pub target: Option<Target>,
+    /// 下層的書籤。
     pub children: Vec<Bookmark>,
 }
 
@@ -108,6 +110,7 @@ pub struct Destination {
     pub x: Option<f64>,
     /// 上緣的顯示座標，單位為 pt。沒有指定時為 `None`，表示維持目前的位置。
     pub y: Option<f64>,
+    /// 顯示方式。
     pub view: View,
 }
 
@@ -117,7 +120,10 @@ pub struct Destination {
 pub enum View {
     /// 指定倍率，1 為實際大小。沒有指定時為 `None`，表示維持目前的倍率。
     #[non_exhaustive]
-    Xyz { zoom: Option<f64> },
+    Xyz {
+        /// 縮放倍率。`None` 表示維持目前的倍率。
+        zoom: Option<f64>,
+    },
     /// 整頁。
     Fit,
     /// 頁寬。
@@ -144,16 +150,25 @@ pub enum ActionKind {
     GoToE,
     /// 啟動程式或開啟檔案。
     Launch,
+    /// 執行 JavaScript。
     JavaScript,
     /// 檢視器的內建指令，例如下一頁。
     Named,
+    /// 送出表單。
     SubmitForm,
+    /// 清除表單。
     ResetForm,
+    /// 匯入表單資料。
     ImportData,
+    /// 顯示或隱藏註解。
     Hide,
+    /// 前往文章串。
     Thread,
+    /// 播放聲音。
     Sound,
+    /// 播放影片。
     Movie,
+    /// 播放多媒體。
     Rendition,
     /// 其他種類，或沒有寫明。
     Other,
@@ -196,6 +211,7 @@ impl fmt::Display for ActionKind {
 pub struct PageLink {
     /// 顯示座標的範圍 `[左, 上, 右, 下]`，單位為 pt。
     pub bounds: [f64; 4],
+    /// 連結的目標。
     pub target: Target,
 }
 
@@ -203,7 +219,9 @@ pub struct PageLink {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct PageLinks {
+    /// 依檔案中的順序排列。
     pub links: Vec<PageLink>,
+    /// 略過或只列出一部分的內容。
     pub warnings: Vec<InfoWarning>,
 }
 
@@ -215,12 +233,15 @@ pub struct Attachment {
     ///
     /// **不可直接當作路徑。** 可能含有 `..`、磁碟代號、路徑分隔符號或控制字元。
     pub name: String,
+    /// 說明文字。
     pub description: Option<String>,
     /// 檔案宣告的內容種類，例如 `text/plain`。
     pub media_type: Option<String>,
     /// 檔案宣告的大小，單位為位元組。可能與實際內容不同。
     pub size: Option<u64>,
+    /// 建立時間。
     pub created: Option<Date>,
+    /// 修改時間。
     pub modified: Option<Date>,
     /// 來自頁面註解時，由 1 起算的頁碼。
     pub page: Option<usize>,
@@ -231,7 +252,9 @@ pub struct Attachment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InfoWarning {
+    /// 沒有完整列出的是哪一部分。
     pub part: InfoPart,
+    /// 沒有完整列出的原因。
     pub cause: InfoCause,
 }
 
@@ -241,12 +264,17 @@ pub struct InfoWarning {
 pub enum InfoPart {
     /// 標題、作者等欄位。
     Fields,
+    /// XMP 中繼資料。
     Xmp,
+    /// 書籤。
     Bookmarks,
     /// 具名目的地。
     Destinations,
+    /// 連結。
     Links,
+    /// 頁面標籤。
     PageLabels,
+    /// 附件。
     Attachments,
 }
 
@@ -256,7 +284,10 @@ pub enum InfoPart {
 pub enum InfoCause {
     /// 損壞、循環參照或使用未支援的功能，該處已略過。
     #[non_exhaustive]
-    Skipped { count: usize },
+    Skipped {
+        /// 略過的數量。
+        count: usize,
+    },
     /// 超過數量、長度或工作量的上限，只有前面的部分。
     Truncated,
 }

@@ -1,4 +1,43 @@
-//! 頁面圖片輸出，使用候選渲染流程。JPG 是產品輸出，PNG 供驗收。
+//! 將每頁輸出成 JPG。
+//!
+//! 某一頁失敗時會繼續處理其他頁面，請檢查每頁的 [`PageReport::result`]。
+//!
+//! # Examples
+//!
+//! 未嵌入的字型以電腦上的字型繪製，並列出替代的字型：
+//!
+//! ```
+//! use std::sync::Arc;
+//! use std::sync::atomic::AtomicBool;
+//! use stardust_sea_pdf::InstalledFonts;
+//! use stardust_sea_pdf::pages::{self, Options};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let pdf = include_bytes!("../crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/vertical.pdf");
+//! # let folder = std::env::temp_dir().join(format!("stardust-sea-pdf-doc-pages-{}", std::process::id()));
+//! # std::fs::create_dir_all(&folder)?;
+//! // 處理多份文件時共用同一個，只會搜尋一次。
+//! let fonts = Arc::new(InstalledFonts::system());
+//! let options = Options {
+//!     installed_fonts: Some(Arc::clone(&fonts)),
+//!     ..Options::default()
+//! };
+//! let cancel = AtomicBool::new(false);
+//! let reports = pages::export(pdf, &folder, "page".as_ref(), &options, &cancel, |_, _| {})?;
+//! for report in &reports {
+//!     match &report.result {
+//!         Ok(written) => println!("{}", written.path.display()),
+//!         Err(error) => eprintln!("第 {} 頁未輸出：{error}", report.number),
+//!     }
+//!     for font in &report.substitutions {
+//!         println!("{} 以 {} 代替", font.requested, font.installed);
+//!     }
+//! }
+//! # assert_eq!(pages::failed(&reports), 0);
+//! # std::fs::remove_dir_all(&folder)?;
+//! # Ok(())
+//! # }
+//! ```
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -44,15 +83,21 @@ pub struct PageReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Written {
+    /// 寫出的檔案。
     pub path: PathBuf,
     /// 寬與高，單位為像素。
     pub size: [usize; 2],
     /// 以空白取代的不可見字形數。
+    #[doc(hidden)]
     pub blanks: usize,
     /// 渲染所用的工作量。
+    #[doc(hidden)]
     pub work: usize,
+    #[doc(hidden)]
     pub parse_time: Duration,
+    #[doc(hidden)]
     pub render_time: Duration,
+    #[doc(hidden)]
     pub write_time: Duration,
 }
 
@@ -68,6 +113,7 @@ pub fn failed(reports: &[PageReport]) -> usize {
 /// 頁面圖片的輸出設定。
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    /// 輸出的解析度，預設 144 DPI。
     pub dpi: Dpi,
     /// JPG 品質，PNG 不使用。
     pub quality: Quality,
@@ -80,13 +126,14 @@ pub struct Options {
     pub __more: (),
 }
 
-/// 將每頁寫成 `page-0001.png` 等檔案。
+/// 將每頁寫成 `page-0001.png` 等檔案。只供命令列驗收，不屬於穩定介面。
 ///
 /// 結果、回呼與取消方式和 [`export`] 相同，但不降低解析度，太大的頁面回報錯誤。
 ///
 /// # Errors
 ///
 /// 與 [`export`] 相同。
+#[doc(hidden)]
 pub fn render(
     bytes: &[u8],
     folder: &Path,

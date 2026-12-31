@@ -46,7 +46,12 @@ pub enum Error {
     NoSuchSource(usize),
     /// 無法讀取來源檔。
     #[non_exhaustive]
-    Input { path: PathBuf, source: io::Error },
+    Input {
+        /// 來源的路徑。
+        path: PathBuf,
+        /// 系統回報的錯誤。
+        source: io::Error,
+    },
     /// 來源檔在開啟後被修改或替換，須重新開啟。一律包在 [`Self::Source`] 內，以指出是哪一個。
     SourceChanged,
     /// 某一個來源的問題。只有一個來源時，除了 [`Self::SourceChanged`] 都直接回報。
@@ -56,6 +61,7 @@ pub enum Error {
         index: usize,
         /// 來源的名稱或路徑。
         name: PathBuf,
+        /// 這個來源的錯誤。
         error: Box<Error>,
     },
     /// 輸出檔案已存在，沒有覆寫。
@@ -65,6 +71,7 @@ pub enum Error {
     Write {
         /// 輸出的檔案或資料夾。寫到 `Write` 的函式不知道路徑，因此為 `None`。
         path: Option<PathBuf>,
+        /// 系統回報的錯誤。
         source: io::Error,
     },
 }
@@ -310,7 +317,9 @@ fn reason(error: &io::Error) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Progress {
+    /// 已完成的數量。
     pub completed: usize,
+    /// 總數。
     pub total: usize,
 }
 

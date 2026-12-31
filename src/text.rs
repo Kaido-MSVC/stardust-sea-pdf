@@ -11,6 +11,32 @@
 //!
 //! 範圍是 [`PageText::chars`] 的索引，每個索引是一個 Unicode 純量，不是位元組，也不是 UTF-16 單位。
 //! 使用 UTF-16 位置的介面請以 [`char::len_utf16`] 累加換算。
+//!
+//! # Examples
+//!
+//! 使用者在 1200 × 1600 像素的頁面圖片上拖曳時，取得選取的文字與反白的位置：
+//!
+//! ```
+//! use std::sync::atomic::AtomicBool;
+//! use stardust_sea_pdf::reader::Reader;
+//! use stardust_sea_pdf::text::Options;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let pdf = include_bytes!("../crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/vertical.pdf");
+//! let cancel = AtomicBool::new(false);
+//! let mut reader = Reader::open(pdf, None, &cancel)?;
+//! let page = reader.page_text(1, &Options::default())?;
+//! let [width, height] = page.size();
+//! let to_page = |x: f64, y: f64| [x / 1200. * width, y / 1600. * height];
+//! if let Some(selected) = page.select(to_page(0., 0.), to_page(1200., 1600.)) {
+//!     println!("{}", selected.text);
+//!     for quad in &selected.quads {
+//!         println!("{:?}", quad.0.map(|corner| page.to_pixels(corner, [1200, 1600])));
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
 
 use std::ops::Range;
 
@@ -30,6 +56,7 @@ pub use search::{Query, QueryTooLong};
 /// 取文字的設定。
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    /// 是否包含看不見的文字，預設包含。
     pub invisible: Invisible,
     /// 保留給日後的欄位，請勿使用。
     #[doc(hidden)]
@@ -43,6 +70,7 @@ pub enum Invisible {
     /// 包含，並以 [`Char::visible`] 標示。
     #[default]
     Include,
+    /// 不包含，也不計入 [`PageText::unmapped`]。
     Exclude,
 }
 
@@ -109,6 +137,7 @@ fn dot(a: [f64; 2], b: [f64; 2]) -> f64 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct Char {
+    /// 字元。
     pub ch: char,
     /// 字身的範圍，不是墨色的範圍。
     pub quad: Quad,
@@ -138,6 +167,7 @@ impl Char {
 pub struct Span {
     /// [`PageText::chars`] 的索引範圍。
     pub range: Range<usize>,
+    /// 範圍內的文字。
     pub text: String,
     /// 反白的四邊形，同一行相鄰的文字合併。
     pub quads: Vec<Quad>,

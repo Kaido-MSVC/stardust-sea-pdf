@@ -1,4 +1,34 @@
 //! 分析整份文件，產生 DOCX、ODT 與 Markdown 共用的版面。
+//!
+//! [`prepare`] 只需執行一次，結果可以寫成多種格式，見 [`output`](crate::output)。無法以可編輯內容表達的
+//! 部分列在 [`Prepared::warnings`]，請顯示給使用者。
+//!
+//! # Examples
+//!
+//! 轉換後確認是否為沒有文字的掃描檔：
+//!
+//! ```
+//! use std::sync::atomic::AtomicBool;
+//! use stardust_sea_pdf::{Dpi, convert, output};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let pdf = include_bytes!("../crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/vertical.pdf");
+//! let cancel = AtomicBool::new(false);
+//! let options = convert::Options {
+//!     picture_dpi: Dpi::D300,
+//!     ..convert::Options::default()
+//! };
+//! let document = convert::prepare(pdf, &options, &cancel, |progress| {
+//!     println!("{:.0}%", progress.fraction() * 100.);
+//! })?;
+//! if document.summaries().iter().all(|page| page.characters == 0) {
+//!     println!("這份文件沒有可編輯的文字");
+//! }
+//! let docx = output::write_docx(&document, Vec::new(), &cancel)?;
+//! # assert!(docx.starts_with(b"PK"));
+//! # Ok(())
+//! # }
+//! ```
 
 use std::fmt;
 use std::sync::Arc;
@@ -79,6 +109,7 @@ const MAX_GLYPHS: usize = 3_000_000;
 pub struct Warning {
     /// 由 1 起算的頁碼。整份文件的警告為 `None`，並排在最前面。
     pub page: Option<usize>,
+    /// 沒有以可編輯內容表達的原因。
     pub cause: WarningCause,
 }
 
@@ -94,27 +125,48 @@ pub enum WarningCause {
     Content(content::Warning),
     /// 圖形已轉成圖片，放在原本的位置。獨立的點陣圖不計入。
     #[non_exhaustive]
-    Redrawn { count: usize },
+    Redrawn {
+        /// 數量。
+        count: usize,
+    },
     /// 沒有 Unicode 對照的字形已轉成圖片。
     #[non_exhaustive]
-    GlyphsAsPicture { count: usize },
+    GlyphsAsPicture {
+        /// 數量。
+        count: usize,
+    },
     /// 字形的形狀不像對應的文字，例如做成字型的標誌，已轉成圖片。
     #[non_exhaustive]
-    ShapesAsPicture { count: usize },
+    ShapesAsPicture {
+        /// 數量。
+        count: usize,
+    },
     /// 整頁改為圖片，沒有可編輯的文字。
     PageAsPicture,
     /// 圖形含有無法繪製的內容，沒有納入。
     #[non_exhaustive]
-    NotDrawn { count: usize },
+    NotDrawn {
+        /// 數量。
+        count: usize,
+    },
     /// 頁面上看不見的文字，沒有納入。
     #[non_exhaustive]
-    HiddenText { count: usize },
+    HiddenText {
+        /// 數量。
+        count: usize,
+    },
     /// 沒有 Unicode 對照也沒有字形的文字，沒有納入。
     #[non_exhaustive]
-    MissingText { count: usize },
+    MissingText {
+        /// 數量。
+        count: usize,
+    },
     /// 輸出純文字時，沒有 Unicode 對照的字沒有納入。
     #[non_exhaustive]
-    UnmappedText { count: usize },
+    UnmappedText {
+        /// 數量。
+        count: usize,
+    },
 }
 
 impl WarningCause {

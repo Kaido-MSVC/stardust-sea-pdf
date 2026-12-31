@@ -56,7 +56,7 @@ pub use stardust_sea_pdf_engine::{EditWarning as WarningCause, MAX_OUTPUT_PAGES,
 use crate::error::open;
 use crate::{Error, Password, Progress, Result};
 
-/// 來源的數量上限。
+/// 來源的數量上限。日後可能提高。
 pub const MAX_SOURCES: usize = 1024;
 
 /// 檔案的大小與修改時間。

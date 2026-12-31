@@ -37,31 +37,55 @@ const PUSH_BUTTON: i64 = 1 << 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AnnotationKind {
+    /// 文字欄位。
     TextField,
+    /// 按鈕、核取方塊與單選鈕。
     ButtonField,
+    /// 下拉與清單欄位。
     ChoiceField,
+    /// 簽章欄位。
     SignatureField,
     /// 沒有有效種類的表單欄位。
     Field,
+    /// 便箋。
     Text,
+    /// 連結。
     Link,
+    /// 文字方塊。
     FreeText,
+    /// 直線。
     Line,
+    /// 矩形。
     Square,
+    /// 橢圓。
     Circle,
+    /// 多邊形。
     Polygon,
+    /// 折線。
     PolyLine,
+    /// 螢光筆。
     Highlight,
+    /// 底線。
     Underline,
+    /// 波浪底線。
     Squiggly,
+    /// 刪除線。
     StrikeOut,
+    /// 印章。
     Stamp,
+    /// 插入符號。
     Caret,
+    /// 手繪。
     Ink,
+    /// 彈出視窗。
     Popup,
+    /// 附件。
     FileAttachment,
+    /// 遮蓋。
     Redact,
+    /// 浮水印。
     Watermark,
+    /// 其他類型的註解。
     Other,
 }
 
@@ -94,7 +118,7 @@ impl AnnotationKind {
 
     /// 是否為表單欄位。
     #[must_use]
-    pub fn is_field(self) -> bool {
+    pub(crate) fn is_field(self) -> bool {
         matches!(
             self,
             Self::TextField
@@ -152,7 +176,12 @@ pub enum WarningCause {
     Rebuilt,
     /// 頁面長邊超過上限，改用較低的解析度輸出。屬於整頁，沒有註解類型與數量。
     #[non_exhaustive]
-    ReducedDpi { requested: u16, actual: u16 },
+    ReducedDpi {
+        /// 要求的 DPI。
+        requested: u16,
+        /// 實際的 DPI。
+        actual: u16,
+    },
     /// 檔案的權限設定禁止複製內容。屬於整份文件，沒有註解類型與數量。
     CopyingProhibited,
     /// 以使用者密碼開啟，而檔案設有使用限制。內容照常輸出。屬於整份文件。
@@ -210,10 +239,13 @@ impl WarningCause {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Warning {
+    /// 原因。
     pub cause: WarningCause,
+    /// 註解或表單欄位的類型。與註解無關的警告請忽略。
     pub kind: AnnotationKind,
     /// 未支援的功能、不存在的資源或無法執行的運算子。
     pub feature: Option<String>,
+    /// 發生的次數。沒有數量的警告請忽略。
     pub count: usize,
 }
 

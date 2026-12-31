@@ -3,12 +3,13 @@
 Stardust Sea PDF is a pure-Rust library and command-line tool that renders PDF pages to JPG and converts PDFs to editable DOCX, ODT and Markdown files.
 It can also merge, split, reorder and rotate pages, and save an encrypted PDF without encryption when you have the password.
 It has its own parser and renderer, uses no native PDF library, and forbids `unsafe` code in its own crates.
-This is an early version for personal use: APIs may change, and content that cannot be read is skipped with a warning instead of being guessed.
+This is a release candidate for 1.0, made for personal use: the public API is settled, and content that cannot be read is skipped with a warning instead of being guessed.
 
 ## 現況
 
 - 用途：供其他 Rust 專案引用的函式庫，另附命令列程式。
-- 早期版本（0.16.0），介面仍可能變動。沒有發佈到 crates.io。
+- 1.0 的候選版，公開介面已整理完成，由 1.0.0 起遵守語意化版本，見[相容性](#相容性)。沒有發佈到 crates.io。
+- 以下說明對應目前的原始碼。已發布的 v0.16.0 有部分路徑與型別不同，見[升級對照表](docs/upgrading-to-1.0.md)。
 - JPG：可處理多數含文字、向量圖與圖片的 PDF，未支援的項目見下方清單。
 - 表單與註解：畫出檔案內現有的外觀，包括已填寫的欄位。欄位沒有外觀時依欄位值產生，密碼欄位只顯示遮罩符號。
 - DOCX 與 ODT：文字與表格保留為可編輯內容，圖形、漸層與圖表轉成圖片並列為警告。版面只求接近原稿，不保證相同。
@@ -196,7 +197,7 @@ for warning in warnings.iter().chain(reader.warnings()) {
 - 可以反覆讀取同一頁，不會耗用整份文件的解碼總量。
 - 搜尋預設不區分大小寫，可以跨行。全形與半形、簡繁、異體字視為不同。全字匹配不限制中日韓文字。
 - 未嵌入的字型不必啟用已安裝字型。沒有文字對照的字不猜測，數量見 `PageText::unmapped`。
-- 整份輸出成純文字時使用 `output::commit_text` 或 `output::write_text`。
+- 整份輸出成純文字時使用 `output::commit_text` 或 `output::write_text`，每完成一頁回報一次進度。
 
 ### 書籤、連結與附件
 
@@ -296,7 +297,7 @@ let document = convert::prepare(&pdf, &options, &AtomicBool::new(false), |_| {})
 - 不需密碼就能開啟、但禁止複製的檔案，只有輸入正確的擁有者密碼才能轉成 DOCX、ODT 與 Markdown。沒有略過權限的選項。
 - `Password` 不會在 `Debug`、錯誤或警告中顯示內容。長度上限為 1,024 位元組。
 
-直接使用引擎時，以 `PdfDocument::open_with_password` 開啟，並以 `PdfDocument::allows_copying` 判斷能否輸出可編輯的內容。規則與理由見 [ADR-030](docs/adr/ADR-030.md)。
+規則與理由見 [ADR-030](docs/adr/ADR-030.md)。
 
 ### 輸出解密後的 PDF
 
@@ -516,6 +517,21 @@ Markdown 的內容（CommonMark 加上 GFM 表格）：
 
 大尺寸頁面用 300 DPI 可能超過長邊上限，JPG 會自動降低該頁的 DPI 並警告。
 
+## 相容性
+
+由 1.0.0 起遵守語意化版本，1.x 不移除或改變已公開的項目。以下不在承諾範圍：
+
+- `stardust-sea-pdf-engine`，以及標示 `doc(hidden)` 的項目，包括 `Options` 的 `__more`。
+- 錯誤、警告與 `Debug` 的文字。請以變體與欄位判斷。
+- 輸出檔的位元組內容，以及版面、顏色與文字的判定結果。改善會列在版本說明。
+- 資源上限的數值。只會在次版本調整。
+- 命令列的輸出文字。選項的名稱與意義則會維持。
+- 為修正安全問題或明顯違反規格的行為所做的改變。
+
+標示 `non_exhaustive` 的型別與變體可能在次版本增加內容，比對時請保留 `_` 與 `..`。`Options` 請以 `..Options::default()` 建立。
+
+最低版本是 Rust 1.85。修訂版本（1.x.y）不提高，次版本可以提高到已發布至少 6 個月的版本，並列在版本說明。提高最低版本不視為破壞性改動。
+
 ## 從原始碼建置
 
 需要 Rust 1.85.0 以上。不需要其他原生函式庫。
@@ -532,6 +548,7 @@ cargo +1.85.0 test --workspace --release --locked
 ## 文件
 
 - [文件索引](docs/README.md)
+- [由 0.16 升級到 1.0](docs/upgrading-to-1.0.md)
 - 更新紀錄以 Git 提交為準。
 
 ## 授權

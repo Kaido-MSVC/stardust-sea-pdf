@@ -1,4 +1,6 @@
-//! 自研 PDF 引擎契約與檔案結構探查。
+//! `stardust-sea-pdf` 的內部引擎：解析 PDF 並繪製頁面。
+//!
+//! **不保證穩定。** 任何版本都可能改變或移除公開的項目，請改用 `stardust-sea-pdf`。
 #![forbid(unsafe_code)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -98,9 +100,13 @@ pub(crate) fn tolerate<T>(result: Result<T>) -> Result<Option<T>> {
 /// 順時針的頁面旋轉角度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rotation {
+    /// 不旋轉。
     R0,
+    /// 順時針 90 度。
     R90,
+    /// 180 度。
     R180,
+    /// 順時針 270 度。
     R270,
 }
 
@@ -177,10 +183,15 @@ pub struct Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Mapping {
+    /// 字型附的 Unicode 對照。
     ToUnicode,
+    /// 檔案指定的替代文字。
     ActualText,
+    /// 由字型的編碼推得。
     Encoding,
+    /// 檔案中沒有，由程式補上，例如空白與換行。
     Generated,
+    /// 無法得知對應的文字。
     Unknown,
 }
 

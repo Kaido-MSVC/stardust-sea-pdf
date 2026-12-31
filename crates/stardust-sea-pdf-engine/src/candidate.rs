@@ -18,9 +18,12 @@ use crate::{Error, FontSubstitution, Geometry, Result, Rotation};
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Dpi {
+    /// 144 DPI。
     #[default]
     D144,
+    /// 200 DPI。
     D200,
+    /// 300 DPI。
     D300,
 }
 

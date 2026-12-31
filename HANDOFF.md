@@ -1,12 +1,35 @@
 # 交接紀錄
 
-2026-12-31，版本 0.16.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-31，版本 0.16.0，1.0 的介面整理已完成而尚未發布。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
-- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，輸出解密後的 PDF 見 [ADR-031](docs/adr/ADR-031.md)，CMap 與合成粗體見 [ADR-032](docs/adr/ADR-032.md)，文字 API 與文件資訊見 [ADR-033](docs/adr/ADR-033.md)，頁面操作見 [ADR-034](docs/adr/ADR-034.md)，其餘漸層、合成斜體與表單外觀見 [ADR-035](docs/adr/ADR-035.md)，支援範圍見 [README](README.md)。
+- PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，輸出解密後的 PDF 見 [ADR-031](docs/adr/ADR-031.md)，CMap 與合成粗體見 [ADR-032](docs/adr/ADR-032.md)，文字 API 與文件資訊見 [ADR-033](docs/adr/ADR-033.md)，頁面操作見 [ADR-034](docs/adr/ADR-034.md)，其餘漸層、合成斜體與表單外觀見 [ADR-035](docs/adr/ADR-035.md)，1.0 的公開介面見 [ADR-036](docs/adr/ADR-036.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
 - 標籤 v0.1.0 至 v0.16.0 已公開，不可移動。沒有建立 GitHub Release。
+
+## 1.0 的介面整理（尚未發布）
+
+只整理公開介面，輸出與 0.16.0 逐位元組相同。範圍與理由見 [ADR-036](docs/adr/ADR-036.md)，使用者要修改的地方見[升級對照表](docs/upgrading-to-1.0.md)。
+
+- 使用者只需要主套件。引擎的型別由主套件重新匯出，`engine` 路徑、版面模型 `model` 與內部模組都不再公開。
+- 命令列程式需要而不屬於介面的項目標示 `doc(hidden)`。
+- 磁碟不支援硬連結時，改為建立新檔再複製內容，仍不覆寫。
+
+下一步：發布 `1.0.0-rc.1`，在 pdfword 的倉庫依對照表修改並驗收，再發布 1.0.0。
+
+### 公開介面的清單
+
+[docs/public-api.txt](docs/public-api.txt) 列出主套件的所有公開項目，包含重新匯出的引擎型別、欄位、方法、特徵與 `non_exhaustive`。發布前先比對：
+
+```text
+python -X utf8 scripts/api/public.py
+```
+
+- 沒有改變時顯示「公開介面沒有改變」。有差異時列出內容，結束代碼為 1。
+- 1.x 只能新增。確認差異符合預期後，以 `--write` 更新清單，並在 `tests/public_api.rs` 使用新增的項目，否則測試會失敗。
+- 需要 nightly 工具鏈與 Python 3.10 以上，不需要其他工具。它使用 rustdoc 的 JSON 輸出，格式仍不穩定，更換 nightly 後腳本可能要調整。這次使用的是 `rustc 1.102.0-nightly (781473635 2026-12-17)`，格式版本 61。
+- 不更換程式而只更換 nightly 時，先確認清單沒有改變，再開始修改介面。
 
 ## 0.16.0 的變更
 
@@ -584,6 +607,7 @@ JBIG2 的測試樣本與編碼器在 `crates/stardust-sea-pdf-engine/tests/fixtu
 cargo +1.85.0 test --workspace --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo fmt --all --check
+python -X utf8 scripts/api/public.py
 pwsh -File scripts/fuzz.ps1 -Target convert -Seconds 240
 pwsh -File scripts/fuzz.ps1 -Target jbig2 -Seconds 180
 pwsh -File scripts/fuzz.ps1 -Target open_encrypted -Seconds 60
@@ -643,16 +667,15 @@ Visual Studio 正在更新時，腳本會找不到 AddressSanitizer 的執行環
 | 0.14 | 文字 API（逐字座標、搜尋、選取、反白矩形）、文件資訊（書籤、內部連結、標題與作者、頁面標籤、附件）（已發布） |
 | 0.15 | 合併、分割、刪除、重排、旋轉頁面（已發布） |
 | 0.16 | 其餘漸層類型、合成斜體、產生缺少的表單外觀（已發布） |
-| 1.0 | 不加新功能，只整理並凍結公開介面 |
+| 1.0 | 不加新功能，只整理並凍結公開介面（介面已完成，尚未發布） |
 | 1.x | 表單填寫、新增註解、註解平面化，之後再評估頁面內容編輯 |
 
 ### 1.0 的條件
 
 - 上述 0.13 至 0.16 完成。
 - pdfword 已實際使用一段時間。
-- 檢查 `Mapping` 是否加上 `non_exhaustive`。
-- 檢查主套件的公開介面還有哪些型別只能由 `engine` 取得，例如 `Dpi` 與 `InstalledFonts`。
-- 引擎的公開介面已檢查，包含 `Error` 是否加上 `non_exhaustive`、`Scene` 的哪些欄位要保證穩定。
+- 主套件的公開介面已整理，不需要 `engine` 路徑，見 ADR-036（已完成）。
+- 先發布 `1.0.0-rc.1`，pdfword 改用後驗收。
 - 0.15 設計修改 PDF 的架構時，已考慮日後的表單填寫與內容編輯。
 
 ### 不做

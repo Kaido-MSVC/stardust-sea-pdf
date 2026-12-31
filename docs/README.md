@@ -3,6 +3,8 @@
 專案原名 pdfword，2026-12-24 改名為 Stardust Sea PDF（套件 `stardust-sea-pdf`，引擎 `stardust-sea-pdf-engine`）。改名前的文件保留舊名與當時的指令、路徑，不回頭改寫。
 
 - [HANDOFF.md](../HANDOFF.md)：目前狀態、驗證方式與後續順序。
+- [upgrading-to-1.0.md](upgrading-to-1.0.md)：由 0.16 升級的對照表。
+- [public-api.txt](public-api.txt)：公開介面的完整清單，由 `scripts/api/public.py` 產生。
 - [pdfword-Rust-Spec.md](pdfword-Rust-Spec.md)：引擎架構與開發規格。
 - [encryption-assessment.md](encryption-assessment.md)：不需密碼即可開啟的加密 PDF 評估，結果見 ADR-024。
 
@@ -42,6 +44,8 @@
 - [ADR-032](adr/ADR-032.md)：預先定義的 CMap 與合成粗體
 - [ADR-033](adr/ADR-033.md)：文字 API 與文件資訊
 - [ADR-034](adr/ADR-034.md)：頁面的合併、分割、刪除、重排與旋轉
+- [ADR-035](adr/ADR-035.md)：其餘漸層、合成斜體與表單外觀
+- [ADR-036](adr/ADR-036.md)：1.0 的公開介面
 
 ## 歷史報告
 

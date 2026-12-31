@@ -16,6 +16,35 @@
 //! - 程式被強制結束或斷電時，可能留下不完整的目標與 `.stardust-sea-pdf-*.tmp` 暫存檔。
 //! - 複製期間看得到目標。在 Windows 上，其他程式這時不能開啟它。
 //! - 內容寫入兩次，需要兩倍的可用空間。
+//!
+//! # Examples
+//!
+//! 目標已存在時換一個檔名：
+//!
+//! ```
+//! use std::sync::atomic::AtomicBool;
+//! use stardust_sea_pdf::{Error, convert, output};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let pdf = include_bytes!("../crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/vertical.pdf");
+//! # let folder = std::env::temp_dir().join(format!("stardust-sea-pdf-doc-output-{}", std::process::id()));
+//! # std::fs::create_dir_all(&folder)?;
+//! let cancel = AtomicBool::new(false);
+//! let document = convert::prepare(pdf, &convert::Options::default(), &cancel, |_| {})?;
+//! let target = folder.join("報告.docx");
+//! # std::fs::write(&target, "既有的檔案")?;
+//! match output::commit_docx(&target, &document, &cancel) {
+//!     Err(Error::AlreadyExists(_)) => {
+//!         output::commit_docx(&folder.join("報告 (2).docx"), &document, &cancel)?;
+//!     }
+//!     result => result?,
+//! }
+//! # assert_eq!(std::fs::read(&target)?, "既有的檔案".as_bytes());
+//! # assert!(folder.join("報告 (2).docx").is_file());
+//! # std::fs::remove_dir_all(&folder)?;
+//! # Ok(())
+//! # }
+//! ```
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
@@ -38,7 +67,9 @@ use crate::{Error, Password, Progress};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PictureFormat {
+    /// PNG。
     Png,
+    /// JPEG。
     Jpeg,
 }
 
@@ -46,7 +77,9 @@ pub enum PictureFormat {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Picture {
+    /// 檔案格式。
     pub format: PictureFormat,
+    /// 完整的檔案內容。
     pub data: Vec<u8>,
 }
 
