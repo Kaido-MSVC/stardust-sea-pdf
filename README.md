@@ -1,7 +1,7 @@
 # Stardust Sea PDF
 
 Stardust Sea PDF is a pure-Rust library and command-line tool that renders PDF pages to JPG and converts PDFs to editable DOCX, ODT and Markdown files.
-It can also save an encrypted PDF without encryption when you have the password.
+It can also merge, split, reorder and rotate pages, and save an encrypted PDF without encryption when you have the password.
 It has its own parser and renderer, uses no native PDF library, and forbids `unsafe` code in its own crates.
 This is an early version for personal use: APIs may change, and content that cannot be read is skipped with a warning instead of being guessed.
 
@@ -16,6 +16,7 @@ This is an early version for personal use: APIs may change, and content that can
 - 文字：逐字座標、搜尋、選取與反白，包含掃描檔的辨識文字。
 - 文件資訊：標題與作者、書籤、連結、頁面標籤與附件。
 - 加密的 PDF：可另存為內容相同、沒有加密的 PDF。
+- 頁面：合併、分割、刪除、重排、重複與旋轉，不重新壓縮。
 - 只在 Windows 11 x64（MSVC）建置與測試過。
 
 檔案的小瑕疵只影響該處，其餘內容照常輸出，有遺漏時會警告。無法讀取的頁面以空白頁保留位置，所有頁面都無法讀取時才報錯。密碼不符、禁止複製（JPG 以外的格式）與超過資源上限的檔案仍會報錯。
@@ -331,6 +332,56 @@ for warning in warnings {
 - 只保留目前版本可到達的內容，不保留增量更新的舊版本。任何一個可到達的物件無法讀取時整份失敗，不會默默遺漏。
 - 寫到任何 `Write` 時使用 `output::write_decrypted`。規則見 [ADR-031](docs/adr/ADR-031.md)。
 
+### 合併、分割與重排頁面
+
+用一份頁面清單描述輸出，每一項是來源、頁碼與額外的旋轉角度。合併、分割、刪除、重排與重複頁面都由它組成：
+
+```rust,no_run
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use stardust_sea_pdf::edit::{self, Rotation, Source, Sources};
+use stardust_sea_pdf::output;
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let cancel = AtomicBool::new(false);
+
+// 合併。加密的檔案以 `with_password` 指定密碼。
+let files = vec![Source::from_path("a.pdf"), Source::from_path("b.pdf")];
+let mut sources = Sources::open(files, &cancel)?;
+let pages = sources.all_pages();
+let warnings = output::commit_pages(Path::new("merged.pdf"), &mut sources, &pages, |_progress| {})?;
+for warning in warnings {
+    eprintln!("{}：{warning}", sources.name(warning.source).display());
+}
+
+// 刪除第 2 頁，並將第 3 頁起順時針旋轉 90 度。
+let mut sources = Sources::open(vec![Source::from_path("a.pdf")], &cancel)?;
+let mut pages = edit::without_pages(sources.pages(0), &[2]);
+let turned = edit::parse_pages("3-", sources.page_count(0))?;
+edit::rotate_pages(&mut pages, &turned, Rotation::R90);
+output::commit_pages(Path::new("edited.pdf"), &mut sources, &pages, |_| {})?;
+
+// 每 10 頁一份。任何一份失敗時，刪除這次已建立的檔案。
+let parts = edit::split_every(sources.pages(0), 10).into_iter().enumerate();
+let parts: Vec<_> = parts
+    .map(|(index, pages)| (PathBuf::from(format!("part-{:03}.pdf", index + 1)), pages))
+    .collect();
+output::commit_parts(&mut sources, &parts, |_| {})?;
+# Ok(())
+# }
+```
+
+- 頁面內容、字型與圖片原樣複製，不重新壓縮。同一來源共用的字型與圖片只寫一次，沒有用到的頁面內容不會帶入。
+- 書籤、內部連結與具名目的地隨頁面更新，目標不在輸出中時移除。同名的目的地與表單欄位改名，不會互相連動。
+- 頁面標籤、圖層與附件保留或合併。標題與作者採用第一個來源。
+- 移除 JavaScript、自動執行的動作、XFA 與簽章值。標記結構只在頁面沒有增減與重排時保留。
+- 沒有保留的內容都會回傳 `edit::Warning`，請顯示給使用者。
+- 權限的規則與「輸出解密後的 PDF」相同，合併時逐一檢查每個來源，錯誤以 `Error::Source` 指出是哪一個檔案。輸出一律不加密。
+- 需要由物件重建的損壞檔案無法確認內容完整，因此拒絕。
+- 不修改來源，也不覆寫既有檔案。以路徑指定的來源用到時才讀入，合併時同時只有一個在記憶體。寫到任何 `Write` 時使用 `output::write_pages`。
+
+逐項的規則見 [ADR-034](docs/adr/ADR-034.md)。
+
 ## 命令列
 
 ```text
@@ -343,6 +394,10 @@ stardust-sea-pdf --render-candidate <PDF 路徑> <既有資料夾> [--dpi 144|20
 stardust-sea-pdf --text <PDF 路徑> <TXT 路徑> [--password-stdin]
 stardust-sea-pdf --info <PDF 路徑> [--password-stdin]
 stardust-sea-pdf --decrypt <PDF 路徑> <輸出 PDF 路徑> [--password-stdin]
+stardust-sea-pdf --merge <PDF 路徑> <PDF 路徑>... <輸出 PDF 路徑> [--password-stdin]
+stardust-sea-pdf --split <PDF 路徑> <既有資料夾> [--every 頁數 | --ranges 頁碼/頁碼/...] [--password-stdin]
+stardust-sea-pdf --pages <PDF 路徑> <輸出 PDF 路徑> <頁碼> [--delete] [--password-stdin]
+stardust-sea-pdf --rotate <PDF 路徑> <輸出 PDF 路徑> <90|180|270> [--pages 頁碼] [--password-stdin]
 ```
 
 - `--inspect` 檢查結構與內容串流，列出版本與頁數。
@@ -352,6 +407,11 @@ stardust-sea-pdf --decrypt <PDF 路徑> <輸出 PDF 路徑> [--password-stdin]
 - `--text` 輸出 UTF-8 純文字，包含看不見的文字，頁與頁之間空一行。不覆寫既有檔案。
 - `--info` 列出標題與作者、書籤、頁面標籤與附件。
 - `--decrypt` 輸出沒有加密的 PDF。
+- `--merge` 依序合併。使用 `--password-stdin` 時，標準輸入每行對應一個 PDF，沒有密碼的留空行。
+- `--split` 預設每頁一份，檔名為 `<原檔名>-001.pdf`。
+- `--pages` 依列出的順序輸出頁面，因此可以選取、重排與重複。加上 `--delete` 則刪除列出的頁面。
+- `--rotate` 順時針旋轉，與原有的角度相加，預設所有頁面。
+- 頁碼寫成 `1-3,5,8-` 的形式。`8-` 表示到最後一頁，`3-1` 表示反向。
 - `--password-stdin` 由標準輸入讀取一行 UTF-8 文字作為密碼，前後空白會保留。
 - `--system-fonts` 以已安裝的同名字型繪製未嵌入的字型，並列出替代的字型，合成粗體另外標示。預設關閉。
 - 每頁的警告會列在結果中，例如沒有畫出的表單欄位。警告不影響結束代碼。
@@ -379,6 +439,7 @@ Read-Host '密碼' -MaskInput | & $ssp --markdown 輸入.pdf 輸出.md --passwor
 | 表單與註解 | 檔案內現有的外觀，含核取方塊與單選鈕的狀態、印章、螢光筆、手繪與文字框 | 產生缺少的外觀（列為警告） |
 | 圖層 | 依文件預設設定顯示，含基本的圖層組合 | `VE` 運算式（一律顯示並警告）、依列印或螢幕自動切換 |
 | 文字 | 逐字座標、搜尋、選取與反白，含直排、旋轉與看不見的文字 | 跨頁搜尋、模糊比對、由右到左文字的重排 |
+| 頁面操作 | 合併、分割、刪除、重排、重複、旋轉，連同書籤、連結、表單、圖層、頁面標籤與附件 | 由物件重建的檔案、合併標記結構、輸出加密的檔案 |
 | 文件資訊 | Info 與 XMP、書籤、目的地、連結、頁面標籤、附件 | 執行動作、`AF` 關聯檔案、文件集 |
 
 DOCX 與 ODT 的內容：
@@ -419,7 +480,7 @@ Markdown 的內容（CommonMark 加上 GFM 表格）：
 - 掃描的 PDF 轉換後只會得到圖片。本軟體不做文字辨識，檔案原有的辨識文字可由文字 API 或 `--text` 取得。
 - 很多層整頁半透明群組重疊時會很慢。
 
-完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md)、[ADR-026](docs/adr/ADR-026.md)、[ADR-027](docs/adr/ADR-027.md)、[ADR-028](docs/adr/ADR-028.md)、[ADR-029](docs/adr/ADR-029.md)、[ADR-030](docs/adr/ADR-030.md)、[ADR-031](docs/adr/ADR-031.md)、[ADR-032](docs/adr/ADR-032.md) 與 [ADR-033](docs/adr/ADR-033.md)。
+完整說明見 [ADR-021](docs/adr/ADR-021.md)、[ADR-022](docs/adr/ADR-022.md)、[ADR-023](docs/adr/ADR-023.md)、[ADR-024](docs/adr/ADR-024.md)、[ADR-025](docs/adr/ADR-025.md)、[ADR-026](docs/adr/ADR-026.md)、[ADR-027](docs/adr/ADR-027.md)、[ADR-028](docs/adr/ADR-028.md)、[ADR-029](docs/adr/ADR-029.md)、[ADR-030](docs/adr/ADR-030.md)、[ADR-031](docs/adr/ADR-031.md)、[ADR-032](docs/adr/ADR-032.md)、[ADR-033](docs/adr/ADR-033.md) 與 [ADR-034](docs/adr/ADR-034.md)。
 
 ## 資源上限
 
@@ -445,6 +506,7 @@ Markdown 的內容（CommonMark 加上 GFM 表格）：
 | DOCX 或 ODT 檔案，以及其中的 XML 原文 | 各 512 MiB |
 | Markdown 與圖片合計 | 512 MiB |
 | 解密後的 PDF | 1 GiB |
+| 頁面操作的來源／輸出 | 1,024 個／4,096 頁、2 GiB |
 | 單一已安裝的字型檔 | 48 MiB |
 | 附件的內容 | 128 MiB |
 | 書籤 | 65,536 個，64 層 |
