@@ -3,21 +3,21 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, Write};
+use std::fs::File;
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use stardust_sea_pdf::edit::read_pdf;
-use stardust_sea_pdf::jpg::Quality;
-use stardust_sea_pdf::pages::{self, PageReport};
+use stardust_sea_pdf::pages::{self, PageReport, Quality};
 use stardust_sea_pdf::reader::Reader;
-use stardust_sea_pdf::{Password, PasswordTooLong, Result, convert, output, text};
-use stardust_sea_pdf_engine::candidate::Dpi;
+use stardust_sea_pdf::{
+    Dpi, InstalledFonts, Password, PasswordTooLong, Result, convert, output, text,
+};
 use stardust_sea_pdf_engine::document::{PdfDocument, ReadError};
-use stardust_sea_pdf_engine::{InstalledFonts, Limits};
+use stardust_sea_pdf_engine::{Limits, MAX_INPUT_BYTES};
 
 mod arrange;
 mod summary;
@@ -117,6 +117,22 @@ fn read_line(input: impl BufRead) -> std::result::Result<Line, String> {
     let text = std::str::from_utf8(text).map_err(|_| "標準輸入的密碼不是 UTF-8")?;
     let password = Password::new(text).map_err(|error| error.to_string())?;
     Ok(Line::Password(password))
+}
+
+/// 讀取一般檔案。最多讀取輸入上限加一個位元組，超過時由解析器拒絕。
+fn read_pdf(path: &Path) -> io::Result<Vec<u8>> {
+    let limit = u64::try_from(MAX_INPUT_BYTES + 1).unwrap_or(u64::MAX);
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut input = Vec::new();
+    // 先配置所需的大小，讀取大檔時不必反覆搬移。
+    let size = usize::try_from(metadata.len().min(limit)).unwrap_or(0);
+    input.try_reserve_exact(size.saturating_add(1))?;
+    file.take(limit).read_to_end(&mut input)?;
+    Ok(input)
 }
 
 fn milliseconds(time: Duration) -> f64 {

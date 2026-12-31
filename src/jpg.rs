@@ -190,7 +190,7 @@ impl<W: Write> Write for Bounded<'_, W> {
 /// # Errors
 ///
 /// 取消、超過大小上限或寫入失敗。取消時種類為 [`io::ErrorKind::Interrupted`]。
-pub fn write(
+pub(crate) fn write(
     image: &Image,
     dpi: Dpi,
     quality: Quality,

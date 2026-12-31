@@ -7,13 +7,17 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+#[doc(inline)]
+pub use stardust_sea_pdf_engine::FontSubstitution;
 use stardust_sea_pdf_engine::candidate::{Dpi, Failure, Image, Page};
-use stardust_sea_pdf_engine::content::Warning;
 use stardust_sea_pdf_engine::document::PdfDocument;
-use stardust_sea_pdf_engine::{self as engine, FontSubstitution, InstalledFonts, Limits, Password};
+use stardust_sea_pdf_engine::{self as engine, InstalledFonts, Limits, Password};
 
+pub use crate::jpg::Quality;
+
+use crate::PageWarning;
 use crate::error::{Error, Progress, Result};
-use crate::jpg::{self, Quality};
+use crate::jpg;
 use crate::output;
 use crate::png::Encoder;
 
@@ -27,11 +31,11 @@ pub struct PageReport {
     pub result: Result<Written>,
     /// 檔案的瑕疵、沒有畫出或可能與預期不同的內容，以及 [`export`] 因頁面太大而降低的解析度。
     ///
-    /// 整份文件的警告列在第一頁，以 [`WarningCause::is_document_wide`] 分辨，
+    /// 整份文件的警告列在第一頁，以 [`PageWarningCause::is_document_wide`] 分辨，
     /// 例如檔案經過重建，或檔案設有使用限制。
     ///
-    /// [`WarningCause::is_document_wide`]: stardust_sea_pdf_engine::content::WarningCause::is_document_wide
-    pub warnings: Vec<Warning>,
+    /// [`PageWarningCause::is_document_wide`]: crate::PageWarningCause::is_document_wide
+    pub warnings: Vec<PageWarning>,
     /// 以已安裝字型替代的未嵌入字型。
     pub substitutions: Vec<FontSubstitution>,
 }

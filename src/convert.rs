@@ -10,7 +10,8 @@ use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::{self as engine, InstalledFonts, Limits, Password, Request};
 
 use crate::error::{Error, Progress, Result};
-use crate::model::{Figure, PageData, PageLayout, Picture, Placement, Rect};
+use crate::model::{Figure, PageData, PageLayout, Placement, Rect};
+use crate::output::Picture;
 use crate::pictures::{Forecast, MAX_TOTAL, Refusal, Source, Store};
 use crate::raw_page::RawPage;
 use crate::{extract, layout};
@@ -78,8 +79,8 @@ pub struct Warning {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WarningCause {
-    /// 整份文件的問題。檔案的交叉引用損壞而由物件重建，或與權限設定有關。
-    Rebuilt(content::Warning),
+    /// 整份文件的問題，例如交叉引用損壞而由物件重建，或與權限設定有關。
+    Document(content::Warning),
     /// 註解或表單欄位的外觀缺少、過時或無法解譯。
     Appearance(content::Warning),
     /// 檔案的瑕疵影響了這一頁，例如資料損壞、資源不存在或圖片無法解碼。
@@ -116,7 +117,7 @@ impl WarningCause {
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.cause {
-            WarningCause::Rebuilt(warning)
+            WarningCause::Document(warning)
             | WarningCause::Appearance(warning)
             | WarningCause::Content(warning) => warning.fmt(f),
             WarningCause::Redrawn { count } => write!(f, "{count} 處圖形以圖片表達"),
@@ -185,7 +186,7 @@ pub(crate) fn prepare_within(
     let mut warnings: Vec<_> = document
         .map(|warning| Warning {
             page: 0,
-            cause: WarningCause::Rebuilt(warning),
+            cause: WarningCause::Document(warning),
         })
         .collect();
     let mut store = Store::new(limit);

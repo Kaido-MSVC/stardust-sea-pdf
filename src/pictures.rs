@@ -15,7 +15,8 @@ use stardust_sea_pdf_engine::image::Placement;
 
 use crate::jpg;
 use crate::layout::figures::Region;
-use crate::model::{Picture, PictureFormat, Placement as Position, Rect};
+use crate::model::{Placement as Position, Rect};
+use crate::output::{Picture, PictureFormat};
 use crate::png::{Encoder, Format};
 
 /// 一份文件內所有圖片檔的合計上限。

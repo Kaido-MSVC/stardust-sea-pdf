@@ -13,9 +13,10 @@ use super::{
 use crate::convert::Prepared;
 use crate::fonts::{DEFAULT_EAST_ASIA, DEFAULT_LATIN, map_font};
 use crate::model::{
-    Align, Block, Cell, Figure, Label, Line, Marker, PageLayout, Paragraph, PictureFormat,
-    Placement, Rect, Run, RunKind, Separator, Table, VMerge,
+    Align, Block, Cell, Figure, Label, Line, Marker, PageLayout, Paragraph, Placement, Rect, Run,
+    RunKind, Separator, Table, VMerge,
 };
+use crate::output::PictureFormat;
 
 /// 沒有額外格式的連結樣式。
 const LINK: &str = "Link";

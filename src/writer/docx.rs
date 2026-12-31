@@ -13,9 +13,10 @@ use super::{
 use crate::convert::Prepared;
 use crate::fonts::{DEFAULT_EAST_ASIA, DEFAULT_LATIN, map_font};
 use crate::model::{
-    Align, Block, Borders, Cell, Figure, Label, Line, Marker, PageLayout, Paragraph, PictureFormat,
-    Placement, Rect, Run, RunKind, Separator, Table, VMerge,
+    Align, Block, Borders, Cell, Figure, Label, Line, Marker, PageLayout, Paragraph, Placement,
+    Rect, Run, RunKind, Separator, Table, VMerge,
 };
+use crate::output::PictureFormat;
 
 const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";

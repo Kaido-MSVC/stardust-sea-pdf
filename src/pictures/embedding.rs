@@ -8,7 +8,7 @@ use flate2::write::ZlibEncoder;
 
 use crate::Error;
 use crate::convert::{self, Options, Prepared};
-use crate::model::PictureFormat;
+use crate::output::PictureFormat;
 use crate::testing::{assemble, stream};
 
 macro_rules! sample {

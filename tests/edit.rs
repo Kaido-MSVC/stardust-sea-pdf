@@ -8,15 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use stardust_sea_pdf::edit::{
-    EditWarning, PageItem, Rotation, Source, Sources, rotate_pages, split_every, without_pages,
+    PageItem, Rotation, Source, Sources, WarningCause, rotate_pages, split_every, without_pages,
 };
-use stardust_sea_pdf::engine::candidate::{Dpi, Page};
-use stardust_sea_pdf::engine::document::PdfDocument;
-use stardust_sea_pdf::engine::info::{Bookmark, Target};
-use stardust_sea_pdf::engine::{Access, Limits};
 use stardust_sea_pdf::output::{commit_pages, commit_parts, write_decrypted, write_pages};
 use stardust_sea_pdf::reader::Reader;
 use stardust_sea_pdf::{Error, Password};
+use stardust_sea_pdf_engine::candidate::{Dpi, Page};
+use stardust_sea_pdf_engine::document::PdfDocument;
+use stardust_sea_pdf_engine::info::{Bookmark, Target};
+use stardust_sea_pdf_engine::{Access, Limits};
 
 macro_rules! fixture {
     ($name:literal) => {
@@ -234,7 +234,7 @@ fn number(pages: &[usize]) -> Vec<PageItem> {
 }
 
 /// 輸出的檔案與警告。
-fn edit(inputs: &[&[u8]], pages: &[PageItem]) -> (Vec<u8>, Vec<EditWarning>) {
+fn edit(inputs: &[&[u8]], pages: &[PageItem]) -> (Vec<u8>, Vec<WarningCause>) {
     let cancel = AtomicBool::new(false);
     let sources = inputs.iter().map(|pdf| Source::from_bytes("來源.pdf", pdf));
     let mut sources = Sources::open(sources.collect(), &cancel).expect("來源");
@@ -295,8 +295,8 @@ fn inherited_attributes_and_rotation_match_the_original() {
     let expected = render(&pdf);
     let (output, warnings) = edit(&[&pdf], &number(&[1, 2, 3]));
     assert!(render(&output) == expected, "原樣輸出");
-    assert!(warnings.contains(&EditWarning::ScriptsRemoved));
-    assert!(!warnings.contains(&EditWarning::StructureRemoved));
+    assert!(warnings.contains(&WarningCause::ScriptsRemoved));
+    assert!(!warnings.contains(&WarningCause::StructureRemoved));
     for (text, times) in [
         ("/MediaBox [0 0 100.5 200]", 2),
         ("/CropBox [10 10 90 190]", 2),
@@ -317,7 +317,7 @@ fn inherited_attributes_and_rotation_match_the_original() {
         .map(|(page, rotation)| PageItem::new(0, page).rotated(rotation))
         .into();
     let (output, warnings) = edit(&[&pdf], &turned);
-    assert!(warnings.contains(&EditWarning::StructureRemoved));
+    assert!(warnings.contains(&WarningCause::StructureRemoved));
     assert_eq!(count(&output, "/Rotate 180"), 2);
     assert_eq!(count(&output, "/Rotate"), 2, "90 + 270 = 0");
     assert_eq!(count(&output, "/StructParents"), 0);
@@ -358,12 +358,12 @@ fn removing_a_page_removes_everything_that_points_to_it() {
     let all = number(&[1, 2, 3]);
     let (output, warnings) = edit(&[&pdf], &without_pages(all.clone(), 0, &[3]));
     for expected in [
-        EditWarning::BookmarksRemoved { count: 1 },
-        EditWarning::LinksRemoved { count: 1 },
-        EditWarning::DestinationsRemoved { count: 1 },
-        EditWarning::ActionsRemoved { count: 1 },
-        EditWarning::StructureRemoved,
-        EditWarning::ScriptsRemoved,
+        WarningCause::BookmarksRemoved { count: 1 },
+        WarningCause::LinksRemoved { count: 1 },
+        WarningCause::DestinationsRemoved { count: 1 },
+        WarningCause::ActionsRemoved { count: 1 },
+        WarningCause::StructureRemoved,
+        WarningCause::ScriptsRemoved,
     ] {
         assert!(warnings.contains(&expected), "{expected:?}：{warnings:?}");
     }
@@ -387,7 +387,7 @@ fn removing_a_page_removes_everything_that_points_to_it() {
     assert_eq!(outline(&info.bookmarks), "Parent:-[Child:1[]] Third:2[]");
     assert_eq!(info.page_labels, ["ii", "A-1"]);
     assert!(
-        warnings.contains(&EditWarning::FieldsRemoved { count: 1 }),
+        warnings.contains(&WarningCause::FieldsRemoved { count: 1 }),
         "{warnings:?}"
     );
 }
@@ -403,15 +403,15 @@ fn merging_separates_fields_and_destinations_with_the_same_name() {
     let expected = [render(&first), render(&second)].concat();
     assert!(render(&output) == expected, "像素");
     for expected in [
-        EditWarning::FieldsRenamed { count: 2 },
-        EditWarning::DestinationsRenamed { count: 2 },
-        EditWarning::AttachmentsRenamed { count: 1 },
-        EditWarning::MetadataRemoved,
+        WarningCause::FieldsRenamed { count: 2 },
+        WarningCause::DestinationsRenamed { count: 2 },
+        WarningCause::AttachmentsRenamed { count: 1 },
+        WarningCause::MetadataRemoved,
     ] {
         assert!(warnings.contains(&expected), "{expected:?}：{warnings:?}");
     }
     assert!(
-        !warnings.contains(&EditWarning::LanguageRemoved),
+        !warnings.contains(&WarningCause::LanguageRemoved),
         "語言相同"
     );
     for (text, times) in [
@@ -448,7 +448,7 @@ fn merging_separates_fields_and_destinations_with_the_same_name() {
         .replace("zh-TW", "en-US");
     let (output, warnings) = edit(&[&first, other.as_bytes()], &items);
     assert_eq!(count(&output, "/Lang"), 0);
-    assert!(warnings.contains(&EditWarning::LanguageRemoved));
+    assert!(warnings.contains(&WarningCause::LanguageRemoved));
 }
 
 #[test]
@@ -460,7 +460,7 @@ fn repeated_pages_have_their_own_annotations() {
     assert!(pages[0] == expected[0] && pages[2] == expected[0], "像素");
     assert!(pages[1] == expected[1] && pages[3] == expected[1], "像素");
     assert!(
-        warnings.contains(&EditWarning::FieldsRenamed { count: 2 }),
+        warnings.contains(&WarningCause::FieldsRenamed { count: 2 }),
         "{warnings:?}"
     );
     for (text, times) in [
@@ -504,7 +504,7 @@ fn encrypted_sources_and_object_streams_are_written_in_plain() {
     assert_eq!(last.to_bits(), 1_f32.to_bits());
     let restricted: Vec<_> = warnings
         .iter()
-        .filter(|warning| warning.cause == EditWarning::RestrictionsRemoved)
+        .filter(|warning| warning.cause == WarningCause::RestrictionsRemoved)
         .map(|warning| warning.source)
         .collect();
     assert_eq!(restricted, [3]);
@@ -637,7 +637,7 @@ fn signatures_are_cleared_and_their_look_is_kept() {
         ),
     ]);
     let (output, warnings) = edit(&[&pdf], &number(&[1]));
-    assert_eq!(warnings, [EditWarning::SignaturesRemoved]);
+    assert_eq!(warnings, [WarningCause::SignaturesRemoved]);
     assert!(render(&output) == render(&pdf), "外觀");
     for (text, times) in [
         ("/ByteRange", 0),
@@ -695,7 +695,7 @@ fn layers_keep_their_default_state_after_merging() {
     assert!(render(&output) == expected, "像素");
     assert_eq!(count(&output, "Unused"), 0);
     assert!(
-        !warnings.contains(&EditWarning::LayerSettingsRemoved),
+        !warnings.contains(&WarningCause::LayerSettingsRemoved),
         "{warnings:?}"
     );
 }
@@ -778,14 +778,14 @@ fn repeated_and_broken_information_does_not_stop_the_pages() {
     let twice = pdf.replace(info, &format!("{:34}>>", "/Title (Old) /Title (New)"));
     let (output, warnings) = edit(&[twice.as_bytes()], &number(&[1]));
     assert_eq!(count(&output, "/Title (New)"), 1);
-    assert!(!warnings.contains(&EditWarning::MetadataUnreadable));
+    assert!(!warnings.contains(&WarningCause::MetadataUnreadable));
 
     let broken = pdf.replace(info, &format!("{:36}", "/Title (Sample) [["));
     assert_ne!(broken, pdf);
     let (output, warnings) = edit(&[broken.as_bytes()], &number(&[2]));
     assert_eq!(render(&output).len(), 1);
     assert!(
-        warnings.contains(&EditWarning::MetadataUnreadable),
+        warnings.contains(&WarningCause::MetadataUnreadable),
         "{warnings:?}"
     );
 }

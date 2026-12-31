@@ -15,16 +15,10 @@
 use std::ops::Range;
 
 /// 文字的來源，見 [`Char::source`]。
+#[doc(inline)]
 pub use stardust_sea_pdf_engine::Mapping;
-/// [`PageWarning`] 所指的註解或表單欄位的類型。
-pub use stardust_sea_pdf_engine::content::AnnotationKind;
-/// 讀取頁面或開啟文件時的警告。
-///
-/// 與文件資訊的 [`info::Warning`](crate::info::Warning)、轉換的
-/// [`convert::Warning`](crate::convert::Warning) 是不同的型別。
-pub use stardust_sea_pdf_engine::content::Warning as PageWarning;
-/// [`PageWarning`] 的原因。
-pub use stardust_sea_pdf_engine::content::WarningCause as PageWarningCause;
+
+use crate::PageWarning;
 
 mod order;
 mod project;

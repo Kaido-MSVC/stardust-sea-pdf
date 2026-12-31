@@ -29,9 +29,10 @@ use std::sync::atomic::AtomicBool;
 use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::{Limits, Password};
 
+use crate::PageWarning;
 use crate::error::{Error, Result};
 use crate::info::{Attachment, Info, PageLinks};
-use crate::text::{self, PageText, PageWarning};
+use crate::text::{self, PageText};
 
 /// 已開啟的 PDF。回傳的資料都不借用它。
 #[derive(Debug)]

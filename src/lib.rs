@@ -13,8 +13,8 @@
 //!
 //! ```
 //! use std::sync::atomic::AtomicBool;
-//! use stardust_sea_pdf::engine::candidate::Dpi;
-//! use stardust_sea_pdf::{jpg::Quality, pages::{self, Options}};
+//! use stardust_sea_pdf::Dpi;
+//! use stardust_sea_pdf::pages::{self, Options, Quality};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! # let pdf = include_bytes!("../crates/stardust-sea-pdf-engine/tests/fixtures/p3-font/vertical.pdf");
@@ -74,7 +74,7 @@ pub mod edit;
 mod error;
 mod fonts;
 pub mod info;
-pub mod jpg;
+mod jpg;
 pub mod model;
 pub mod output;
 pub mod pages;
@@ -87,15 +87,19 @@ pub mod text;
 mod writer;
 
 pub use error::{Error, Problem, Progress, Result};
-pub use stardust_sea_pdf_engine::{DecryptWarning, Password, PasswordTooLong};
+#[doc(inline)]
+pub use stardust_sea_pdf_engine::candidate::Dpi;
+#[doc(inline)]
+pub use stardust_sea_pdf_engine::content::{
+    AnnotationKind, Warning as PageWarning, WarningCause as PageWarningCause,
+};
+#[doc(inline)]
+pub use stardust_sea_pdf_engine::{DecryptWarning, InstalledFonts, Password, PasswordTooLong};
 
 /// 編譯 README 的範例。
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
-
-/// PDF 解析與渲染引擎。
-pub use stardust_sea_pdf_engine as engine;
 
 // 轉換流程的內部階段，不屬於穩定介面。
 #[doc(hidden)]

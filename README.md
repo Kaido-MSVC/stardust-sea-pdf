@@ -44,8 +44,8 @@ git-fetch-with-cli = true
 ```rust,no_run
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use stardust_sea_pdf::engine::candidate::Dpi;
-use stardust_sea_pdf::{jpg::Quality, pages::{self, Options}};
+use stardust_sea_pdf::Dpi;
+use stardust_sea_pdf::pages::{self, Options, Quality};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pdf = std::fs::read("input.pdf")?;
@@ -84,7 +84,7 @@ PDF 沒有內嵌字型時，JPG 預設回報錯誤並指出字型名稱。若要
 
 ```rust
 use std::sync::Arc;
-use stardust_sea_pdf::engine::InstalledFonts;
+use stardust_sea_pdf::InstalledFonts;
 use stardust_sea_pdf::pages::Options;
 
 let options = Options {
@@ -171,7 +171,8 @@ if let Some(selected) = page.select([72., 90.], [300., 130.]) {
 ```rust,no_run
 use std::sync::atomic::AtomicBool;
 use stardust_sea_pdf::reader::Reader;
-use stardust_sea_pdf::text::{Invisible, Mapping, Options, PageWarning};
+use stardust_sea_pdf::PageWarning;
+use stardust_sea_pdf::text::{Invisible, Mapping, Options};
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 let pdf = std::fs::read("input.pdf")?;
@@ -271,7 +272,7 @@ fn explain(error: &Error) -> String {
 | 公開金鑰加密與自訂的安全處理程式 | `Error::UnsupportedEncryption` | `Error::UnsupportedEncryption` |
 | 已加密且交叉引用損壞 | `Error::Damaged` | `Error::Damaged` |
 
-AES-256 檔案的權限會與加密的副本（`Perms`）核對。兩者不一致時採較嚴格的設定，並附上 `WarningCause::PermissionsMismatch` 警告。
+AES-256 檔案的權限會與加密的副本（`Perms`）核對。兩者不一致時採較嚴格的設定，並附上 `PageWarningCause::PermissionsMismatch` 警告。
 
 輸入密碼：
 

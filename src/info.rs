@@ -6,9 +6,10 @@
 //!
 //! 座標與 [`text`](crate::text) 相同，以頁面左上角為原點，單位為 pt。
 
+#[doc(inline)]
 pub use stardust_sea_pdf_engine::info::{
-    ActionKind, Attachment, Bookmark, Date, DateTime, Destination, InfoCause as Cause,
-    InfoPart as Part, InfoWarning as Warning, PageLink, PageLinks, Target, View,
+    ActionKind, Attachment, Bookmark, Date, DateTime, Destination, InfoCause as WarningCause,
+    InfoPart as WarningPart, InfoWarning as Warning, PageLink, PageLinks, Target, View,
 };
 use stardust_sea_pdf_engine::info::{DocumentInfo, Fields};
 
@@ -44,7 +45,10 @@ impl Info {
             let is_whole;
             (xmp, is_whole) = xmp::read(&bytes);
             if !is_whole {
-                warnings.push(Warning::new(Part::Xmp, Cause::Skipped { count: 1 }));
+                warnings.push(Warning::new(
+                    WarningPart::Xmp,
+                    WarningCause::Skipped { count: 1 },
+                ));
             }
         }
         // PDF 2.0 之前，多數軟體修改標題時只更新文件資訊字典。

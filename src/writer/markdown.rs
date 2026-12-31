@@ -13,10 +13,8 @@ use self::inline::{Inline, Place, Weight};
 use super::{Capped, MAX_OUTPUT, check_cancel, invalid};
 use crate::convert::Prepared;
 use crate::layout::flow;
-use crate::model::{
-    Block, Cell, Figure, Marker, PageLayout, Paragraph, Picture, PictureFormat, RunKind, Table,
-    VMerge,
-};
+use crate::model::{Block, Cell, Figure, Marker, PageLayout, Paragraph, RunKind, Table, VMerge};
+use crate::output::{Picture, PictureFormat};
 
 /// 寫出 Markdown。圖片以 `folder` 內的相對路徑引用。
 ///

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use stardust_sea_pdf::convert::{self, Prepared, WarningCause as Converted};
-use stardust_sea_pdf::engine::content::WarningCause;
 use stardust_sea_pdf::{Error, output, pages};
+use stardust_sea_pdf_engine::content::WarningCause;
 
 const PLAIN: &str = "Hello text|After words";
 

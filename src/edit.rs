@@ -50,21 +50,13 @@ use std::{fmt, mem};
 use stardust_sea_pdf_engine::document::PdfDocument;
 use stardust_sea_pdf_engine::{Assembler, EditError, Limits, MAX_INPUT_BYTES, Placement, Profile};
 
-pub use stardust_sea_pdf_engine::{EditWarning, MAX_OUTPUT_PAGES, Rotation};
+#[doc(inline)]
+pub use stardust_sea_pdf_engine::{EditWarning as WarningCause, MAX_OUTPUT_PAGES, Rotation};
 
 use crate::{Error, Password, Progress, Result};
 
 /// 來源的數量上限。
 pub const MAX_SOURCES: usize = 1024;
-
-/// 讀取一般檔案。最多讀取輸入上限加一個位元組，超過時由解析器拒絕。
-///
-/// # Errors
-///
-/// 不是一般檔案、無法讀取或記憶體不足。
-pub fn read_pdf(path: &Path) -> io::Result<Vec<u8>> {
-    read_stamped(path).map(|(bytes, _)| bytes)
-}
 
 /// 檔案的大小與修改時間。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,7 +222,7 @@ pub struct Warning {
     /// 來源的索引，由 0 起算。
     pub source: usize,
     /// 沒有保留或已改變的內容。
-    pub cause: EditWarning,
+    pub cause: WarningCause,
 }
 
 impl fmt::Display for Warning {

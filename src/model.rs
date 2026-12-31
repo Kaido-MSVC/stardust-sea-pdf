@@ -115,20 +115,6 @@ pub struct Glyph {
     pub figure: Option<usize>,
 }
 
-/// 圖片的檔案格式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PictureFormat {
-    Png,
-    Jpeg,
-}
-
-/// 文件內的圖片檔。相同內容只有一份。
-#[derive(Debug, Clone)]
-pub struct Picture {
-    pub format: PictureFormat,
-    pub data: Vec<u8>,
-}
-
 /// 圖上的一行可編輯文字。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Label {

@@ -8,9 +8,9 @@ use std::sync::atomic::AtomicBool;
 
 use flate2::{Compression, write::ZlibEncoder};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
-use stardust_sea_pdf::engine::content::{Event, WarningCause};
-use stardust_sea_pdf::engine::{Limits, document::PdfDocument};
 use stardust_sea_pdf::{convert, output, pages};
+use stardust_sea_pdf_engine::content::{Event, WarningCause};
+use stardust_sea_pdf_engine::{Limits, document::PdfDocument};
 
 const EDGE: usize = 16;
 /// 每一列的不透明度，含完全透明與不透明。

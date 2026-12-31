@@ -5,9 +5,10 @@ use std::sync::atomic::AtomicBool;
 
 use crate::convert::Prepared;
 use crate::model::{
-    Block, Cell, Figure, Label, ListItem, Marker, PageLayout, Paragraph, Picture, PictureFormat,
-    Placement, Rect, Row, Run, RunKind, Separator, Table, VMerge,
+    Block, Cell, Figure, Label, ListItem, Marker, PageLayout, Paragraph, Placement, Rect, Row, Run,
+    RunKind, Separator, Table, VMerge,
 };
+use crate::output::{Picture, PictureFormat};
 use crate::output::{markdown_pictures, write_markdown};
 
 fn run(text: &str) -> Run {

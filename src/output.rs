@@ -10,11 +10,24 @@ use stardust_sea_pdf_engine::{DecryptWarning, Limits};
 
 use crate::convert::{Prepared, Warning, WarningCause};
 use crate::edit::{self, PageItem, Sources};
-use crate::model::Picture;
 use crate::reader::Reader;
 use crate::text;
 use crate::writer::markdown::{self, Pictures};
 use crate::{Error, Password, Progress};
+
+/// 圖片的檔案格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureFormat {
+    Png,
+    Jpeg,
+}
+
+/// 文件內的圖片檔。相同內容只有一份。
+#[derive(Debug, Clone)]
+pub struct Picture {
+    pub format: PictureFormat,
+    pub data: Vec<u8>,
+}
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -171,7 +184,7 @@ pub fn write_text<W: Write>(
     let mut warnings: Vec<_> = document
         .map(|warning| Warning {
             page: 0,
-            cause: WarningCause::Rebuilt(warning),
+            cause: WarningCause::Document(warning),
         })
         .collect();
     let mut first_error = None;
@@ -502,7 +515,7 @@ pub fn commit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Block, Figure, PageLayout, Paragraph, PictureFormat, Rect, Run};
+    use crate::model::{Block, Figure, PageLayout, Paragraph, Rect, Run};
 
     fn document(text: &str) -> Prepared {
         let rect = Rect::new(40., 40., 500., 750.);
