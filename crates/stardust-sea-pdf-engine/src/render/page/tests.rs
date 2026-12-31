@@ -16,6 +16,7 @@ mod installed;
 mod layers;
 mod limits;
 mod lines;
+mod meshes;
 mod producers;
 
 const FONT: &[u8] = include_bytes!("../../../tests/fixtures/p3-font/test.ttf");

@@ -3,7 +3,10 @@
 //! 圖樣填色化為「以路徑裁切，再塗滿裁切範圍」。重複圖樣與軟遮罩的內容只解譯一次，
 //! 放在 [`Event::Hidden`] 之後，由使用者以事件索引引用。
 
+use std::cell::Cell;
 use std::rc::Rc;
+
+use super::mesh::{self, Mesh};
 
 use super::{
     BlendMode, ClipPath, ClipShape, Event, FillRule, Graphics, Interpreter, Matrix, Path,
@@ -27,6 +30,43 @@ pub enum Gradient {
     Axial([f64; 4]),
     /// 兩圓的圓心與半徑 `[x0, y0, r0, x1, y1, r1]`。
     Radial([f64; 6]),
+    /// 顏色是座標的函式。
+    Function,
+    /// 三角網格或曲面。
+    Mesh,
+}
+
+/// 軸向與放射以外的漸層資料。
+#[derive(Debug)]
+pub(crate) enum Surface {
+    /// 顏色只取決於查色表的位置。
+    Ramp,
+    Function(Box<Field>),
+    Mesh(Mesh),
+}
+
+/// 以座標求色的函式。
+#[derive(Debug)]
+pub(crate) struct Field {
+    /// `[x0, x1, y0, y1]`。
+    domain: [f64; 4],
+    /// 定義域到漸層空間。
+    pub(crate) matrix: Matrix,
+    functions: Vec<Function>,
+    space: ColorSpace,
+    /// 求一次顏色的大略步數。
+    pub(crate) cost: usize,
+}
+
+impl Field {
+    /// 定義域內一點的顏色。範圍之外或無法求值時為 `None`。
+    pub(crate) fn color(&self, [x, y]: [f64; 2]) -> Option<[f64; 3]> {
+        let [x0, x1, y0, y1] = self.domain;
+        if !((x0..=x1).contains(&x) && (y0..=y1).contains(&y)) {
+            return None;
+        }
+        tint(&self.functions, &self.space, &[x, y]).ok()
+    }
 }
 
 /// 已算好顏色的漸層。
@@ -37,8 +77,12 @@ pub struct Shading {
     /// 漸層範圍之外的顏色，只用於圖樣。
     background: Option<[f64; 3]>,
     bbox: Option<[f64; 4]>,
-    /// 參數由起點至終點等距取樣的 RGB。
+    /// 參數由起點至終點等距取樣的 RGB。直接以 RGB 內插的網格沒有查色表。
     colors: ManagedVec<[f64; 3]>,
+    pub(crate) surface: Surface,
+    average: [f64; 3],
+    /// 資料不完整，只有前面的部分。
+    partial: bool,
 }
 
 impl Shading {
@@ -55,6 +99,55 @@ impl Shading {
         let index = scaled as usize;
         self.colors.get(index).copied()
     }
+
+    /// 可代表整個漸層的單一顏色。軸向與放射取中點，其餘取中央或頂點的平均。
+    #[must_use]
+    pub fn average(&self) -> [f64; 3] {
+        self.average
+    }
+
+    /// 網格的顏色存放查色表的位置，而不是 RGB。
+    pub(crate) fn is_ramp(&self) -> bool {
+        !self.colors.is_empty()
+    }
+}
+
+/// 將分量換算為網格頂點的顏色。
+pub(super) struct Tone<'a> {
+    space: &'a ColorSpace,
+    ramp: bool,
+    /// 這一頁累計的色彩換算步數。
+    work: Cell<usize>,
+}
+
+impl Tone<'_> {
+    pub(super) fn is_ramp(&self) -> bool {
+        self.ramp
+    }
+
+    pub(super) fn color(&self, levels: &[f64]) -> Result<[f64; 3]> {
+        if self.ramp {
+            return Ok([levels.first().copied().unwrap_or(0.), 0., 0.]);
+        }
+        let mut work = self.work.get();
+        super::pay(&mut work, self.space.cost())?;
+        self.work.set(work);
+        self.space.rgb(levels)
+    }
+}
+
+/// 依序套用函式與色彩空間。沒有函式時直接以輸入為分量。
+fn tint(functions: &[Function], space: &ColorSpace, input: &[f64]) -> Result<[f64; 3]> {
+    if functions.is_empty() {
+        return space.rgb(input);
+    }
+    let mut levels = [0.; MAX_COMPONENTS];
+    let mut start = 0;
+    for function in functions {
+        function.eval(input, levels.get_mut(start..).ok_or(Error::Malformed)?)?;
+        start += function.outputs();
+    }
+    space.rgb(levels.get(..start).ok_or(Error::Malformed)?)
 }
 
 /// 以漸層塗滿裁切範圍。
@@ -214,7 +307,10 @@ fn bits<const N: usize>(values: [f64; N]) -> [u64; N] {
     values.map(f64::to_bits)
 }
 
-fn array<const N: usize>(resolver: &mut Resolver<'_>, value: &Value) -> Result<[f64; N]> {
+pub(super) fn array<const N: usize>(
+    resolver: &mut Resolver<'_>,
+    value: &Value,
+) -> Result<[f64; N]> {
     let direct = resolver.settled(value)?;
     numbers(direct.as_deref().unwrap_or(value).array()?)
 }
@@ -254,22 +350,25 @@ fn parse_shading(
     let kind = with_value(resolver, required(dict, b"ShadingType")?, |_, value| {
         value.int()
     })?;
-    if !matches!(kind, 2 | 3) {
-        return Err(resolver.unsupported(format!("漸層類型 {kind}")));
-    }
-    let coordinates = required(dict, b"Coords")?;
-    let gradient = if kind == 2 {
-        Gradient::Axial(array(resolver, coordinates)?)
-    } else {
-        let circles: [f64; 6] = array(resolver, coordinates)?;
-        if circles[2] < 0. || circles[5] < 0. {
-            return Err(Error::Malformed);
+    let gradient = match kind {
+        1 => Gradient::Function,
+        2 => Gradient::Axial(array(resolver, required(dict, b"Coords")?)?),
+        3 => {
+            let circles: [f64; 6] = array(resolver, required(dict, b"Coords")?)?;
+            if circles[2] < 0. || circles[5] < 0. {
+                return Err(Error::Malformed);
+            }
+            Gradient::Radial(circles)
         }
-        Gradient::Radial(circles)
+        4..=7 => Gradient::Mesh,
+        _ => return Err(resolver.unsupported(format!("漸層類型 {kind}"))),
     };
     let space = ColorSpace::parse(resolver, required(dict, b"ColorSpace")?, resources)?;
     // 索引色與圖樣不能用於以函式求色的漸層。
-    if matches!(space, ColorSpace::Indexed { .. } | ColorSpace::Pattern(_)) {
+    let by_function = kind < 4 || field(dict, b"Function").is_some();
+    if matches!(space, ColorSpace::Pattern(_))
+        || (by_function && matches!(space, ColorSpace::Indexed { .. }))
+    {
         return Err(Error::Malformed);
     }
     let background = field(dict, b"Background")
@@ -280,6 +379,33 @@ fn parse_shading(
     let bbox = field(dict, b"BBox")
         .map(|value| array(resolver, value))
         .transpose()?;
+    let common = |gradient, colors, surface, average| Shading {
+        gradient,
+        extend: [false; 2],
+        background,
+        bbox,
+        colors,
+        surface,
+        average,
+        partial: false,
+    };
+    if kind == 1 {
+        let (surface, average) = parse_field(resolver, work, dict, space)?;
+        let colors = ManagedVec::new(&resolver.pool());
+        return Ok(Rc::new(common(gradient, colors, surface, average)));
+    }
+    if kind >= 4 {
+        let object = object.as_ref().ok_or(Error::Malformed)?;
+        let (mesh, colors, partial) = parse_mesh(resolver, work, object, kind, &space)?;
+        let mut average = mesh.average().unwrap_or_default();
+        let mut shading = common(gradient, colors, Surface::Mesh(mesh), average);
+        if shading.is_ramp() {
+            average = shading.color(average[0]).unwrap_or_default();
+        }
+        shading.average = average;
+        shading.partial = partial;
+        return Ok(Rc::new(shading));
+    }
     let domain = field(dict, b"Domain").map_or(Ok([0., 1.]), |value| array(resolver, value))?;
     let extend = field(dict, b"Extend").map_or(Ok([false; 2]), |value| {
         with_value(resolver, value, |_, value| match value.array()? {
@@ -288,16 +414,78 @@ fn parse_shading(
         })
     })?;
     let functions = Function::parse_set(resolver, required(dict, b"Function")?)?;
-    Ok(Rc::new(Shading {
-        gradient,
-        extend,
-        background,
-        bbox,
-        colors: ramp(resolver, work, &space, &functions, domain)?,
-    }))
+    let colors = ramp(resolver, work, &space, &functions, domain)?;
+    let mut shading = common(gradient, colors, Surface::Ramp, [0.; 3]);
+    shading.extend = extend;
+    shading.average = shading.color(0.5).unwrap_or_default();
+    Ok(Rc::new(shading))
 }
 
-/// 建立查色表。
+/// 類型 1：以座標求色。第二項是定義域中央的顏色。
+fn parse_field(
+    resolver: &mut Resolver<'_>,
+    work: &mut usize,
+    dict: &Dict,
+    space: ColorSpace,
+) -> Result<(Surface, [f64; 3])> {
+    let domain = mesh::domain(resolver, dict)?;
+    let matrix = matrix(resolver, dict)?;
+    let functions = Function::parse_set(resolver, required(dict, b"Function")?)?;
+    let outputs: usize = functions.iter().map(Function::outputs).sum();
+    if outputs != space.count() || functions.iter().any(|function| function.inputs() != 2) {
+        return Err(Error::Malformed);
+    }
+    let cost = functions.iter().map(Function::cost).sum::<usize>() + space.cost();
+    super::pay(work, cost)?;
+    let [x0, x1, y0, y1] = domain;
+    // 中央無法求值時，其他位置仍可能有顏色。
+    let average = tint(&functions, &space, &[x0.midpoint(x1), y0.midpoint(y1)]);
+    let field = Field {
+        domain,
+        matrix,
+        functions,
+        space,
+        cost,
+    };
+    Ok((
+        Surface::Function(Box::new(field)),
+        average.unwrap_or_default(),
+    ))
+}
+
+/// 類型 4 至 7。有函式或單一分量的分色使用查色表，其餘在頂點換算為 RGB。
+fn parse_mesh<'a>(
+    resolver: &mut Resolver<'a>,
+    work: &mut usize,
+    object: &Object<'a>,
+    kind: i64,
+    space: &ColorSpace,
+) -> Result<(Mesh, ManagedVec<[f64; 3]>, bool)> {
+    let dict = object.value.dict()?;
+    let functions = match field(dict, b"Function") {
+        Some(function) => Function::parse_set(resolver, function)?,
+        None => Vec::new(),
+    };
+    let single = matches!(space, ColorSpace::Tint { .. }) && space.count() == 1;
+    let by_ramp = !functions.is_empty() || single;
+    let colors = if by_ramp {
+        let range = mesh::first_range(resolver, dict)?;
+        ramp(resolver, work, space, &functions, range)?
+    } else {
+        ManagedVec::new(&resolver.pool())
+    };
+    let tone = Tone {
+        space,
+        ramp: by_ramp,
+        work: Cell::new(*work),
+    };
+    let components = if by_ramp { 1 } else { space.count() };
+    let (mesh, partial) = mesh::parse(resolver, object, kind, components, &tone)?;
+    *work = tone.work.get();
+    Ok((mesh, colors, partial))
+}
+
+/// 建立查色表。沒有函式時，色彩空間須只有一個分量。
 fn ramp(
     resolver: &mut Resolver<'_>,
     work: &mut usize,
@@ -305,7 +493,11 @@ fn ramp(
     functions: &[Function],
     [low, high]: [f64; 2],
 ) -> Result<ManagedVec<[f64; 3]>> {
-    let outputs: usize = functions.iter().map(Function::outputs).sum();
+    let outputs = if functions.is_empty() {
+        1
+    } else {
+        functions.iter().map(Function::outputs).sum()
+    };
     if outputs != space.count() || functions.iter().any(|function| function.inputs() != 1) {
         return Err(Error::Malformed);
     }
@@ -319,13 +511,7 @@ fn ramp(
     for step in 0..=STEPS {
         let ratio = f64::from(step) / f64::from(STEPS);
         let input = [low + ratio * (high - low)];
-        let mut levels = [0.; MAX_COMPONENTS];
-        let mut start = 0;
-        for function in functions {
-            function.eval(&input, &mut levels[start..])?;
-            start += function.outputs();
-        }
-        colors.push(space.rgb(&levels[..outputs])?)?;
+        colors.push(tint(functions, space, &input)?)?;
     }
     Ok(colors)
 }
@@ -482,6 +668,7 @@ impl<'pdf> Interpreter<'_, 'pdf> {
                 if field(dict, b"ExtGState").is_some() {
                     return Err(self.resolver.unsupported("漸層圖樣的 ExtGState"));
                 }
+                self.note_shading(&shading)?;
                 Ok(Definition::Shading { shading, matrix })
             }
             _ => Err(self.resolver.unsupported(format!("圖樣類型 {kind}"))),
@@ -503,6 +690,7 @@ impl<'pdf> Interpreter<'_, 'pdf> {
             name,
             |resolver, value| parse_shading(resolver, work, value, resources),
         )?;
+        self.note_shading(&shading)?;
         self.shade(
             &shading,
             graphics.transform,
@@ -510,6 +698,13 @@ impl<'pdf> Interpreter<'_, 'pdf> {
             graphics,
             graphics.fill_alpha,
         )
+    }
+
+    fn note_shading(&mut self, shading: &Shading) -> Result<()> {
+        if shading.partial {
+            self.lose(WarningCause::PartialShading, None)?;
+        }
+        Ok(())
     }
 
     fn shade(

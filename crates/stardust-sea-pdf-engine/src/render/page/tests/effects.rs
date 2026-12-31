@@ -475,8 +475,8 @@ fn unsupported_shadings_and_patterns_are_skipped() {
     let shading = |entries: &str| format!("/Shading << /S << {entries} >> >>");
     for (entries, expected) in [
         (
-            "/ShadingType 4 /ColorSpace /DeviceRGB".to_owned(),
-            "漸層類型 4",
+            "/ShadingType 8 /ColorSpace /DeviceRGB".to_owned(),
+            "漸層類型 8",
         ),
         (
             format!("/ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 1 0] {RAMP}"),
@@ -518,8 +518,8 @@ fn unsupported_features_are_named() {
         let (_, feature) = warning.split_once('：').expect("功能名稱");
         feature.to_owned()
     };
-    let mesh = "/Shading << /S << /ShadingType 4 /ColorSpace /DeviceRGB >> >>";
-    assert_eq!(named("/S sh", mesh, &[]), "漸層類型 4");
+    let unknown = "/Shading << /S << /ShadingType 8 /ColorSpace /DeviceRGB >> >>";
+    assert_eq!(named("/S sh", unknown, &[]), "漸層類型 8");
     let state = "/ExtGState << /B << /BM /Future >> >>";
     assert_eq!(named("/B gs", state, &[]), "混合模式 Future");
     assert_eq!(named("1 2 foo", "", &[]), "不認得的運算子");

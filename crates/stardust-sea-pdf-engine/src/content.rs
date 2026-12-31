@@ -20,7 +20,8 @@ use crate::{Cluster, Error, Geometry, Limits, Mapping, Result, Source};
 
 pub(crate) mod annotation;
 mod layers;
-mod pattern;
+pub(crate) mod mesh;
+pub(crate) mod pattern;
 mod recover;
 
 use annotation::recoverable;

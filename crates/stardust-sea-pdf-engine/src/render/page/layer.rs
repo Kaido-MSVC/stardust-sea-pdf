@@ -5,11 +5,14 @@ use std::rc::Rc;
 
 use super::{Clip, FillRule, PathSegment, Pixel, Replay, Run, Window, inverse, meet};
 use crate::buffers::{BufferPool, ManagedVec};
+use crate::content::pattern::Surface;
 use crate::content::{Event, Gradient, Group, Matrix, Shade, Shading, Tile};
 use crate::render::pixel::{self, Paint};
 use crate::syntax::object::cancelled;
 use crate::{Error, Result};
 use std::sync::atomic::AtomicBool;
+
+mod mesh;
 
 /// 圖層的巢狀上限。
 pub(super) const MAX_LAYERS: usize = 16;
@@ -450,6 +453,11 @@ impl Replay<'_> {
             return Ok(());
         }
         let shading = &*shade.shading;
+        match &shading.surface {
+            Surface::Ramp => {}
+            Surface::Function(field) => return self.shade_field(shade, field),
+            Surface::Mesh(mesh) => return self.shade_mesh(shade, mesh),
+        }
         // 矩陣沒有面積時沒有可見的漸層。
         let Ok(back) = inverse(self.map.compose(shade.matrix)?) else {
             return Ok(());
@@ -699,5 +707,7 @@ fn locate(shading: &Shading, [x, y]: [f64; 2]) -> Option<f64> {
             // 沒有實根時是 NaN，不在任何範圍內。
             [p.max(q), p.min(q)].into_iter().find(valid)
         }
+        // 另行繪製。
+        Gradient::Function | Gradient::Mesh => None,
     }
 }

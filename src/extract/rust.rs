@@ -230,7 +230,7 @@ impl Walker<'_> {
     /// 代表填色的單一顏色。圖樣與圖片以黑色代表。
     fn ink_color(&self, paint: Option<usize>) -> [f64; 3] {
         match paint.and_then(|index| self.scene.events.get(index)) {
-            Some(Event::Shade(shade)) => shade.shading.color(0.5).unwrap_or_default(),
+            Some(Event::Shade(shade)) => shade.shading.average(),
             Some(Event::Path(path)) => path.fill.map(|(color, _)| color).unwrap_or_default(),
             _ => [0.; 3],
         }

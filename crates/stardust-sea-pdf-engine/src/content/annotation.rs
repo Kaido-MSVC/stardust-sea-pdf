@@ -175,6 +175,8 @@ pub enum WarningCause {
     IgnoredRotation,
     /// 字型缺少字形，該字沒有畫出。
     MissingGlyphs,
+    /// 網格漸層的資料不完整，只畫出可讀取的部分。
+    PartialShading,
 }
 
 impl WarningCause {
@@ -284,6 +286,9 @@ impl fmt::Display for Warning {
             }
             WarningCause::PartialImage => {
                 return write!(f, "{count} 張圖片的資料不完整，缺少的部分留白");
+            }
+            WarningCause::PartialShading => {
+                return write!(f, "{count} 個漸層的資料不完整，只畫出可讀取的部分");
             }
             WarningCause::MissingGlyphs => {
                 write!(f, "{count} 個字沒有字形，未畫出")?;
