@@ -1,16 +1,16 @@
 # 交接紀錄
 
-2026-12-31，版本 0.14.0，0.15 的頁面操作已完成，尚未發布。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-31，版本 0.15.0。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
 - PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，輸出解密後的 PDF 見 [ADR-031](docs/adr/ADR-031.md)，CMap 與合成粗體見 [ADR-032](docs/adr/ADR-032.md)，文字 API 與文件資訊見 [ADR-033](docs/adr/ADR-033.md)，頁面操作見 [ADR-034](docs/adr/ADR-034.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.1.0 至 v0.14.0 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.1.0 至 v0.15.0 已公開，不可移動。沒有建立 GitHub Release。
 
-## 0.15 的變更（尚未發布）
+## 0.15.0 的變更
 
-新增合併、分割、刪除、重排、重複與旋轉頁面。規則見 [ADR-034](docs/adr/ADR-034.md)，範例見 [README](README.md)。版本號與標籤還沒有變更。
+新增合併、分割、刪除、重排、重複與旋轉頁面。規則見 [ADR-034](docs/adr/ADR-034.md)，範例見 [README](README.md)。
 
 27 份測試檔的 DOCX、ODT、Markdown 與 JPG（預設與 `--system-fonts`，共 996 個檔案）與 0.14.0 逐位元組相同，`--decrypt` 的輸出也相同。
 
@@ -34,6 +34,8 @@
 
 ### pdfword 可以如何使用
 
+標籤改為 `v0.15.0`，既有的轉換程式不必修改。
+
 1. `Sources::open` 會檢查所有來源，適合在使用者加入檔案時呼叫，並以 `Error::Source` 指出需要密碼的檔案。
 2. 頁面縮圖的拖曳、刪除與旋轉只需要修改 `Vec<PageItem>`，按下儲存才輸出。
 3. 輸出時使用 `write_pages`，由 pdfword 以自己的暫存檔流程寫入。`commit_pages` 與 `commit_parts` 使用硬連結，在 exFAT 會失敗。
@@ -51,7 +53,7 @@
 | 旋轉 4,096 頁（9 MiB） | 0.2 s | 24 MiB |
 | 1,000 頁分成 1,000 個檔案 | 8.7 s | 29 MiB |
 
-峰值取決於最大的來源，不隨檔案數增加。執行檔由 5,507,072 增加為 5,970,944 位元組（約 453 KiB，兩者都以 1.85.0 建置）。
+峰值取決於最大的來源，不隨檔案數增加。執行檔由 5,507,072 增加為 5,969,920 位元組（約 452 KiB，兩者都以 1.85.0 建置）。
 
 ## 0.14.0 的變更
 
@@ -602,7 +604,7 @@ Visual Studio 正在更新時，腳本會找不到 AddressSanitizer 的執行環
 |---|---|
 | 0.13 | 預先定義的 CMap、合成粗體（已發布） |
 | 0.14 | 文字 API（逐字座標、搜尋、選取、反白矩形）、文件資訊（書籤、內部連結、標題與作者、頁面標籤、附件）（已發布） |
-| 0.15 | 合併、分割、刪除、重排、旋轉頁面（已完成，尚未發布） |
+| 0.15 | 合併、分割、刪除、重排、旋轉頁面（已發布） |
 | 0.16 | 其餘漸層類型、合成斜體、產生缺少的表單外觀 |
 | 1.0 | 不加新功能，只整理並凍結公開介面 |
 | 1.x | 表單填寫、新增註解、註解平面化，之後再評估頁面內容編輯 |
