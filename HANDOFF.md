@@ -1,14 +1,14 @@
 # 交接紀錄
 
-2026-12-31，版本 0.16.0，1.0 的介面整理已完成而尚未發布。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
+2026-12-31，版本 1.0.0-rc.1，是 1.0 的候選版。P3 階段的舊紀錄在 [docs/history/HANDOFF.md](docs/history/HANDOFF.md)，內容已不反映現況。
 
 ## 目前狀態
 
 - PDF 可轉成 JPG、PNG、結構 DOCX、ODT 與 Markdown。架構與判定規則見 [ADR-023](docs/adr/ADR-023.md)，加密檔案見 [ADR-024](docs/adr/ADR-024.md) 與 [ADR-027](docs/adr/ADR-027.md)，不標準的檔案見 [ADR-025](docs/adr/ADR-025.md)，JBIG2 與圖片上限見 [ADR-026](docs/adr/ADR-026.md)，JPEG 2000 見 [ADR-028](docs/adr/ADR-028.md)，Markdown 見 [ADR-029](docs/adr/ADR-029.md)，輸入密碼、清單續行與跨頁儲存格見 [ADR-030](docs/adr/ADR-030.md)，輸出解密後的 PDF 見 [ADR-031](docs/adr/ADR-031.md)，CMap 與合成粗體見 [ADR-032](docs/adr/ADR-032.md)，文字 API 與文件資訊見 [ADR-033](docs/adr/ADR-033.md)，頁面操作見 [ADR-034](docs/adr/ADR-034.md)，其餘漸層、合成斜體與表單外觀見 [ADR-035](docs/adr/ADR-035.md)，1.0 的公開介面見 [ADR-036](docs/adr/ADR-036.md)，支援範圍見 [README](README.md)。
 - 純 Rust，MSRV 1.85.0，`forbid(unsafe_code)`，不新增相依套件，不修改 `vendor`。
-- 標籤 v0.1.0 至 v0.16.0 已公開，不可移動。沒有建立 GitHub Release。
+- 標籤 v0.1.0 至 v0.16.0，以及候選版 v1.0.0-rc.1 已公開，不可移動。沒有建立 GitHub Release。
 
-## 1.0 的介面整理（尚未發布）
+## 1.0.0-rc.1 的變更
 
 只整理公開介面，輸出與 0.16.0 逐位元組相同。範圍與理由見 [ADR-036](docs/adr/ADR-036.md)，使用者要修改的地方見[升級對照表](docs/upgrading-to-1.0.md)。
 
@@ -16,7 +16,13 @@
 - 命令列程式需要而不屬於介面的項目標示 `doc(hidden)`。
 - 磁碟不支援硬連結時，改為建立新檔再複製內容，仍不覆寫。
 
-下一步：發布 `1.0.0-rc.1`，在 pdfword 的倉庫依對照表修改並驗收，再發布 1.0.0。
+### 發布 1.0.0 的條件
+
+1. pdfword 換用候選版，依對照表修改。
+2. 使用者以換用後的 pdfword 試用，沒有問題。
+3. 期間沒有再改變公開介面，也就是 `docs/public-api.txt` 與 `v1.0.0-rc.1` 相同。
+
+需要改變公開介面時，另外發布下一個候選版，重新試用。
 
 ### 公開介面的清單
 
@@ -667,7 +673,7 @@ Visual Studio 正在更新時，腳本會找不到 AddressSanitizer 的執行環
 | 0.14 | 文字 API（逐字座標、搜尋、選取、反白矩形）、文件資訊（書籤、內部連結、標題與作者、頁面標籤、附件）（已發布） |
 | 0.15 | 合併、分割、刪除、重排、旋轉頁面（已發布） |
 | 0.16 | 其餘漸層類型、合成斜體、產生缺少的表單外觀（已發布） |
-| 1.0 | 不加新功能，只整理並凍結公開介面（介面已完成，尚未發布） |
+| 1.0 | 不加新功能，只整理並凍結公開介面（已發布候選版 1.0.0-rc.1） |
 | 1.x | 表單填寫、新增註解、註解平面化，之後再評估頁面內容編輯 |
 
 ### 1.0 的條件
@@ -675,7 +681,7 @@ Visual Studio 正在更新時，腳本會找不到 AddressSanitizer 的執行環
 - 上述 0.13 至 0.16 完成。
 - pdfword 已實際使用一段時間。
 - 主套件的公開介面已整理，不需要 `engine` 路徑，見 ADR-036（已完成）。
-- 先發布 `1.0.0-rc.1`，pdfword 改用後驗收。
+- 已發布候選版，還要符合「發布 1.0.0 的條件」。
 - 0.15 設計修改 PDF 的架構時，已考慮日後的表單填寫與內容編輯。
 
 ### 不做
