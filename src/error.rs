@@ -45,7 +45,9 @@ pub enum Error {
     NoSuchSource(usize),
     /// 無法讀取來源檔。
     Input { path: PathBuf, source: io::Error },
-    /// 有多個來源時，某一個來源的問題。
+    /// 來源檔在開啟後被修改或替換，須重新開啟。一律包在 [`Self::Source`] 內，以指出是哪一個。
+    SourceChanged,
+    /// 某一個來源的問題。只有一個來源時，除了 [`Self::SourceChanged`] 都直接回報。
     Source {
         /// 由 0 起算。
         index: usize,
@@ -221,6 +223,7 @@ impl fmt::Display for Error {
             Self::NoPages => f.write_str("沒有要輸出的頁面"),
             Self::NoSuchSource(index) => write!(f, "沒有第 {} 個檔案", index.saturating_add(1)),
             Self::Input { source, .. } => write!(f, "無法讀取 PDF（{:?}）", source.kind()),
+            Self::SourceChanged => f.write_str("檔案在開啟後已被修改或替換，請重新開啟"),
             Self::Source { index, name, error } => {
                 let index = index.saturating_add(1);
                 write!(f, "第 {index} 個檔案「{}」：{error}", name.display())

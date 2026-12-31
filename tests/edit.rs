@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use stardust_sea_pdf::edit::{
     EditWarning, PageItem, Rotation, Source, Sources, rotate_pages, split_every, without_pages,
@@ -355,7 +356,7 @@ fn removing_a_page_removes_everything_that_points_to_it() {
     let pdf = sample("1 0 0");
     let cancel = AtomicBool::new(false);
     let all = number(&[1, 2, 3]);
-    let (output, warnings) = edit(&[&pdf], &without_pages(all.clone(), &[3]));
+    let (output, warnings) = edit(&[&pdf], &without_pages(all.clone(), 0, &[3]));
     for expected in [
         EditWarning::BookmarksRemoved { count: 1 },
         EditWarning::LinksRemoved { count: 1 },
@@ -380,7 +381,7 @@ fn removing_a_page_removes_everything_that_points_to_it() {
     assert_eq!(reader.links(1).expect("連結").links.len(), 1);
 
     // 父項的目標不在時保留結構。
-    let (output, warnings) = edit(&[&pdf], &without_pages(all, &[1]));
+    let (output, warnings) = edit(&[&pdf], &without_pages(all, 0, &[1]));
     let mut reader = Reader::open(&output, None, &cancel).expect("輸出");
     let info = reader.info().expect("資訊");
     assert_eq!(outline(&info.bookmarks), "Parent:-[Child:1[]] Third:2[]");
@@ -856,8 +857,70 @@ fn refusals_name_the_file_and_leave_nothing_behind() {
     assert!(matches!(result, Err(Error::AlreadyExists(_))));
     assert_eq!(fs::read(&target).expect("既有檔案"), "既有內容".as_bytes());
     let mut turned = number(&[1, 2]);
-    rotate_pages(&mut turned, &[2], Rotation::R90);
+    rotate_pages(&mut turned, 0, &[2], Rotation::R90);
     let other = folder.0.join("其他.pdf");
     commit_pages(&other, &mut sources, &turned, |_| {}).expect("輸出");
     assert_eq!(folder.files(), 2);
+}
+
+#[test]
+fn files_changed_after_opening_are_refused() {
+    let folder = Folder::new("edit-changed");
+    let [first, second, target] = ["a.pdf", "b.pdf", "out.pdf"].map(|name| folder.0.join(name));
+    let pdf = sample("1 0 0");
+    let cancel = AtomicBool::new(false);
+    // 頁數、長度與結構都相同，只有內容不同。
+    let other = sample("0 1 1");
+    assert_eq!(pdf.len(), other.len());
+    for count in [2, 1] {
+        for path in [&first, &second] {
+            fs::write(path, &pdf).expect("來源");
+        }
+        let paths = [&first, &second].into_iter().take(count);
+        let sources = paths.map(Source::from_path).collect();
+        let mut sources = Sources::open(sources, &cancel).expect("來源");
+        let items = sources.all_pages();
+        let modified = |path: &PathBuf| fs::metadata(path).and_then(|data| data.modified());
+
+        // 只有時間改變，內容相同時不受影響。
+        let time = modified(&first).expect("時間") + Duration::from_secs(60);
+        let touch = |path: &PathBuf, time| {
+            let file = fs::File::options().write(true).open(path);
+            file.and_then(|file| file.set_modified(time)).expect("時間");
+        };
+        touch(&first, time);
+        write_pages(&mut sources, &items, Vec::new(), |_| {}).expect("內容相同");
+
+        let changed = [&first, &second][count - 1];
+        let original = modified(changed).expect("時間");
+        fs::write(changed, &other).expect("修改");
+        // 需要重讀的檔案，連修改時間也還原時仍要發現。
+        let time = if count == 2 {
+            original
+        } else {
+            original + Duration::from_secs(60)
+        };
+        touch(changed, time);
+        // 讓第二個檔案不在記憶體內。
+        if count == 2 {
+            write_pages(&mut sources, &number(&[1]), Vec::new(), |_| {}).expect("第一個檔案");
+        }
+        let error = commit_pages(&target, &mut sources, &items, |_| {}).expect_err("已修改");
+        let shown = error.to_string();
+        let name = changed.display().to_string();
+        assert!(shown.contains(&name) && shown.contains("修改"), "{shown}");
+        assert!(!target.exists(), "不留下檔案");
+
+        // 換成頁數不同的檔案，分割時已完成的部分也要移除。
+        fs::write(changed, fixture!("plain")).expect("替換");
+        let parts = [(target.clone(), items.clone())];
+        commit_parts(&mut sources, &parts, |_| {}).expect_err("已替換");
+        assert!(!target.exists(), "不留下檔案");
+
+        fs::remove_file(changed).expect("刪除");
+        commit_pages(&target, &mut sources, &items, |_| {}).expect_err("已刪除");
+        // 還原後可以繼續使用。
+        fs::write(changed, &pdf).expect("還原");
+        write_pages(&mut sources, &items, Vec::new(), |_| {}).expect("還原後");
+    }
 }

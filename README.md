@@ -356,9 +356,9 @@ for warning in warnings {
 
 // 刪除第 2 頁，並將第 3 頁起順時針旋轉 90 度。
 let mut sources = Sources::open(vec![Source::from_path("a.pdf")], &cancel)?;
-let mut pages = edit::without_pages(sources.pages(0), &[2]);
+let mut pages = edit::without_pages(sources.pages(0), 0, &[2]);
 let turned = edit::parse_pages("3-", sources.page_count(0))?;
-edit::rotate_pages(&mut pages, &turned, Rotation::R90);
+edit::rotate_pages(&mut pages, 0, &turned, Rotation::R90);
 output::commit_pages(Path::new("edited.pdf"), &mut sources, &pages, |_| {})?;
 
 // 每 10 頁一份。任何一份失敗時，刪除這次已建立的檔案。
@@ -378,6 +378,8 @@ output::commit_parts(&mut sources, &parts, |_| {})?;
 - 沒有保留的內容都會回傳 `edit::Warning`，請顯示給使用者。
 - 權限的規則與「輸出解密後的 PDF」相同，合併時逐一檢查每個來源，錯誤以 `Error::Source` 指出是哪一個檔案。輸出一律不加密。
 - 需要由物件重建的損壞檔案無法確認內容完整，因此拒絕。
+- `without_pages` 與 `rotate_pages` 的第二個參數是來源的索引，只影響該來源的頁面。
+- 以路徑指定的檔案在 `Sources::open` 之後被修改或替換時，寫出會失敗，並以 `Error::Source` 內的 `Error::SourceChanged` 指出是哪一個檔案，請重新開啟。能偵測的範圍見 ADR-034 第 8 節。
 - 不修改來源，也不覆寫既有檔案。以路徑指定的來源用到時才讀入，合併時同時只有一個在記憶體。寫到任何 `Write` 時使用 `output::write_pages`。
 
 逐項的規則見 [ADR-034](docs/adr/ADR-034.md)。

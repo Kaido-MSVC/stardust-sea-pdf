@@ -134,11 +134,11 @@ impl Command {
         let items = match self.action {
             Action::Merge => items,
             Action::Pages(pages) => listed(parse(&pages)?),
-            Action::Delete(pages) => without_pages(items, &parse(&pages)?),
+            Action::Delete(pages) => without_pages(items, 0, &parse(&pages)?),
             Action::Rotate(rotation, pages) => {
                 let pages =
                     pages.map_or_else(|| Ok((1..=count).collect()), |pages| parse(&pages))?;
-                rotate_pages(&mut items, &pages, rotation);
+                rotate_pages(&mut items, 0, &pages, rotation);
                 items
             }
             Action::Every(size) => {

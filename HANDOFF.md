@@ -26,7 +26,7 @@
 |---|---|
 | `edit` | `Source`、`Sources`、`PageItem`、`Warning`、`EditWarning`、`Rotation`、`parse_pages`、`PageListError`、`without_pages`、`rotate_pages`、`split_every`、`read_pdf`、`MAX_SOURCES`、`MAX_OUTPUT_PAGES` |
 | `output` | `write_pages`、`commit_pages`、`commit_parts` |
-| `Error` | `NoPages`、`NoSuchSource`、`Input`、`Source` |
+| `Error` | `NoPages`、`NoSuchSource`、`Input`、`Source`、`SourceChanged` |
 | 引擎 | `Assembler`、`Placement`、`Profile`、`EditError`、`EditWarning`、`PdfDocument::check_editable`、`PdfDocument::profile`、`Rotation::from_degrees`、`MAX_EDITED_BYTES`、`MAX_OUTPUT_PAGES` |
 | 命令列 | `--merge`、`--split`、`--pages`、`--rotate` |
 
@@ -37,7 +37,8 @@
 1. `Sources::open` 會檢查所有來源，適合在使用者加入檔案時呼叫，並以 `Error::Source` 指出需要密碼的檔案。
 2. 頁面縮圖的拖曳、刪除與旋轉只需要修改 `Vec<PageItem>`，按下儲存才輸出。
 3. 輸出時使用 `write_pages`，由 pdfword 以自己的暫存檔流程寫入。`commit_pages` 與 `commit_parts` 使用硬連結，在 exFAT 會失敗。
-4. 警告有來源的索引，請逐一顯示，尤其是簽章失效與限制移除。
+4. 使用者編輯頁面清單的期間，來源可能被其他程式修改。寫出時會得到 `Error::SourceChanged`（包在 `Error::Source` 內），請提示重新開啟，不要沿用原本的頁面清單。
+5. 警告有來源的索引，請逐一顯示，尤其是簽章失效與限制移除。
 
 ### 效能
 

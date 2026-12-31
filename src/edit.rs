@@ -39,10 +39,12 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{self, File, Metadata};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
 use std::{fmt, mem};
 
 use stardust_sea_pdf_engine::document::PdfDocument;
@@ -61,6 +63,28 @@ pub const MAX_SOURCES: usize = 1024;
 ///
 /// 不是一般檔案、無法讀取或記憶體不足。
 pub fn read_pdf(path: &Path) -> io::Result<Vec<u8>> {
+    read_stamped(path).map(|(bytes, _)| bytes)
+}
+
+/// 檔案的大小與修改時間。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    length: u64,
+    /// 檔案系統不提供時為 `None`。
+    modified: Option<SystemTime>,
+}
+
+impl From<Metadata> for Stamp {
+    fn from(metadata: Metadata) -> Self {
+        Self {
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
+}
+
+/// 檔案的內容，以及讀取之前的大小與修改時間。
+fn read_stamped(path: &Path) -> io::Result<(Vec<u8>, Stamp)> {
     let read_limit = u64::try_from(MAX_INPUT_BYTES + 1).unwrap_or(u64::MAX);
     let file = File::open(path)?;
     let metadata = file.metadata()?;
@@ -72,7 +96,30 @@ pub fn read_pdf(path: &Path) -> io::Result<Vec<u8>> {
     let size = usize::try_from(metadata.len().min(read_limit)).unwrap_or(0);
     input.try_reserve_exact(size.saturating_add(1))?;
     file.take(read_limit).read_to_end(&mut input)?;
-    Ok(input)
+    Ok((input, metadata.into()))
+}
+
+/// 內容的雜湊值，用來發現檔案在開啟後改變。
+///
+/// 每 32 個位元組分成 4 組同時計算，大檔的時間遠小於讀取。起始值由 `state` 隨機決定。每一步都可逆，
+/// 因此只改變一組 8 個位元組時一定不同，其他情況相同的機率約為 2 的 64 次方分之一。
+fn digest(state: &RandomState, bytes: &[u8]) -> u64 {
+    // 任意的大奇數，乘法才可逆。
+    const FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut lanes = [0_u64, 1, 2, 3].map(|lane| state.hash_one(lane));
+    let mut mix = |block: &[u8]| {
+        for (lane, word) in lanes.iter_mut().zip(block.chunks_exact(8)) {
+            let word = u64::from_le_bytes(word.try_into().unwrap_or_default());
+            *lane = (*lane ^ word).wrapping_mul(FACTOR).rotate_left(29);
+        }
+    };
+    let blocks = bytes.chunks_exact(32);
+    let rest = blocks.remainder();
+    blocks.for_each(&mut mix);
+    let mut last = [0; 32];
+    last[..rest.len()].copy_from_slice(rest);
+    mix(&last);
+    state.hash_one((lanes, bytes.len()))
 }
 
 /// 一個來源檔與它的密碼。
@@ -120,16 +167,28 @@ impl<'a> Source<'a> {
         self
     }
 
-    fn read(&self) -> Result<Cow<'a, [u8]>> {
-        match self.bytes {
-            Some(bytes) => Ok(Cow::Borrowed(bytes)),
-            None => match read_pdf(&self.name) {
-                Ok(bytes) => Ok(Cow::Owned(bytes)),
-                Err(source) => Err(Error::Input {
-                    path: self.name.clone(),
-                    source,
-                }),
-            },
+    /// 內容，以及由路徑讀取時的大小與修改時間。
+    fn read(&self) -> Result<(Cow<'a, [u8]>, Option<Stamp>)> {
+        if let Some(bytes) = self.bytes {
+            return Ok((Cow::Borrowed(bytes), None));
+        }
+        let (bytes, stamp) = read_stamped(&self.name).map_err(|error| self.unreadable(error))?;
+        Ok((Cow::Owned(bytes), Some(stamp)))
+    }
+
+    /// 目前的大小與修改時間。內容已在記憶體時為 `None`。
+    fn stamp(&self) -> Result<Option<Stamp>> {
+        if self.bytes.is_some() {
+            return Ok(None);
+        }
+        let metadata = fs::metadata(&self.name).map_err(|error| self.unreadable(error))?;
+        Ok(Some(metadata.into()))
+    }
+
+    fn unreadable(&self, source: io::Error) -> Error {
+        Error::Input {
+            path: self.name.clone(),
+            source,
         }
     }
 }
@@ -180,13 +239,33 @@ impl fmt::Display for Warning {
     }
 }
 
+/// 最後讀取的來源。
+struct Loaded<'a> {
+    index: usize,
+    bytes: Cow<'a, [u8]>,
+    stamp: Option<Stamp>,
+}
+
 /// 已確認可以編輯的來源。
+///
+/// 以路徑指定的檔案在寫出時會重讀，並與 [`Self::open`] 時的內容比對。改變時以 [`Error::Source`] 與
+/// [`Error::SourceChanged`] 指出是哪一個檔案，不會輸出錯的頁面：
+///
+/// - 重讀的檔案比對全部內容，因此大小與修改時間都相同的修改也能發現。內容相同時不視為改變，例如
+///   只更新修改時間，或換成一份相同的檔案。
+/// - 最後讀取的檔案留在記憶體，寫出時只查看大小與修改時間，不同才重讀比對。兩者都沒有改變的修改不會
+///   發現，但輸出的仍是 [`Self::open`] 時的內容。
+/// - 每個檔案只在寫出它的頁面之前檢查一次。之後才改變時不會發現，也不影響這次的輸出。
+/// - 比對使用 64 位元的雜湊值，不是防止惡意竄改的密碼學檢查。
 pub struct Sources<'a> {
     items: Vec<Source<'a>>,
     profiles: Vec<Profile>,
     cancel: &'a AtomicBool,
-    /// 最後讀取的檔案，分割同一個檔案時不必重讀。
-    loaded: Option<(usize, Cow<'a, [u8]>)>,
+    /// 分割同一個檔案時不必重讀。
+    loaded: Option<Loaded<'a>>,
+    state: RandomState,
+    /// 開啟時的內容，順序與 `items` 相同。已在記憶體的檔案為 `None`。
+    digests: Vec<Option<u64>>,
 }
 
 impl fmt::Debug for Sources<'_> {
@@ -217,6 +296,8 @@ impl<'a> Sources<'a> {
             profiles: Vec::new(),
             cancel,
             loaded: None,
+            state: RandomState::new(),
+            digests: Vec::new(),
         };
         for index in 0..sources.items.len() {
             let profile = sources.with_document(index, |mut document| {
@@ -272,12 +353,8 @@ impl<'a> Sources<'a> {
         index: usize,
         run: impl FnOnce(PdfDocument<'_>) -> Result<T>,
     ) -> Result<T> {
-        if self.loaded.as_ref().is_none_or(|(at, _)| *at != index) {
-            // 先釋放前一個檔案。
-            self.loaded = None;
-            self.loaded = Some((index, self.items[index].read()?));
-        }
-        let input = self.loaded.as_ref().map_or(&[][..], |(_, bytes)| bytes);
+        self.load(index)?;
+        let input = self.loaded.as_ref().map_or(&[][..], |file| &file.bytes);
         let password = self.items[index].password.as_ref();
         let limits = Limits::default();
         run(PdfDocument::open_with_password(
@@ -288,9 +365,36 @@ impl<'a> Sources<'a> {
         )?)
     }
 
-    /// 有多個來源時，指出是哪一個。
+    /// 讀取一個來源。第一次讀取時記下內容的雜湊值，之後確認沒有改變。
+    fn load(&mut self, index: usize) -> Result<()> {
+        let item = &self.items[index];
+        if let Some(file) = self.loaded.as_ref().filter(|file| file.index == index) {
+            if file.stamp == item.stamp()? {
+                return Ok(());
+            }
+        }
+        // 先釋放前一個檔案。
+        self.loaded = None;
+        let (bytes, stamp) = item.read()?;
+        let found = stamp.map(|_| digest(&self.state, &bytes));
+        match self.digests.get(index) {
+            Some(known) if *known != found => return Err(Error::SourceChanged),
+            Some(_) => {}
+            // 開啟時依序讀取。
+            None => self.digests.push(found),
+        }
+        self.loaded = Some(Loaded {
+            index,
+            bytes,
+            stamp,
+        });
+        Ok(())
+    }
+
+    /// 有多個來源，或檔案在開啟後改變時，指出是哪一個。
     fn blame(&self, index: usize, error: Error) -> Error {
-        if self.count() == 1 || matches!(error, Error::Cancelled | Error::Write { .. }) {
+        let is_clear = self.count() == 1 && !matches!(error, Error::SourceChanged);
+        if is_clear || matches!(error, Error::Cancelled | Error::Write { .. }) {
             return error;
         }
         Error::Source {
@@ -465,20 +569,20 @@ impl fmt::Display for PageListError {
 
 impl std::error::Error for PageListError {}
 
-/// 移除指定頁碼的項目，其餘維持原順序。不分來源，用於只有一個來源的清單。
+/// 移除 `source` 的指定頁碼，其餘維持原順序。其他來源的頁面不受影響。
 #[must_use]
-pub fn without_pages(items: Vec<PageItem>, pages: &[usize]) -> Vec<PageItem> {
+pub fn without_pages(items: Vec<PageItem>, source: usize, pages: &[usize]) -> Vec<PageItem> {
     let removed: HashSet<_> = pages.iter().copied().collect();
     let mut items = items;
-    items.retain(|item| !removed.contains(&item.page));
+    items.retain(|item| item.source != source || !removed.contains(&item.page));
     items
 }
 
-/// 將指定頁碼的項目設為 `rotation`，其餘不變。不分來源，用於只有一個來源的清單。
-pub fn rotate_pages(items: &mut [PageItem], pages: &[usize], rotation: Rotation) {
+/// 將 `source` 的指定頁碼設為 `rotation`，其餘不變。其他來源的頁面不受影響。
+pub fn rotate_pages(items: &mut [PageItem], source: usize, pages: &[usize], rotation: Rotation) {
     let rotated: HashSet<_> = pages.iter().copied().collect();
     for item in items {
-        if rotated.contains(&item.page) {
+        if item.source == source && rotated.contains(&item.page) {
             item.rotation = rotation;
         }
     }
@@ -543,9 +647,12 @@ mod tests {
     fn lists_are_rearranged_without_a_document() {
         let items: Vec<_> = (1..=5).map(|page| PageItem::new(0, page)).collect();
         let pages = |items: &[PageItem]| items.iter().map(|item| item.page).collect::<Vec<_>>();
-        assert_eq!(pages(&without_pages(items.clone(), &[2, 4, 4])), [1, 3, 5]);
+        assert_eq!(
+            pages(&without_pages(items.clone(), 0, &[2, 4, 4])),
+            [1, 3, 5]
+        );
         let mut rotated = items.clone();
-        rotate_pages(&mut rotated, &[2, 2], Rotation::R90);
+        rotate_pages(&mut rotated, 0, &[2, 2], Rotation::R90);
         let turned: Vec<_> = rotated.iter().map(|item| item.rotation).collect();
         assert_eq!(turned[1], Rotation::R90);
         assert_eq!(turned[2], Rotation::R0);
@@ -556,5 +663,34 @@ mod tests {
         assert_eq!(sizes(0), [1; 5]);
         assert_eq!(sizes(2), [2, 2, 1]);
         assert_eq!(sizes(9), [5]);
+    }
+
+    #[test]
+    fn digests_cover_every_byte_and_the_length() {
+        let state = RandomState::new();
+        for length in [0, 1, 31, 32, 33, 100] {
+            let bytes = vec![0; length];
+            let expected = digest(&state, &bytes);
+            assert_eq!(digest(&state, &bytes), expected);
+            assert_ne!(digest(&state, &vec![0; length + 1]), expected, "{length}");
+            for at in 0..length {
+                let mut changed = bytes.clone();
+                changed[at] = 1;
+                assert_ne!(digest(&state, &changed), expected, "{length} {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_named_source_is_changed() {
+        let items =
+            [(0, 1), (1, 1), (0, 2), (1, 2)].map(|(source, page)| PageItem::new(source, page));
+        let left = without_pages(items.to_vec(), 1, &[2]);
+        assert_eq!(left, items[..3]);
+        assert_eq!(without_pages(items.to_vec(), 2, &[1, 2]), items);
+        let mut turned = items;
+        rotate_pages(&mut turned, 1, &[1, 2], Rotation::R180);
+        let expected = [Rotation::R0, Rotation::R180, Rotation::R0, Rotation::R180];
+        assert_eq!(turned.map(|item| item.rotation), expected);
     }
 }
