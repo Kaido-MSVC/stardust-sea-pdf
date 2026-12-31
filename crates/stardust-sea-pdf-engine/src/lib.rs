@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod appearance;
 mod buffers;
 pub mod candidate;
 mod ccitt;

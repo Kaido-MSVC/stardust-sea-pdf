@@ -1,23 +1,26 @@
 //! 註解與表單欄位的外觀串流，在頁面內容之後依 `Annots` 的順序繪製。
 //!
-//! 只畫檔案內現有的外觀，不自行排版。畫不出來的可見內容一律記入 [`Warning`]。
+//! 優先畫檔案內現有的外觀，表單欄位沒有可用的外觀時由欄位值產生。畫不出來的可見內容
+//! 一律記入 [`Warning`]。
 
 use std::fmt::{self, Write as _};
 use std::ops::Range;
 use std::rc::Rc;
 
 use super::pattern::matrix;
+use super::widget::{Scope, Shown};
 use super::{Event, Graphics, Interpreter, Matrix, PathSegment, bounds, numbers};
+use crate::appearance::{Appearance, MAX_TEXT};
 use crate::font::{lookup, name as name_field, with_value};
 use crate::render::numeric::{Id, State};
 use crate::syntax::object::{Dict, ObjectRef, Value, cancelled, field, push, required};
 use crate::syntax::resolver::Object;
-use crate::{Error, Geometry, Result, Rotation};
+use crate::{Error, Geometry, Result, Rotation, tolerate};
 
 /// 單頁註解數上限。
 const MAX_ANNOTATIONS: usize = 1 << 16;
 /// 欄位的上層深度上限。
-const MAX_FIELD_DEPTH: usize = 32;
+pub(super) const MAX_FIELD_DEPTH: usize = 32;
 /// 警告種類上限，超過時併入最後一種。
 const MAX_WARNINGS: usize = 64;
 
@@ -139,9 +142,9 @@ impl fmt::Display for AnnotationKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum WarningCause {
-    /// 有可見內容，但檔案沒有提供對應的外觀。
+    /// 有可見內容，但檔案沒有提供對應的外觀，也無法由欄位值產生。
     MissingAppearance,
-    /// 文件要求重建外觀，畫出的是檔案內現有而與欄位值不同的外觀。
+    /// 文件要求重建外觀但無法產生，畫出的是檔案內現有而與欄位值不同的外觀。
     StaleAppearance,
     /// 外觀損壞、循環引用或使用未支援的功能，整個註解沒有畫出。
     BrokenAppearance,
@@ -333,29 +336,31 @@ pub struct Link {
 
 /// 文件層級的表單設定。
 #[derive(Debug, Default)]
-struct AcroForm {
+pub(super) struct AcroForm {
     needs_appearances: bool,
     /// 外觀沒有自己的資源時使用。
-    resources: Option<Rc<Value>>,
+    pub(super) resources: Option<Rc<Value>>,
+    /// 欄位沒有 `DA` 與 `Q` 時使用。
+    pub(super) text: Option<Vec<u8>>,
+    pub(super) align: Option<i64>,
 }
 
-/// 欄位值。文字只用來與外觀比對，不得寫入訊息。
+/// 欄位值的種類。文字另行讀取，不得寫入訊息。
 #[derive(Debug, Default)]
-enum FieldValue {
+pub(super) enum FieldValue {
     #[default]
     None,
     Name(Vec<u8>),
-    /// 無法解碼的文字為 `None`。
-    Text(Option<String>),
+    Text,
     Other,
 }
 
 /// 由欄位與其上層合併的屬性。
 #[derive(Debug, Default)]
-struct Field {
+pub(super) struct Field {
     kind: Option<Vec<u8>>,
-    value: Option<FieldValue>,
-    flags: Option<i64>,
+    pub(super) value: Option<FieldValue>,
+    pub(super) flags: Option<i64>,
 }
 
 /// `N` 選出的外觀。
@@ -381,25 +386,6 @@ pub(super) fn recoverable(code: Error) -> bool {
     code.is_recoverable()
 }
 
-/// 解讀文字字串。`PDFDocEncoding` 只接受與 Latin-1 相同的部分。
-fn text_string(bytes: &[u8]) -> Option<String> {
-    if let Some(units) = bytes.strip_prefix(b"\xfe\xff") {
-        let units = units
-            .chunks(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]));
-        return char::decode_utf16(units)
-            .collect::<std::result::Result<_, _>>()
-            .ok();
-    }
-    if let Some(text) = bytes.strip_prefix(b"\xef\xbb\xbf") {
-        return std::str::from_utf8(text).ok().map(str::to_owned);
-    }
-    bytes
-        .iter()
-        .map(|&byte| (!(0x7f..=0xa0).contains(&byte)).then(|| char::from(byte)))
-        .collect()
-}
-
 /// 位址規定為 ASCII。非 ASCII 的位元組改以百分號編碼。
 pub(crate) fn address(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() || bytes.len() > MAX_ADDRESS {
@@ -419,7 +405,7 @@ pub(crate) fn address(bytes: &[u8]) -> Option<String> {
     Some(output)
 }
 
-fn squeezed(text: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
+pub(super) fn squeezed(text: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
     text.filter(|ch| !ch.is_whitespace() && !ch.is_control())
 }
 
@@ -469,7 +455,7 @@ impl<'pdf> Interpreter<'_, 'pdf> {
             let mut kind = AnnotationKind::Other;
             // 先前頁面內容留下的名稱不屬於這個註解。
             self.resolver.take_feature();
-            match self.annotation(item, &form, resources, geometry, &mut kind) {
+            match self.annotation(item, &form, (page.id, resources), geometry, &mut kind) {
                 Ok(None) => {}
                 Ok(Some(cause)) => self.warn(cause, kind, None)?,
                 Err(code) if recoverable(code) => {
@@ -574,19 +560,26 @@ impl<'pdf> Interpreter<'_, 'pdf> {
                 }),
                 None => None,
             };
+            let text = lookup(resolver, dict, b"DA", |value| {
+                value.bytes().map(<[u8]>::to_vec)
+            });
+            let align = lookup(resolver, dict, b"Q", Value::int);
             Ok(AcroForm {
                 needs_appearances: needs.unwrap_or(false),
                 resources,
+                text: tolerate(text)?.flatten(),
+                align: tolerate(align)?.flatten(),
             })
         })
     }
 
     /// 繪製一個註解。回傳需要告知的原因。
+    #[expect(clippy::too_many_lines, reason = "依序決定註解的種類、位置與外觀")]
     fn annotation(
         &mut self,
         item: &Value,
         form: &AcroForm,
-        resources: &Dict,
+        (page, resources): (ObjectRef, &Dict),
         geometry: Geometry,
         kind: &mut AnnotationKind,
     ) -> Result<Option<WarningCause>> {
@@ -629,46 +622,137 @@ impl<'pdf> Interpreter<'_, 'pdf> {
                 push(&mut self.links, Link { rect, uri })?;
             }
         }
+        let rotation = if flags & NO_ROTATE == 0 {
+            Rotation::R0
+        } else {
+            geometry.rotation
+        };
+        let owner = match item {
+            Value::Ref(id) => *id,
+            _ => page,
+        };
+        let target = Target {
+            dict,
+            kind: *kind,
+            entry: &entry,
+            form,
+            place: Place {
+                geometry,
+                rect,
+                rotation,
+            },
+        };
+        let resources = match form.resources.as_deref().filter(|_| kind.is_field()) {
+            Some(value) => value.dict()?,
+            None => resources,
+        };
         let look = self.appearance(dict, &entry)?;
         let first = self.events.len();
+        let mark = self.mark();
+        let mut cause = None;
         let drawn = match &look {
             Look::Blank => return Ok(None),
-            Look::Stream(object) if wide && tall => {
-                let fallback = if kind.is_field() {
-                    form.resources.as_deref()
-                } else {
-                    None
-                };
-                let resources = match fallback {
-                    Some(value) => value.dict()?,
-                    None => resources,
-                };
-                let rotation = if flags & NO_ROTATE == 0 {
-                    Rotation::R0
-                } else {
-                    geometry.rotation
-                };
-                self.draw_appearance(object, resources, geometry, rect, rotation)?
+            Look::Stream(object)
+                if wide && tall && self.draw_appearance(object, resources, target.place)? =>
+            {
+                let review = self.review(&target, first..self.events.len())?;
+                match review {
+                    Review::Keep(found) => cause = found,
+                    Review::Add(made) => {
+                        if !self.draw_target(&made, &target, owner)? {
+                            cause = Some(WarningCause::MissingAppearance);
+                        }
+                    }
+                    Review::Replace(made) => {
+                        self.rollback(&mark);
+                        if !self.draw_target(&made, &target, owner)? {
+                            self.draw_appearance(object, resources, target.place)?;
+                            cause = Some(WarningCause::StaleAppearance);
+                        }
+                    }
+                    Review::Conceal(made) => {
+                        self.rollback(&mark);
+                        cause = Some(WarningCause::MissingAppearance);
+                        if let Some(made) = made {
+                            if self.draw_target(&made, &target, owner)? {
+                                cause = None;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            _ if wide && tall && target.place.is_seen() => {
+                match self.compose_target(&target, Scope::Whole)? {
+                    Some(made) => self.draw_target(&made, &target, owner)?,
+                    None => false,
+                }
             }
             _ => false,
         };
         if !drawn {
-            let seen = rect[0] < geometry.visible[2]
-                && rect[2] > geometry.visible[0]
-                && rect[1] < geometry.visible[3]
-                && rect[3] > geometry.visible[1];
-            let omitted = seen && self.has_content(dict, *kind, &entry)?;
+            let omitted = target.place.is_seen() && self.has_content(dict, *kind, &entry)?;
             return Ok(omitted.then_some(WarningCause::MissingAppearance));
         }
-        let events = first..self.events.len();
         push(
             &mut self.drawn,
             Annotation {
                 kind: *kind,
-                events: events.clone(),
+                events: first..self.events.len(),
             },
         )?;
-        Ok(self.compare_value(events, *kind, &entry, form))
+        Ok(cause)
+    }
+
+    fn compose_target(&mut self, target: &Target<'_>, scope: Scope) -> Result<Option<Appearance>> {
+        let [l, b, r, t] = target.place.rect;
+        let size = [r - l, t - b];
+        self.compose_field(
+            target.dict,
+            target.kind,
+            target.entry,
+            target.form,
+            size,
+            scope,
+        )
+    }
+
+    fn draw_target(
+        &mut self,
+        made: &Appearance,
+        target: &Target<'_>,
+        owner: ObjectRef,
+    ) -> Result<bool> {
+        let local = Matrix(made.matrix);
+        let Some(graphics) = self.placed(local, made.bbox, target.place)? else {
+            return Ok(false);
+        };
+        let graphics = Graphics {
+            transform: graphics.transform.compose(local)?,
+            ..graphics
+        };
+        self.draw_generated(made, owner, graphics)
+    }
+
+    /// 決定保留、補充或取代現有的外觀。
+    fn review(&mut self, target: &Target<'_>, events: Range<usize>) -> Result<Review> {
+        let is_text = target.kind == AnnotationKind::TextField;
+        if is_text && target.entry.is_password() && !self.shows_mask(events.clone()) {
+            return self
+                .compose_target(target, Scope::Whole)
+                .map(Review::Conceal);
+        }
+        let cause = self.compare_value(events, target)?;
+        let scope = match cause {
+            Some(WarningCause::MissingAppearance) => Scope::Text,
+            Some(WarningCause::StaleAppearance) => Scope::Whole,
+            _ => return Ok(Review::Keep(cause)),
+        };
+        Ok(match self.compose_target(target, scope)? {
+            None => Review::Keep(cause),
+            Some(made) if scope == Scope::Text => Review::Add(made),
+            Some(made) => Review::Replace(made),
+        })
     }
 
     /// 連結動作的外部位址。文件內的目的地與其他動作為 `None`。
@@ -736,18 +820,18 @@ impl<'pdf> Interpreter<'_, 'pdf> {
             _ => None,
         };
         if object.as_ref().is_some_and(Object::has_stream) {
-            return Ok(FieldValue::Text(None));
+            return Ok(FieldValue::Text);
         }
         Ok(
             match object.as_ref().map_or(value, |object| &object.value) {
                 Value::Null => FieldValue::None,
                 Value::Bytes(bytes) if bytes.is_empty() => FieldValue::None,
                 Value::Bytes(bytes) => {
-                    let text = text_string(bytes);
-                    if text.as_deref().is_some_and(|text| text.trim().is_empty()) {
+                    let (text, _) = crate::info::text(bytes, MAX_TEXT);
+                    if text.trim().is_empty() {
                         FieldValue::None
                     } else {
-                        FieldValue::Text(text)
+                        FieldValue::Text
                     }
                 }
                 Value::Name(name) => FieldValue::Name(name.clone()),
@@ -799,16 +883,12 @@ impl<'pdf> Interpreter<'_, 'pdf> {
         }
     }
 
-    /// 將外觀的 `BBox` 經 `Matrix` 轉換後的外接矩形對應到 `rect`，再執行內容。
-    ///
-    /// 外觀沒有面積時回傳 `false`。
+    /// 執行外觀的內容。外觀沒有面積時回傳 `false`。
     fn draw_appearance(
         &mut self,
         object: &Object<'pdf>,
         resources: &Dict,
-        geometry: Geometry,
-        rect: [f64; 4],
-        rotation: Rotation,
+        place: Place,
     ) -> Result<bool> {
         let dict = object.value.dict()?;
         let direct = self.resolver.settled(required(dict, b"BBox")?)?;
@@ -817,9 +897,19 @@ impl<'pdf> Interpreter<'_, 'pdf> {
             .unwrap_or(required(dict, b"BBox")?)
             .array()?;
         let local = matrix(self.resolver, dict)?;
-        let [l, b, r, t] = bounds(local, numbers(bbox)?)?;
-        if !(l < r && b < t) {
+        let Some(graphics) = self.placed(local, numbers(bbox)?, place)? else {
             return Ok(false);
+        };
+        self.form(object, resources, graphics)?;
+        Ok(true)
+    }
+
+    /// 將外觀的 `bbox` 經 `local` 轉換後的外接矩形對應到註解的矩形。沒有面積時為 `None`。
+    fn placed(&self, local: Matrix, bbox: [f64; 4], place: Place) -> Result<Option<Graphics>> {
+        let rect = place.rect;
+        let [l, b, r, t] = bounds(local, bbox)?;
+        if !(l < r && b < t) {
+            return Ok(None);
         }
         let scale = [(rect[2] - rect[0]) / (r - l), (rect[3] - rect[1]) / (t - b)];
         let fit = Matrix([
@@ -830,18 +920,16 @@ impl<'pdf> Interpreter<'_, 'pdf> {
             rect[0] - l * scale[0],
             rect[1] - b * scale[1],
         ]);
-        let graphics = Graphics {
-            transform: upright(rotation, [rect[0], rect[3]])?.compose(fit)?,
-            clip: Some(geometry.visible),
+        Ok(Some(Graphics {
+            transform: upright(place.rotation, [rect[0], rect[3]])?.compose(fit)?,
+            clip: Some(place.geometry.visible),
             exact: State {
                 ctm: [Id::MISSING; 6],
                 clip: self.trace.view(),
                 ..State::default()
             },
             ..Graphics::default()
-        };
-        self.form(object, resources, graphics)?;
-        Ok(true)
+        }))
     }
 
     /// 沒有外觀時，畫面上是否本來會有內容。
@@ -893,23 +981,23 @@ impl<'pdf> Interpreter<'_, 'pdf> {
 
     /// 比對文字欄位的值與畫出的文字。
     fn compare_value(
-        &self,
+        &mut self,
         events: Range<usize>,
-        kind: AnnotationKind,
-        entry: &Field,
-        form: &AcroForm,
-    ) -> Option<WarningCause> {
+        target: &Target<'_>,
+    ) -> Result<Option<WarningCause>> {
+        let (kind, entry) = (target.kind, target.entry);
         if !matches!(
             kind,
             AnnotationKind::TextField | AnnotationKind::ChoiceField
         ) {
-            return None;
+            return Ok(None);
         }
-        let value = match &entry.value {
-            None | Some(FieldValue::None) => return None,
-            Some(value) => value,
+        if matches!(entry.value, None | Some(FieldValue::None)) {
+            return Ok(None);
+        }
+        let Some(events) = self.events.get(events) else {
+            return Ok(None);
         };
-        let events = self.events.get(events)?;
         let mut texts = events
             .iter()
             .filter_map(|event| match event {
@@ -927,19 +1015,53 @@ impl<'pdf> Interpreter<'_, 'pdf> {
                     .any(|segment| matches!(segment, PathSegment::Cubic(_))),
                 _ => false,
             });
-            return (!outlined).then_some(WarningCause::MissingAppearance);
+            return Ok((!outlined).then_some(WarningCause::MissingAppearance));
         }
-        if !form.needs_appearances {
-            return None;
+        // 遮罩的字數不代表內容不同。
+        if !target.form.needs_appearances || entry.is_password() {
+            return Ok(None);
         }
-        let same = match value {
-            FieldValue::Text(Some(value)) => {
-                squeezed(value.chars()).eq(squeezed(texts.flat_map(str::chars)))
-            }
-            _ => false,
-        };
-        (!same).then_some(WarningCause::StaleAppearance)
+        let drawn: String = squeezed(texts.flat_map(str::chars)).collect();
+        let shown = self.shown(target.dict, kind, entry)?;
+        let same = shown.is_some_and(|shown: Shown| shown.matches(&drawn, kind, entry));
+        Ok((!same).then_some(WarningCause::StaleAppearance))
     }
+}
+
+/// 註解在頁面上的位置。
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    geometry: Geometry,
+    rect: [f64; 4],
+    /// 需要抵銷的頁面旋轉。
+    rotation: Rotation,
+}
+
+impl Place {
+    fn is_seen(&self) -> bool {
+        let (rect, visible) = (self.rect, self.geometry.visible);
+        rect[0] < visible[2] && rect[2] > visible[0] && rect[1] < visible[3] && rect[3] > visible[1]
+    }
+}
+
+/// 正在處理的註解。
+struct Target<'a> {
+    dict: &'a Dict,
+    kind: AnnotationKind,
+    entry: &'a Field,
+    form: &'a AcroForm,
+    place: Place,
+}
+
+/// 現有外觀的處理方式。
+enum Review {
+    Keep(Option<WarningCause>),
+    /// 現有的外觀缺少文字。
+    Add(Appearance),
+    /// 現有的外觀與欄位值不同。
+    Replace(Appearance),
+    /// 現有的外觀顯示密碼，不論能否產生都不保留。
+    Conceal(Option<Appearance>),
 }
 
 /// 抵銷頁面旋轉，以矩形左上角為支點。

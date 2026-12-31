@@ -518,7 +518,7 @@ mod tests {
         }
     }
 
-    /// 註解與表單的文字保留，圖形轉成圖片，沒有外觀的欄位列為警告。
+    /// 註解與表單的文字保留，圖形轉成圖片，無法產生外觀的欄位列為警告。
     #[test]
     fn form_text_is_included_and_the_rest_is_reported() {
         const FONT: &str = "/Resources << /Font << /F 5 0 R >> >>";
@@ -538,7 +538,10 @@ mod tests {
             annotation("/Subtype /Highlight", 120, 7),
             annotation("/Subtype /Stamp", 90, 8),
             annotation("/Subtype /FreeText", 60, 9),
-            "<< /Subtype /Widget /FT /Tx /V (secret) /Rect [20 30 120 50] >>".to_owned(),
+            // 沒有外觀的欄位由值產生，密碼只有遮罩符號。
+            "<< /Subtype /Widget /FT /Tx /Ff 8192 /V (secret) /Rect [20 30 120 50] >>".to_owned(),
+            "<< /Subtype /Widget /FT /Btn /Ff 65536 /MK << /CA (Push) >> /Rect [20 5 120 25] >>"
+                .to_owned(),
         ];
         let page = format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R {FONT} \
@@ -563,7 +566,7 @@ mod tests {
         ]);
         let document =
             prepare(&pdf, &Options::default(), &AtomicBool::new(false), |_| {}).expect("版面");
-        assert_eq!(words(&document.pages), "PageNameClipMemo");
+        assert_eq!(words(&document.pages), "PageNameClipMemo******");
         let texts = document.warnings.iter().map(|warning| {
             assert_eq!(warning.page, 1);
             warning.to_string()
@@ -571,7 +574,7 @@ mod tests {
         assert_eq!(
             texts.collect::<Vec<_>>(),
             [
-                "1 個文字欄位有可見內容但檔案沒有提供外觀，未畫出",
+                "1 個按鈕、核取或單選欄位有可見內容但檔案沒有提供外觀，未畫出",
                 "2 處圖形以圖片表達",
             ]
         );

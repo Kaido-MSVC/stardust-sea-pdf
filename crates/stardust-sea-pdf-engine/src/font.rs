@@ -7,6 +7,7 @@ mod composite;
 mod embedded;
 mod hint;
 pub(crate) mod installed;
+mod marks;
 mod names;
 mod slant;
 mod standard;
@@ -49,6 +50,8 @@ pub(crate) struct Font {
     absence: Absence,
     /// 名稱完全相符的標準 14 字型。
     standard: Option<Standard>,
+    /// 使用內建的核取符號，見 [`Self::marks`]。
+    has_marks: bool,
     /// 字碼 0x20 可依 ADR-016 方案 A 以合成空白替代。
     blank: Option<SyntheticBlankGlyph>,
     /// 鍵含位元組數，`<41>` 與 `<0041>` 是不同的字碼。
@@ -244,6 +247,20 @@ impl Font {
         Ok(font)
     }
 
+    /// 以內建輪廓顯示核取符號的 `ZapfDingbats`，字碼、文字與字寬都與標準 14 字型相同。
+    pub(crate) fn marks(resolver: &mut Resolver<'_>) -> Result<Self> {
+        let name = |text: &[u8]| Value::Name(text.to_vec());
+        let dict = Dict::from([
+            (b"Type".to_vec(), name(b"Font")),
+            (b"Subtype".to_vec(), name(b"Type1")),
+            (b"BaseFont".to_vec(), name(b"ZapfDingbats")),
+        ]);
+        Ok(Self {
+            has_marks: true,
+            ..Self::from_dict(resolver, &dict)?
+        })
+    }
+
     /// 未嵌入且能得知字元的字型，改用已安裝的字型。
     fn find_installed(&mut self, resolver: &mut Resolver<'_>, dict: &Dict) -> Result<()> {
         if self.is_embedded() {
@@ -395,6 +412,7 @@ impl Font {
                 Absence::Missing(false)
             },
             standard,
+            has_marks: false,
             blank,
             outlines: RefCell::default(),
             type3: None,
@@ -506,6 +524,9 @@ impl Font {
         pool: &Rc<BufferPool>,
         cancel: &AtomicBool,
     ) -> Result<Option<Rc<GlyphOutline>>> {
+        if self.has_marks {
+            return marks::outline(code.value, pool);
+        }
         let Some(embedded) = &self.embedded else {
             return Ok(None);
         };
@@ -554,6 +575,10 @@ impl Font {
         lookup_width(&self.widths, code)
             .or_else(standard)
             .unwrap_or(self.default_width)
+    }
+
+    pub(crate) fn is_composite(&self) -> bool {
+        self.composite.is_some()
     }
 
     pub(crate) fn is_vertical(&self) -> bool {

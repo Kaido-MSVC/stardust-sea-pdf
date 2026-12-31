@@ -269,7 +269,7 @@ impl Interpreter<'_, '_> {
     }
 
     /// 替代無法使用的字型，字碼視為 `WinAnsiEncoding`。
-    fn fallback_font(&mut self) -> Result<Rc<Font>> {
+    pub(super) fn fallback_font(&mut self) -> Result<Rc<Font>> {
         if let Some(font) = &self.fallback {
             return Ok(Rc::clone(font));
         }

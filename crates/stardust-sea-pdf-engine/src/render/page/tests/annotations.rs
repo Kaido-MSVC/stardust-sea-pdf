@@ -133,14 +133,11 @@ fn buttons_follow_the_appearance_state() {
     // 沒有 AS 時依欄位值，兩者皆無則為 Off。
     assert_eq!(button("/V /Yes", both), (RED, vec![]));
     assert_eq!(button("", both), (GREEN, vec![]));
-    // 沒有 Off 的外觀代表空白，已選取卻沒有外觀則要告知。
+    // 沒有 Off 的外觀代表空白。
     assert_eq!(button("/AS /Off", "/Yes 8 0 R"), (CLEAR, vec![]));
-    let missing = (
-        WarningCause::MissingAppearance,
-        AnnotationKind::ButtonField,
-        1,
-    );
-    assert_eq!(button("/AS /On", "/Yes 8 0 R"), (CLEAR, vec![missing]));
+    // 沒有對應的外觀時產生黑色的勾號。
+    let mark = button("/AS /On", "/Yes 8 0 R");
+    assert_eq!((mark.0[0], mark.1), (0, vec![]));
 }
 
 /// 單選鈕的種類與值寫在上層欄位，每個選項各有狀態。
@@ -195,15 +192,11 @@ fn hidden_annotations_and_popups_are_skipped_silently() {
 fn visible_content_without_an_appearance_is_reported() {
     let text = AnnotationKind::TextField;
     for (entries, kind) in [
-        ("/Subtype /Widget /FT /Tx /V (secret)", text),
-        ("/Subtype /Widget /FT /Tx /MK << /BC [0] >>", text),
+        // 值的種類不正確，無法產生外觀。
+        ("/Subtype /Widget /FT /Tx /V 5", text),
         (
-            "/Subtype /Widget /FT /Ch /V [(a) (b)]",
+            "/Subtype /Widget /FT /Ch /V << >>",
             AnnotationKind::ChoiceField,
-        ),
-        (
-            "/Subtype /Widget /FT /Btn /AS /Yes",
-            AnnotationKind::ButtonField,
         ),
         (
             "/Subtype /Widget /FT /Btn /Ff 65536 /MK << /CA (OK) >>",
@@ -259,14 +252,9 @@ fn field_values_are_compared_with_the_drawn_text() {
     assert_eq!(field("(B)", 8, ""), []);
     assert_eq!(field("(A)", 8, needs), []);
     assert_eq!(field("<FEFF0041000D>", 8, needs), []);
-    assert_eq!(
-        field("(B)", 8, needs),
-        warning(WarningCause::StaleAppearance)
-    );
-    assert_eq!(
-        field("(A)", 11, ""),
-        warning(WarningCause::MissingAppearance)
-    );
+    // 無法解讀的值不能取代現有的外觀。
+    assert_eq!(field("5", 8, needs), warning(WarningCause::StaleAppearance));
+    assert_eq!(field("5", 11, ""), warning(WarningCause::MissingAppearance));
 }
 
 /// 損壞的外觀不影響頁面與其他註解。外觀內的瑕疵只略過該處，完全無法讀取時才不畫。

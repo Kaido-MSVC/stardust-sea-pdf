@@ -23,6 +23,7 @@ mod layers;
 pub(crate) mod mesh;
 pub(crate) mod pattern;
 mod recover;
+mod widget;
 
 use annotation::recoverable;
 pub use annotation::{Annotation, AnnotationKind, Link, Warning, WarningCause};
@@ -746,6 +747,10 @@ pub(crate) struct Interpreter<'r, 'pdf> {
     muted: usize,
     /// 替代無法使用的字型。
     fallback: Option<Rc<Font>>,
+    /// 產生表單外觀所用的字型。
+    faces: widget::FaceCache,
+    /// 正在執行產生的外觀。缺少字形時只警告，不影響整頁。
+    generating: bool,
     links: Vec<Link>,
     fonts: HashMap<ObjectRef, Rc<Font>>,
     images: HashMap<crate::image::CacheKey, Rc<crate::image::ImageAsset>>,
@@ -822,6 +827,8 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
             warnings: Vec::new(),
             muted: 0,
             fallback: None,
+            faces: widget::FaceCache::default(),
+            generating: false,
             links: Vec::new(),
             fonts: HashMap::new(),
             images: HashMap::new(),
@@ -870,10 +877,11 @@ impl<'r, 'pdf> Interpreter<'r, 'pdf> {
 
     fn note_missing(&mut self, font: &Rc<Font>) -> Result<()> {
         // 替代用的字型不是檔案要求的字型，不能只因它未安裝就拒絕整頁。
-        let requested = !self
-            .fallback
-            .as_ref()
-            .is_some_and(|fallback| Rc::ptr_eq(fallback, font));
+        let requested = !self.generating
+            && !self
+                .fallback
+                .as_ref()
+                .is_some_and(|fallback| Rc::ptr_eq(fallback, font));
         self.installable |= requested && *font.absence() == Absence::Missing(true);
         if self.missing.len() < MAX_MISSING {
             let text = missing(font);

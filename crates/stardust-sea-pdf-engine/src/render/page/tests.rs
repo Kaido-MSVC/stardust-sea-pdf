@@ -11,6 +11,7 @@ mod bold;
 mod cmaps;
 mod color;
 mod effects;
+mod forms;
 mod images;
 mod installed;
 mod layers;
