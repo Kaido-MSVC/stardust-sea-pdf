@@ -127,3 +127,8 @@ pub(crate) fn pixels(png: &[u8]) -> (usize, Vec<[u8; 4]>) {
     }
     (width, output)
 }
+
+/// 測試輸出的位置。以 `STARDUST_OUTPUT_DIR` 指定資料夾時，可在其他磁碟執行同一套測試。
+pub(crate) fn output_root() -> std::path::PathBuf {
+    std::env::var_os("STARDUST_OUTPUT_DIR").map_or_else(std::env::temp_dir, Into::into)
+}

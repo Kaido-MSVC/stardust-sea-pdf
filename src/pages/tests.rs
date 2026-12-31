@@ -11,8 +11,8 @@ use crate::testing::{assemble, stream};
 struct Folder(std::path::PathBuf);
 impl Folder {
     fn new(name: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("stardust-sea-pdf-{name}-{}", std::process::id()));
+        let path = crate::testing::output_root()
+            .join(format!("stardust-sea-pdf-{name}-{}", std::process::id()));
         fs::create_dir(&path).expect("測試資料夾");
         Self(path)
     }

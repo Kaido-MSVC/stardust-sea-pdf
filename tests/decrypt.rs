@@ -25,7 +25,9 @@ struct Folder(PathBuf);
 impl Folder {
     fn new(name: &str) -> Self {
         let name = format!("stardust-sea-pdf-{name}-{}", std::process::id());
-        let path = std::env::temp_dir().join(name);
+        let root =
+            std::env::var_os("STARDUST_OUTPUT_DIR").map_or_else(std::env::temp_dir, Into::into);
+        let path = root.join(name);
         fs::create_dir(&path).expect("建立資料夾");
         Self(path)
     }

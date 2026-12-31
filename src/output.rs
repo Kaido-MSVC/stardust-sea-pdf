@@ -1,7 +1,24 @@
-//! 同目錄暫存與無覆寫提交。
+//! 將結果寫到檔案或任何 [`Write`]。
+//!
+//! | 函式 | 輸出 | 失敗或取消時 |
+//! |---|---|---|
+//! | `write_*` | 任何 [`Write`] | 可能已寫出一部分 |
+//! | `commit_*` | 新檔案，副檔名須相符 | 不留下這次建立的檔案 |
+//!
+//! `commit_*` 先寫到同一個資料夾的暫存檔，完整後才建立目標。目標已存在時回報
+//! [`Error::AlreadyExists`]，不會覆寫，也不會修改來源。
+//!
+//! # 不支援硬連結的磁碟
+//!
+//! 一般的磁碟以硬連結建立目標，一次完成。exFAT、FAT32 與部分網路磁碟不支援，改為建立新檔再複製內容。
+//! 同樣不會覆寫，但有以下差別：
+//!
+//! - 程式被強制結束或斷電時，可能留下不完整的目標與 `.stardust-sea-pdf-*.tmp` 暫存檔。
+//! - 複製期間看得到目標。在 Windows 上，其他程式這時不能開啟它。
+//! - 內容寫入兩次，需要兩倍的可用空間。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -102,11 +119,11 @@ pub fn markdown_pictures(document: &Prepared) -> Vec<(String, &Picture)> {
     Pictures::new(document, "").stored().collect()
 }
 
-/// 寫出 DOCX。先完整寫出再以硬連結提交，既有目標與來源受到保護。
+/// 寫出 DOCX。先寫到同一個資料夾的暫存檔，完整後才建立目標，不覆寫既有檔案。
 ///
 /// # Errors
 ///
-/// 副檔名不是 `.docx`、取消、目標已存在、檔案系統不支援、版面無法表示或寫入失敗。
+/// 副檔名不是 `.docx`、取消、目標已存在、版面無法表示或寫入失敗。
 pub fn commit_docx(target: &Path, document: &Prepared, cancel: &AtomicBool) -> crate::Result<()> {
     commit_as(target, "docx", cancel, |file| {
         docx::write(document, file, cancel).map(drop)
@@ -117,7 +134,7 @@ pub fn commit_docx(target: &Path, document: &Prepared, cancel: &AtomicBool) -> c
 ///
 /// # Errors
 ///
-/// 副檔名不是 `.odt`、取消、目標已存在、檔案系統不支援、版面無法表示或寫入失敗。
+/// 副檔名不是 `.odt`、取消、目標已存在、版面無法表示或寫入失敗。
 pub fn commit_odt(target: &Path, document: &Prepared, cancel: &AtomicBool) -> crate::Result<()> {
     commit_as(target, "odt", cancel, |file| {
         odt::write(document, file, cancel).map(drop)
@@ -130,7 +147,7 @@ pub fn commit_odt(target: &Path, document: &Prepared, cancel: &AtomicBool) -> cr
 ///
 /// # Errors
 ///
-/// 副檔名不是 `.md`、取消、目標或圖片資料夾已存在、檔案系統不支援、版面無法表示、超過大小上限
+/// 副檔名不是 `.md`、取消、目標或圖片資料夾已存在、版面無法表示、超過大小上限
 /// 或寫入失敗。
 pub fn commit_markdown(
     target: &Path,
@@ -236,8 +253,8 @@ pub fn write_text<W: Write>(
 ///
 /// # Errors
 ///
-/// 權限設定禁止複製、所有頁面都無法讀取、超過資源上限、副檔名不是 `.txt`、取消、目標已存在、
-/// 檔案系統不支援或寫入失敗。失敗時不留下任何檔案。
+/// 權限設定禁止複製、所有頁面都無法讀取、超過資源上限、副檔名不是 `.txt`、取消、目標已存在
+/// 或寫入失敗。失敗時不留下任何檔案。
 pub fn commit_text(
     target: &Path,
     reader: &mut Reader<'_>,
@@ -276,7 +293,7 @@ pub fn write_decrypted<W: Write>(
 /// # Errors
 ///
 /// 檔案沒有加密、需要密碼、密碼不正確、設有限制而需要密碼、加密方式未支援、結構損壞、超過上限、
-/// 副檔名不是 `.pdf`、取消、目標已存在、檔案系統不支援或寫入失敗。失敗時不留下任何檔案。
+/// 副檔名不是 `.pdf`、取消、目標已存在或寫入失敗。失敗時不留下任何檔案。
 pub fn commit_decrypted(
     target: &Path,
     input: &[u8],
@@ -317,7 +334,7 @@ pub fn write_pages<W: Write>(
 /// # Errors
 ///
 /// 沒有頁面、來源或頁碼不存在、來源檔在開啟後改變、頁面用到的內容無法讀取、超過上限、副檔名不是 `.pdf`、取消、
-/// 目標已存在、檔案系統不支援或寫入失敗。失敗時不留下任何檔案。
+/// 目標已存在或寫入失敗。失敗時不留下任何檔案。
 pub fn commit_pages(
     target: &Path,
     sources: &mut Sources<'_>,
@@ -437,7 +454,7 @@ impl Created {
         self.made = true;
         for (name, picture) in pictures {
             if cancel.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消"));
+                return Err(cancelled());
             }
             let path = self.folder.join(name);
             self.place = Some(path.clone());
@@ -495,17 +512,13 @@ fn check_extension(target: &Path, extension: &str) -> crate::Result<()> {
 }
 
 /// 將 `write` 的輸出寫入同目錄暫存檔，完成後才提交。不覆寫既有目標。
-///
-/// # Errors
-///
-/// 取消、目標已存在、檔案系統不支援或寫入失敗。
 pub(crate) fn commit(
     target: &Path,
     cancel: &AtomicBool,
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消"));
+        return Err(cancelled());
     }
     let parent = target
         .parent()
@@ -518,16 +531,70 @@ pub(crate) fn commit(
     file.sync_all()?;
     drop(file);
     if cancel.load(Ordering::Relaxed) {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消"));
+        return Err(cancelled());
     }
-    fs::hard_link(&temp.0, target)?;
-    Ok(())
+    publish(&temp.0, target, cancel, |temp, target| {
+        fs::hard_link(temp, target)
+    })
+}
+
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "已取消")
+}
+
+/// 以 `link` 建立目標。磁碟不支援時改為建立新檔並複製內容。兩者都不覆寫。
+fn publish(
+    temp: &Path,
+    target: &Path,
+    cancel: &AtomicBool,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match link(temp, target) {
+        // 不支援硬連結時的錯誤種類隨系統與檔案系統而異，因此其他原因都改用複製。
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+            copy_new(File::open(temp)?, target, cancel)
+        }
+        result => result,
+    }
+}
+
+/// 將 `source` 複製到新建立的 `target`。失敗或取消時刪除它，既有的檔案不受影響。
+fn copy_new(source: impl Read, target: &Path, cancel: &AtomicBool) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    // 複製期間其他程式不能讀寫、刪除或替換它。
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    let file = options.open(target)?;
+    // `fill` 返回時檔案已關閉，才能刪除。
+    let copied = fill(file, source, cancel);
+    if copied.is_err() {
+        let _ = fs::remove_file(target);
+    }
+    copied
+}
+
+fn fill(mut file: File, mut source: impl Read, cancel: &AtomicBool) -> io::Result<()> {
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        match source.read(&mut buffer) {
+            Ok(0) => return file.sync_all(),
+            Ok(count) => file.write_all(&buffer[..count])?,
+            // 被系統訊號中斷，不是使用者取消。
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{Block, Figure, PageLayout, Paragraph, Rect, Run};
+    use crate::testing;
 
     fn document(text: &str) -> Prepared {
         let rect = Rect::new(40., 40., 500., 750.);
@@ -555,7 +622,7 @@ mod tests {
     }
 
     fn folder() -> PathBuf {
-        let base = std::env::temp_dir().join(format!(
+        let base = testing::output_root().join(format!(
             "stardust-sea-pdf-tests-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
@@ -584,6 +651,74 @@ mod tests {
             });
         }
         document
+    }
+
+    /// 模擬 exFAT 等不支援硬連結的磁碟。
+    fn unsupported(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(1))
+    }
+
+    #[test]
+    fn copies_when_hard_links_are_unsupported() {
+        let base = folder();
+        let cancel = AtomicBool::new(false);
+        let (temp, target) = (base.join("temp"), base.join("target"));
+        // 超過一次讀取的大小。
+        let content = vec![7; (1 << 20) + 5];
+        fs::write(&temp, &content).expect("暫存檔");
+        publish(&temp, &target, &cancel, unsupported).expect("複製");
+        assert!(fs::read(&target).expect("輸出") == content);
+
+        fs::write(&target, "原有內容").expect("既有檔案");
+        let error = publish(&temp, &target, &cancel, unsupported).expect_err("不可覆寫");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&target).expect("既有"), "原有內容");
+
+        let missing = base.join("沒有").join("target");
+        assert!(publish(&temp, &missing, &cancel, unsupported).is_err());
+        assert_eq!(count(&base), 2);
+        fs::remove_dir_all(base).expect("移除測例目錄");
+    }
+
+    /// 先給出一些內容，再執行 `then`。
+    struct Interrupted<F>(bool, F);
+
+    impl<F: FnMut() -> io::Result<usize>> Read for Interrupted<F> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return (self.1)();
+            }
+            buffer[..9].fill(1);
+            Ok(9)
+        }
+    }
+
+    #[test]
+    fn interrupted_copies_remove_only_the_new_file() {
+        let base = folder();
+        let target = base.join("target");
+        let cancel = AtomicBool::new(false);
+        let broken = Interrupted(false, || Err(io::Error::other("讀取失敗")));
+        assert!(copy_new(broken, &target, &cancel).is_err());
+        assert_eq!(count(&base), 0, "寫到一半的檔案已刪除");
+
+        let stopped = Interrupted(false, || {
+            assert!(target.is_file(), "正在複製");
+            cancel.store(true, Ordering::Relaxed);
+            Ok(1)
+        });
+        let error = copy_new(stopped, &target, &cancel).expect_err("已取消");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(count(&base), 0);
+
+        // 目標是別人的檔案時，取消與失敗都不可刪除它。
+        fs::write(&target, "原有內容").expect("既有檔案");
+        for source in [&b"a"[..], b""] {
+            let error = copy_new(source, &target, &cancel).expect_err("已存在");
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(fs::read_to_string(&target).expect("既有"), "原有內容");
+        fs::remove_dir_all(base).expect("移除測例目錄");
     }
 
     #[test]

@@ -167,7 +167,7 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     ///
-    /// 沒有這一頁，或超過資源上限。
+    /// 沒有這一頁。
     pub fn unread_page_warnings(&self, page: usize) -> Result<Vec<PageWarning>> {
         let blank = self.pdf.blank_scene(self.index(page)?);
         blank.map(|scene| scene.warnings).map_err(Error::read)
