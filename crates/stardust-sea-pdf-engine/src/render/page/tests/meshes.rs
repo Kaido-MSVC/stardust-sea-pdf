@@ -55,7 +55,17 @@ const PLAIN: Depth = Depth(32, 8, 8);
 /// 旗標、座標與顏色分量。
 type Item<'a> = (Option<u64>, &'a [[f64; 2]], &'a [&'a [f64]]);
 
-fn encode(items: &[Item<'_>], Depth(coordinate, component, flag): Depth) -> Vec<u8> {
+/// 每個頂點或曲面都補足到整數位元組。
+fn encode(items: &[Item<'_>], depth: Depth) -> Vec<u8> {
+    pack(items, depth, Data::align)
+}
+
+/// `finish` 在每一項之後呼叫。
+fn pack(
+    items: &[Item<'_>],
+    Depth(coordinate, component, flag): Depth,
+    finish: fn(&mut Data),
+) -> Vec<u8> {
     let mut data = Data::default();
     for (edge, points, colors) in items {
         if let Some(edge) = edge {
@@ -67,10 +77,7 @@ fn encode(items: &[Item<'_>], Depth(coordinate, component, flag): Depth) -> Vec<
         for level in colors.iter().copied().flatten() {
             data.ratio(*level, component);
         }
-        // 只有單獨的頂點補足到整數位元組。
-        if points.len() == 1 {
-            data.align();
-        }
+        finish(&mut data);
     }
     data.bytes()
 }
@@ -420,6 +427,94 @@ fn meshes_follow_the_graphics_state() {
     assert_eq!(at(&page, 13, 13), [0, 255, 0, 255]);
 }
 
+/// 曲面之間有沒有填補位元都能讀取，無法分辨時視為有填補。
+#[test]
+fn patches_are_read_with_or_without_padding() {
+    let colors = [RED, GREEN, BLUE, WHITE];
+    let colors = colors.each_ref().map(<[f64; 3]>::as_slice);
+    for kind in [6, 7] {
+        let whole = |corners: [[f64; 2]; 4]| {
+            let mut points = straight(corners).to_vec();
+            if kind == 7 {
+                let [a, _, c, _] = corners;
+                points.extend([[f64::midpoint(a[0], c[0]), f64::midpoint(a[1], c[1])]; 4]);
+            }
+            points
+        };
+        let left = whole([[0., 0.], [0., 8.], [8., 8.], [8., 0.]]);
+        let right = whole([[8., 8.], [8., 0.], [16., 0.], [16., 8.]]);
+        let above = whole([[0., 8.], [0., 16.], [16., 16.], [16., 8.]]);
+        let joined: [Item<'_>; 3] = [
+            (Some(0), &left, &colors),
+            (Some(2), &right[4..], &colors[..2]),
+            (Some(0), &above, &colors),
+        ];
+        let apart: [Item<'_>; 3] = [
+            (Some(0), &left, &colors),
+            (Some(0), &right, &colors),
+            (Some(0), &above, &colors),
+        ];
+        // 傳回頁面與是否警告資料不完整。
+        let read = |depth: Depth, data: &[u8]| {
+            let shading = mesh(kind, RGB, depth, data);
+            let warning = warned(&file(PAINT, shading.clone()));
+            let page = show(PAINT, shading).expect("頁面");
+            (page, warning.contains("漸層的資料不完整"))
+        };
+        let tight = |items: &[Item<'_>], depth| pack(items, depth, |_| ());
+        for (name, items) in [
+            ("相連", &joined[..]),
+            ("各自獨立", &apart),
+            ("單一", &joined[..1]),
+        ] {
+            // 邊旗標為 8 位元時沒有填補位元，作為基準。
+            let expected = read(Depth(16, 8, 8), &encode(items, Depth(16, 8, 8)));
+            assert!(!expected.1, "{kind} {name}");
+            for flag in [2, 4] {
+                let depth = Depth(16, 8, flag);
+                // 沒有填補的資料加上 CRLF 可能與有填補時一樣長，另外測試。
+                let padded = (encode(items, depth), &["", "\n", "\r\n"][..]);
+                for (data, tails) in [padded, (tight(items, depth), &["", "\n"])] {
+                    for tail in tails {
+                        let data = [data.as_slice(), tail.as_bytes()].concat();
+                        assert!(
+                            read(depth, &data) == expected,
+                            "{kind} {name} {flag} {tail:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // 資料截斷時兩種讀法都不完整，保留依填補讀到的曲面。
+        let depth = Depth(16, 8, 2);
+        let expected = read(depth, &encode(&joined[..2], depth)).0;
+        let data = encode(&joined, depth);
+        for cut in [1, 20] {
+            let page = read(depth, &data[..data.len() - cut]);
+            assert!(page == (expected.clone(), true), "{kind} {cut}");
+        }
+        let data = tight(&joined, depth);
+        assert!(read(depth, &data[..data.len() - 1]).1, "{kind}");
+        // 多出的資料也是不完整。
+        let data = [encode(&joined, depth).as_slice(), &[0xff; 3]].concat();
+        assert!(read(depth, &data).1, "{kind}");
+        // 換行恰好補足長度時，兩種讀法都完整，視為有填補而沒有警告。
+        let depth = Depth(16, 8, 2);
+        let data = [tight(&joined, depth).as_slice(), b"\r\n"].concat();
+        assert_eq!(data.len(), encode(&joined, depth).len());
+        let expected = read(Depth(16, 8, 8), &encode(&joined, Depth(16, 8, 8)));
+        let ambiguous = read(depth, &data);
+        assert!(!ambiguous.1 && ambiguous.0 != expected.0, "{kind}");
+        // 每個曲面多出 6 位元，兩個曲面時兩種讀法都剛好用完。
+        let depth = Depth(16, 1, 2);
+        let same = Depth(16, 1, 4);
+        let data = encode(&apart[..2], depth);
+        assert_eq!(data.len(), tight(&apart[..2], depth).len());
+        let expected = read(same, &encode(&apart[..2], same));
+        assert!(read(depth, &data) == expected && !expected.1, "{kind}");
+    }
+}
+
 /// 資料不完整時畫出前面的部分並警告。
 #[test]
 fn damaged_meshes_keep_what_was_read() {
@@ -500,6 +595,14 @@ fn meshes_are_bounded() {
     assert_eq!(outcome(&file(PAINT, dots)), Err(Error::Limit));
     let lots = mesh(6, one, tiny, &vec![0; 4 * ((1 << 17) + 9)]);
     assert_eq!(outcome(&file(PAINT, lots)), Err(Error::Limit));
+    // 依填補讀取時沒有超過，但剩下資料，改以沒有填補判斷時超過。
+    let tight = mesh(
+        6,
+        one,
+        tiny,
+        &vec![0; (30 * ((1 << 17) + 9_usize)).div_ceil(8)],
+    );
+    assert_eq!(outcome(&file(PAINT, tight)), Err(Error::Limit));
     // 反覆塗滿整頁。
     let points = straight(SQUARE);
     let red = [RED.as_slice(); 4];

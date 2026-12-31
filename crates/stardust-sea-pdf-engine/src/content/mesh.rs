@@ -96,10 +96,20 @@ impl Bits<'_> {
         self.position = self.position.next_multiple_of(8);
     }
 
-    /// 是否只剩寫入串流時常見的換行或填補。
+    /// 略過指定的位元數。資料不足時傳回 `None`。
+    fn skip(&mut self, count: usize) -> Option<()> {
+        let end = self.position.checked_add(count)?;
+        if end > self.data.len().checked_mul(8)? {
+            return None;
+        }
+        self.position = end;
+        Some(())
+    }
+
+    /// 是否只剩不足一個位元組的填補，以及寫入串流時常見的換行。
     fn is_finished(&self) -> bool {
         let rest = self.data.get(self.position.div_ceil(8)..).unwrap_or(&[]);
-        rest.len() <= 2 && rest.iter().all(|byte| matches!(byte, 0 | b'\r' | b'\n'))
+        rest.len() <= 2 && rest.iter().all(|byte| matches!(byte, b'\r' | b'\n'))
     }
 }
 
@@ -267,6 +277,15 @@ const PERIMETER: [usize; 12] = [0, 1, 2, 3, 7, 11, 15, 14, 13, 12, 8, 4];
 /// 類型 7 的內部控制點位置。
 const INTERIOR: [usize; 4] = [5, 6, 10, 9];
 
+/// 曲面資料的排列方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Packing {
+    /// 每個曲面補足到整數位元組。
+    Padded,
+    /// 曲面之間沒有填補位元。
+    Tight,
+}
+
 struct Reader<'a> {
     bits: Bits<'a>,
     layout: Layout,
@@ -359,6 +378,7 @@ impl Reader<'_> {
 
     /// 類型 6 與 7：以邊旗標相接的曲面。`interior` 是資料提供的內部控制點。
     fn patches(&mut self, interior: &[usize]) -> Result<(Mesh, usize)> {
+        let packing = self.packing(PERIMETER.len() + interior.len())?;
         let mut patches: ManagedVec<Patch> = ManagedVec::new(&self.pool);
         let end = loop {
             let end = self.bits.position;
@@ -370,8 +390,60 @@ impl Reader<'_> {
             };
             self.check(patches.len(), MAX_PATCHES)?;
             patches.push(patch)?;
+            if packing == Packing::Padded {
+                self.bits.align();
+            }
         };
         Ok((Mesh::Patches(patches), end))
+    }
+
+    /// 判斷曲面之間有沒有填補位元。
+    ///
+    /// Adobe TN5600 規定要填補，但 `PDFium` 等程式不略過填補，也有檔案依此產生。只有依填補
+    /// 讀取不完整，而不填補時完整，才視為沒有填補。依據見 ADR-035。
+    fn packing(&self, points: usize) -> Result<Packing> {
+        let layout = &self.layout;
+        let colors = layout.component * (layout.decode.len() - 2);
+        // 不含邊旗標。相連的曲面沿用 4 個控制點與 2 個顏色。
+        let whole = 2 * layout.coordinate * points + 4 * colors;
+        let joined = whole - 8 * layout.coordinate - 2 * colors;
+        let flag = layout.flag.ok_or(Error::Malformed)?;
+        let aligned = [whole, joined].iter().all(|size| (flag + size) % 8 == 0);
+        if aligned
+            || self.is_complete(whole, joined, Packing::Padded)?
+            || !self.is_complete(whole, joined, Packing::Tight)?
+        {
+            Ok(Packing::Padded)
+        } else {
+            Ok(Packing::Tight)
+        }
+    }
+
+    /// 每個曲面的邊旗標都有效，而且資料剛好用完。只讀取邊旗標，不保留曲面。
+    fn is_complete(&self, whole: usize, joined: usize, packing: Packing) -> Result<bool> {
+        let flag = self.layout.flag.ok_or(Error::Malformed)?;
+        let mut bits = Bits {
+            data: self.bits.data,
+            position: 0,
+        };
+        let mut count = 0;
+        loop {
+            let end = bits.position;
+            let size = match bits.take(flag) {
+                Some(0) => Some(whole),
+                Some(1..=3) if count > 0 => Some(joined),
+                _ => None,
+            };
+            if size.and_then(|size| bits.skip(size)).is_none() {
+                bits.position = end;
+                return Ok(count > 0 && bits.is_finished());
+            }
+            self.check(count, MAX_PATCHES)?;
+            count += 1;
+            if packing == Packing::Padded {
+                bits.align();
+            }
+        }
     }
 
     /// 旗標無效或資料不足時為 `None`。
@@ -414,7 +486,6 @@ impl Reader<'_> {
             };
             *slot = color;
         }
-        // 規格只要求頂點補足到整數位元組，曲面之間沒有填補，與 PDFium 相同。
         Ok(Some(patch))
     }
 }

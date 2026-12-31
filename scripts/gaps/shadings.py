@@ -81,7 +81,9 @@ def cases() -> list[tuple[str, bytes]]:
         ("5 lattice separation", mesh(5, [(f, p, [(c[1],)]) for f, p, [c] in lattice], extra=b"/VerticesPerRow 5", space=spot, decode=one)),
         ("6 coons", mesh(6, coons)),
         ("6 coons joined", mesh(6, coons + [(2, [(150, 30), (158, 50), (150, 80), (130, 90), (120, 80), (110, 70), (100, 30), (120, 25)], [K, W])])),
-        ("6 coons 12/4/2 bits", mesh(6, coons + [(1, NEXT, [K, W])], 12, 4, 2, pad=False)),
+        # 規格的來源要求補足到整數位元組，PDFium 不略過填補，因此第一項會有明顯差異（ADR-035 第 2 節）。
+        ("6 coons 2-bit flags, padded", mesh(6, coons + [(1, NEXT, [K, W])], 12, 4, 2)),
+        ("6 coons 2-bit flags, tight", mesh(6, coons + [(1, NEXT, [K, W])], 12, 4, 2, pad=False)),
         ("6 coons function", mesh(6, [(0, COONS, [(0,), (1,), (0.2,), (0.7,)])], extra=RAMP, decode=one)),
         ("6 coons CMYK", mesh(6, [(0, COONS, inks)], space=cmyk, decode=b"/Decode [0 160 0 160 0 1 0 1 0 1 0 1]")),
         ("6 coons Lab", mesh(6, [(0, COONS, [(0.5, 1, 0.5), (0.8, 0, 0.8), (0.3, 0.5, 0), (0.9, 0.5, 1)])], space=lab, decode=b"/Decode [0 160 0 160 0 100 -100 100 -100 100]")),
