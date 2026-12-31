@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Mandatory)]
-    [ValidateSet('open_document', 'open_encrypted', 'decrypt', 'decode_stream', 'jbig2', 'jpx', 'cmap', 'render_font', 'render_type1', 'render_page', 'convert', 'reader', 'edit')]
+    [ValidateSet('open_document', 'open_encrypted', 'decrypt', 'decode_stream', 'jbig2', 'jpx', 'cmap', 'render_font', 'render_type1', 'render_page', 'generated', 'convert', 'reader', 'edit')]
     [string]$Target,
 
     [int]$Seconds = 300,
@@ -43,7 +43,7 @@ try {
         $seeds = @('crates/stardust-sea-pdf-engine/tests/fixtures/jpx')
     }
     # 接近工作量上限的頁面在發布版約需數百毫秒，加上 AddressSanitizer 會慢數十倍。
-    $timeout = if ($Target -in 'render_page', 'jbig2', 'jpx') { 60 } else { 10 }
+    $timeout = if ($Target -in 'render_page', 'generated', 'jbig2', 'jpx') { 60 } else { 10 }
     & cargo +nightly fuzz run --target-dir target/fuzz $Target $corpus @seeds -- `
         '-dict=fuzz/pdf.dict' "-max_total_time=$Seconds" -rss_limit_mb=2048 "-timeout=$timeout" -print_final_stats=1
     if ($LASTEXITCODE -ne 0) {

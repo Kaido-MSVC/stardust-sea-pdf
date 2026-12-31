@@ -431,5 +431,8 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(bytes, width * height * 4);
         }
     }
-    assert_eq!(doc.buffer_usage().live, 0, "緩衝區未歸還");
+    // 位數很多的數值與預設的 CMap 留在文件的快取，再讀一次不會增加。
+    let live = doc.buffer_usage().live;
+    let _ = doc.read_scene(0);
+    assert_eq!(doc.buffer_usage().live, live, "緩衝區未歸還");
 });
