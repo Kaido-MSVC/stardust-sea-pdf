@@ -1,6 +1,6 @@
 [package]
 name = "stardust-sea-pdf"
-version = "1.0.0-rc.2"
+version = "1.0.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Pure-Rust PDF to JPG, editable DOCX and ODT, and Markdown converter"
