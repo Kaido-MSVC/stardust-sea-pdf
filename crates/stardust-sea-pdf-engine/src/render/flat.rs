@@ -3,6 +3,8 @@
 //! 曲線攤平成弦，逐像素列在端點與交點分帶。帶內各邊的左右順序固定，
 //! 依繞數規則找出填色邊界後，只對邊界累加帶號面積。
 //! 自交、重疊、反向與孔洞因此不需要特殊處理。裁切路徑是另一層，與填色層取交集。
+//!
+//! 工作量超過上限的事件會重建一次，改以每列固定的取樣線計算，契約見 ADR-038。
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
@@ -29,6 +31,15 @@ const MIN_HEIGHT: f64 = 1e-12;
 /// 交點與帶界的最小距離，確保每次切分都有進展。
 const MIN_BAND: f64 = 1e-9;
 
+/// 改用取樣時每列的取樣線數。
+const SAMPLES: u8 = 32;
+/// 本頁已改用取樣後，每個事件先以原方法試算的工作量。
+const PROBE: usize = 1 << 16;
+/// 取樣線上每個交點的工作量，含計算位置與排序。
+const CROSSING: usize = 14;
+/// 取樣線落在略過的水平邊時，往下移動再試的次數。
+const NUDGES: u8 = 4;
+
 /// 單一像素列中 A8 相同的連續像素，範圍為 `[start, end)`。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Run {
@@ -38,11 +49,25 @@ pub(super) struct Run {
     pub(super) alpha: u8,
 }
 
+/// 目前事件的計算方式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// 本頁還沒有事件超過上限。
+    Exact,
+    /// 本頁已有事件改用取樣，之後的事件先以小額度試算精確面積。
+    Probe,
+    Sampled,
+}
+
 /// 單一事件與整頁共用的工作量。兩者只減不增，失敗後不能重試取得新額度。
 pub(super) struct Meter<'a> {
     page: usize,
     event: usize,
     ceiling: usize,
+    /// 整頁原本的額度。
+    whole: usize,
+    spent: usize,
+    mode: Mode,
     cancel: &'a AtomicBool,
 }
 
@@ -52,6 +77,9 @@ impl<'a> Meter<'a> {
             page,
             event: ceiling,
             ceiling,
+            whole: page,
+            spent: 0,
+            mode: Mode::Exact,
             cancel,
         }
     }
@@ -59,6 +87,9 @@ impl<'a> Meter<'a> {
     /// 開始下一個事件。
     pub(super) fn next(&mut self) {
         self.event = self.ceiling;
+        if self.mode == Mode::Sampled {
+            self.mode = Mode::Probe;
+        }
     }
 
     #[inline]
@@ -66,16 +97,34 @@ impl<'a> Meter<'a> {
         cancelled(self.cancel)?;
         self.event = self.event.checked_sub(amount).ok_or(Error::Limit)?;
         self.page = self.page.checked_sub(amount).ok_or(Error::Limit)?;
+        self.spent += amount;
         Ok(())
+    }
+
+    /// 本頁已有事件改用取樣。
+    pub(super) fn sampling(&self) -> bool {
+        self.mode != Mode::Exact
+    }
+
+    /// 改用取樣重算目前的事件。單一事件取得新的額度。
+    ///
+    /// 整頁的額度只在第一次調整：用盡時補足八分之一，其餘情況至多保留四分之三，
+    /// 避免原本很快失敗的頁面花更多時間。
+    pub(super) fn sample(&mut self) {
+        if !self.sampling() {
+            self.page = self.page.clamp(self.whole / 8, self.whole / 4 * 3);
+        }
+        self.mode = Mode::Sampled;
+        self.event = self.ceiling;
     }
 
     pub(super) fn cancel_flag(&self) -> &'a AtomicBool {
         self.cancel
     }
 
-    /// 整頁剩餘的工作量。
-    pub(super) fn left(&self) -> usize {
-        self.page
+    /// 整頁已用的工作量。
+    pub(super) fn spent(&self) -> usize {
+        self.spent
     }
 }
 
@@ -104,6 +153,57 @@ struct Cut {
     layer: usize,
 }
 
+/// 取樣線上的一個交點，依位置、圖層、繞數排列。
+///
+/// 高 32 位元是相對於視窗左緣的位置，接著各 16 位元是圖層與繞數。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Mark(u64);
+
+impl Mark {
+    /// 位置的單位為 2⁻¹⁶ 像素。輸出邊長至多 4,096，不會超出 32 位元。
+    const SCALE: f64 = 65536.;
+    const BIAS: i32 = 1 << 15;
+
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "呼叫端保證位置在視窗內，超出時飽和"
+    )]
+    fn pack(x: f64, layer: usize, weight: i32) -> Result<Self> {
+        let layer = u16::try_from(layer).map_err(|_| Error::Limit)?;
+        // 加上偏移，讓負的繞數也依大小排列。
+        let weight = weight.checked_add(Self::BIAS).ok_or(Error::Limit)?;
+        let weight = u16::try_from(weight).map_err(|_| Error::Limit)?;
+        let place = (x * Self::SCALE) as u32;
+        Ok(Self(
+            u64::from(place) << 32 | u64::from(layer) << 16 | u64::from(weight),
+        ))
+    }
+
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "依 pack 的配置取出各欄位"
+    )]
+    fn unpack(self) -> (f64, usize, i32) {
+        let weight = i32::from(self.0 as u16) - Self::BIAS;
+        let layer = usize::from((self.0 >> 16) as u16);
+        let place = (self.0 >> 32) as u32;
+        (f64::from(place) / Self::SCALE, layer, weight)
+    }
+}
+
+/// 所有層都在內側。
+#[inline]
+fn covered(winding: &[i32], rules: &[FillRule], layers: usize) -> bool {
+    let mut pairs = winding.iter().zip(rules).take(layers);
+    pairs.all(|(&n, rule)| match rule {
+        FillRule::NonZero => n != 0,
+        FillRule::EvenOdd => n % 2 != 0,
+    })
+}
+
 const EMPTY: Window = [
     f64::INFINITY,
     f64::INFINITY,
@@ -129,6 +229,11 @@ pub(super) struct Raster<'a> {
     active: ManagedVec<usize>,
     breaks: ManagedVec<f64>,
     cuts: ManagedVec<Cut>,
+    /// 通過目前取樣線的邊。
+    live: ManagedVec<Edge>,
+    marks: ManagedVec<Mark>,
+    /// 取樣線在視窗左緣的繞數。
+    before: [i32; MAX_LAYERS],
     area: ManagedVec<f64>,
     rules: [FillRule; MAX_LAYERS],
     hulls: [Window; MAX_LAYERS],
@@ -145,6 +250,9 @@ impl<'a> Raster<'a> {
             active: ManagedVec::new(pool),
             breaks: ManagedVec::new(pool),
             cuts: ManagedVec::new(pool),
+            live: ManagedVec::new(pool),
+            marks: ManagedVec::new(pool),
+            before: [0; MAX_LAYERS],
             area: ManagedVec::new(pool),
             rules: [FillRule::NonZero; MAX_LAYERS],
             hulls: [EMPTY; MAX_LAYERS],
@@ -277,13 +385,41 @@ impl<'a> Raster<'a> {
         if left < 0. || top < 0. {
             return Err(Error::InvalidGeometry);
         }
-        let origin = cell(left)?;
-        let columns = cell(right.ceil())? - origin;
-        self.area.truncate(0);
-        self.area.resize(columns + 2, 0.)?;
-        self.active.truncate(0);
         self.meter.pay(self.edges.len())?;
         self.edges.sort_unstable_by(|a, b| a.top.total_cmp(&b.top));
+        match self.meter.mode {
+            Mode::Exact => self.exact(window, runs),
+            Mode::Sampled => self.sampled(window, runs),
+            Mode::Probe => {
+                let rest = self.meter.event.saturating_sub(PROBE);
+                self.meter.event -= rest;
+                let result = self.exact(window, runs);
+                self.meter.event += rest;
+                result
+            }
+        }
+    }
+
+    /// 清空上一次留下的狀態，回傳最左的像素與像素數。
+    fn begin(
+        &mut self,
+        [left, _, right, _]: Window,
+        runs: &mut ManagedVec<Run>,
+    ) -> Result<[usize; 2]> {
+        let origin = cell(left)?;
+        let columns = cell(right.ceil())? - origin;
+        runs.truncate(0);
+        self.active.truncate(0);
+        self.live.truncate(0);
+        self.area.truncate(0);
+        self.area.resize(columns + 2, 0.)?;
+        Ok([origin, columns])
+    }
+
+    /// 逐帶計算精確的覆蓋面積。
+    fn exact(&mut self, window: Window, runs: &mut ManagedVec<Run>) -> Result<()> {
+        let [left, top, right, bottom] = window;
+        let [origin, columns] = self.begin(window, runs)?;
         let mut next = 0;
         for row in cell(top)?..cell(bottom.ceil())? {
             let line = coordinate(row)?;
@@ -295,6 +431,103 @@ impl<'a> Raster<'a> {
             }
             self.row(from, to, coordinate(origin)?, [left, right])?;
             self.emit(row, origin, columns, runs)?;
+        }
+        Ok(())
+    }
+
+    /// 每列只計算固定的取樣線，水平方向仍是精確的覆蓋長度。
+    fn sampled(&mut self, window: Window, runs: &mut ManagedVec<Run>) -> Result<()> {
+        let [left, top, right, bottom] = window;
+        let [origin, columns] = self.begin(window, runs)?;
+        let mut next = 0;
+        for row in cell(top)?..cell(bottom.ceil())? {
+            let line = coordinate(row)?;
+            let (from, to) = (line.max(top), (line + 1.).min(bottom));
+            self.meter.pay(1 + columns)?;
+            let height = (to - from) / f64::from(SAMPLES);
+            for i in 0..SAMPLES {
+                let y = from + height * (f64::from(i) + 0.5);
+                self.slice(&mut next, [y, height], [left, right])?;
+                self.strip(height, coordinate(origin)?, [left, right])?;
+            }
+            self.emit(row, origin, columns, runs)?;
+        }
+        Ok(())
+    }
+
+    /// 取得通過取樣線 `y` 的邊，由左至右排列。
+    ///
+    /// 加入時略過的水平邊會留下極小的缺口。取樣線剛好落在缺口時輪廓沒有閉合，
+    /// 整列會填錯，因此往下移動一小段再試。
+    fn slice(&mut self, next: &mut usize, [y, height]: [f64; 2], sides: [f64; 2]) -> Result<()> {
+        for i in 0..NUDGES {
+            let y = y + height * f64::from(i) / 64.;
+            if self.cross(next, y, sides)? {
+                return Ok(());
+            }
+        }
+        Err(Error::Limit)
+    }
+
+    /// 將視窗內的交點存入 `marks`，回傳每一層是否都閉合。`y` 只能遞增。
+    fn cross(&mut self, next: &mut usize, y: f64, [left, right]: [f64; 2]) -> Result<bool> {
+        while let Some(&edge) = self.edges.get(*next).filter(|edge| edge.top <= y) {
+            if edge.bottom > y {
+                push(&mut self.live, edge, self.pool)?;
+            }
+            self.meter.pay(1)?;
+            *next += 1;
+        }
+        self.meter.pay(1 + CROSSING * self.live.len())?;
+        self.marks.truncate(0);
+        self.before = [0; MAX_LAYERS];
+        let mut open = [0_i32; MAX_LAYERS];
+        let mut kept = 0;
+        for i in 0..self.live.len() {
+            let edge = self.live[i];
+            if edge.bottom <= y {
+                continue;
+            }
+            self.live[kept] = edge;
+            kept += 1;
+            open[edge.layer] += edge.weight;
+            let x = edge.at(y);
+            if x <= left {
+                self.before[edge.layer] += edge.weight;
+            } else if x < right {
+                let mark = Mark::pack(x - left, edge.layer, edge.weight)?;
+                push(&mut self.marks, mark, self.pool)?;
+            }
+        }
+        self.live.truncate(kept);
+        // 整個值都參與比較，結果不受排序演算法影響。
+        self.marks.sort_unstable();
+        Ok(open.iter().all(|&n| n == 0))
+    }
+
+    /// 依 `marks` 累加一條取樣線的覆蓋長度。
+    fn strip(&mut self, height: f64, origin: f64, sides: [f64; 2]) -> Result<()> {
+        let mut winding = self.before;
+        let mut inside = covered(&winding, &self.rules, self.layers);
+        let mut add = |x: f64, signed: f64| {
+            let cost = boundary(&mut self.area, origin, [x, x], signed, sides)?;
+            self.meter.pay(cost)
+        };
+        if inside {
+            add(sides[0], height)?;
+        }
+        for mark in self.marks.iter() {
+            let (x, layer, weight) = mark.unpack();
+            winding[layer] += weight;
+            let after = covered(&winding, &self.rules, self.layers);
+            if inside != after {
+                add(sides[0] + x, if after { height } else { -height })?;
+            }
+            inside = after;
+        }
+        // 右側的邊沒有列入，仍在內側時收在視窗右緣。
+        if inside {
+            add(sides[1], -height)?;
         }
         Ok(())
     }
@@ -393,14 +626,7 @@ impl<'a> Raster<'a> {
         let mut before = false;
         for cut in self.cuts.iter() {
             winding[cut.layer] += cut.weight;
-            let after =
-                winding[..self.layers]
-                    .iter()
-                    .zip(&self.rules)
-                    .all(|(&n, rule)| match rule {
-                        FillRule::NonZero => n != 0,
-                        FillRule::EvenOdd => n % 2 != 0,
-                    });
+            let after = covered(&winding, &self.rules, self.layers);
             if before != after {
                 let signed = if after { height } else { -height };
                 self.meter.pay(boundary(

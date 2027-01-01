@@ -238,6 +238,11 @@ struct Stroker<'r, 'a> {
     /// 相鄰法向允許的最大轉角與其餘弦。
     angle: f64,
     cosine: f64,
+    /// 是否合併相鄰兩段在法向線段上往返的邊。形狀相同，但捨入可能不同，
+    /// 因此只在本頁已有事件改用取樣時合併，見 ADR-038。
+    merge: bool,
+    /// 等待合併的邊：起點、終點與繞數。
+    tail: Option<(Point, Point, i32)>,
 }
 
 /// 將描邊加入點陣器目前的層。虛線在每個子路徑重新開始。
@@ -257,6 +262,7 @@ pub(in crate::render) fn outline(
     // 半徑 reach 的圓弧每轉 angle，弦高至多為 TOLERANCE。
     let half = (1. - (TOLERANCE / reach.max(TOLERANCE))).acos();
     let angle = (2. * half).clamp(1e-6, std::f64::consts::FRAC_PI_4);
+    let merge = raster.meter.sampling();
     let mut stroker = Stroker {
         raster,
         pen,
@@ -264,8 +270,11 @@ pub(in crate::render) fn outline(
         radius,
         angle,
         cosine: angle.cos(),
+        merge,
+        tail: None,
     };
-    stroker.path(segments)
+    stroker.path(segments)?;
+    stroker.settle()
 }
 
 impl Stroker<'_, '_> {
@@ -631,15 +640,42 @@ impl Stroker<'_, '_> {
             return self.edge(lb, rb, 2);
         }
         // 交點只影響形狀，任何位置都仍是封閉輪廓。
-        let s = cross(sub(b.p, a.p), b.n) / cross(a.n, b.n);
-        let s = if s.is_finite() { s.clamp(-r, r) } else { 0. };
-        let x = self.device(along(a.p, a.n, s))?;
-        if ahead {
-            self.edge(ra, x, 2)?;
-            self.edge(x, rb, 2)
+        let crossing = cross(sub(b.p, a.p), b.n) / cross(a.n, b.n);
+        let s = if crossing.is_finite() {
+            crossing.clamp(-r, r)
         } else {
-            self.edge(x, la, 2)?;
-            self.edge(lb, x, 2)
+            0.
+        };
+        let x = self.device(along(a.p, a.n, s))?;
+        let (weight, start, end) = if ahead { (2, ra, rb) } else { (-2, la, lb) };
+        if !self.merge {
+            self.edge(start, x, weight)?;
+            return self.edge(x, end, weight);
+        }
+        // 前一段的終點就是這一段的起點時，兩條邊在同一條法向線段上往返，只留下差距。
+        let from = match self.tail.take() {
+            Some((tail, last, sign)) if sign == weight && same(last, start) => tail,
+            other => {
+                self.tail = other;
+                self.settle()?;
+                start
+            }
+        };
+        self.edge(from, x, weight)?;
+        // 交點超出線段時不在 `b` 的法向線段上，這條邊不能與下一段合併。
+        if crossing.abs() <= r {
+            self.tail = Some((x, end, weight));
+            Ok(())
+        } else {
+            self.edge(x, end, weight)
+        }
+    }
+
+    /// 補上等待合併的邊。
+    fn settle(&mut self) -> Result<()> {
+        match self.tail.take() {
+            Some((from, to, weight)) => self.edge(from, to, weight),
+            None => Ok(()),
         }
     }
 
@@ -679,6 +715,11 @@ impl Stroker<'_, '_> {
         self.edge(last, end, weight)?;
         self.edge(end, center, weight)
     }
+}
+
+/// 由相同的輸入算出同一個點。
+fn same(a: Point, b: Point) -> bool {
+    a.map(f64::to_bits) == b.map(f64::to_bits)
 }
 
 /// 曲線兩端的法向。控制點與端點重合時，由下一個不重合的控制點決定。

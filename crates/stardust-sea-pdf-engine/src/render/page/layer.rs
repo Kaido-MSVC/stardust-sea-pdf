@@ -426,22 +426,22 @@ impl Replay<'_> {
 
     /// 將裁切範圍本身存入 `runs`。
     fn cover_clip(&mut self, clip: Clip) -> Result<()> {
-        self.raster.meter.next();
-        self.raster.clear();
-        let window = self.clip(clip)?;
-        if self.raster.is_empty() && window[0] < window[2] && window[1] < window[3] {
-            let [left, top, right, bottom] = window;
-            self.raster.layer(FillRule::NonZero)?;
-            let corners = [
-                PathSegment::Move([left, top]),
-                PathSegment::Line([right, top]),
-                PathSegment::Line([right, bottom]),
-                PathSegment::Line([left, bottom]),
-                PathSegment::Close,
-            ];
-            self.raster.path(&corners, Ok)?;
-        }
-        self.raster.render(window, &mut self.runs)
+        self.compose(|replay| {
+            let window = replay.clip(clip)?;
+            if replay.raster.is_empty() && window[0] < window[2] && window[1] < window[3] {
+                let [left, top, right, bottom] = window;
+                replay.raster.layer(FillRule::NonZero)?;
+                let corners = [
+                    PathSegment::Move([left, top]),
+                    PathSegment::Line([right, top]),
+                    PathSegment::Line([right, bottom]),
+                    PathSegment::Line([left, bottom]),
+                    PathSegment::Close,
+                ];
+                replay.raster.path(&corners, Ok)?;
+            }
+            Ok(window)
+        })
     }
 
     pub(super) fn shade(&mut self, shade: &Shade) -> Result<()> {

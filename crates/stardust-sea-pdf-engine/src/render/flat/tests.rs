@@ -14,6 +14,7 @@ const SOLID: Dash<'_> = Dash {
 type Image = [[u8; 32]; 32];
 
 mod dashes;
+mod sampling;
 
 fn ready() -> AtomicBool {
     AtomicBool::new(false)

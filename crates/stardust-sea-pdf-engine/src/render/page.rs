@@ -1,6 +1,6 @@
 //! 整頁重放。以 f64 填色核心與整數混色依繪製順序完成一頁，契約見 ADR-019。
 //!
-//! 任何事件失敗時捨棄整張畫布，不改用其他核心。
+//! 任何事件失敗時捨棄整張畫布。只有超過工作量上限的事件會改以取樣重算一次，見 ADR-038。
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
@@ -367,7 +367,7 @@ fn render_view(
         substitutions: replay.substitutions,
         blank_glyphs: replay.blank_glyphs,
         skipped: replay.skipped,
-        work: limits.page - replay.raster.meter.left(),
+        work: replay.raster.meter.spent(),
         pixels: replay.layer.pixels,
     })
 }
@@ -589,47 +589,80 @@ impl Replay<'_> {
         })
     }
 
-    /// 建立填色層與裁切層，將交集存入 `runs`。每次呼叫使用一份工作量上限。
+    /// 以 `build` 建立各層並回傳視窗，將交集存入 `runs`。每次呼叫使用一份工作量上限。
+    ///
+    /// 超過上限時改以取樣重算一次。沒有超過的事件不受影響，見 ADR-038。
+    fn compose(&mut self, build: impl Fn(&mut Self) -> Result<Window>) -> Result<()> {
+        let blank_glyphs = self.blank_glyphs;
+        self.raster.meter.next();
+        if self.raster.meter.sampling() {
+            // 建立的邊已經合併，改用取樣時不必重建。
+            let window = self.build(&build)?;
+            return match self.raster.render(window, &mut self.runs) {
+                Err(Error::Limit) => {
+                    self.raster.meter.sample();
+                    self.raster.render(window, &mut self.runs)
+                }
+                result => result,
+            };
+        }
+        let exact =
+            (self.build(&build)).and_then(|window| self.raster.render(window, &mut self.runs));
+        if exact != Err(Error::Limit) {
+            return exact;
+        }
+        // 裁切中的文字會再走訪一次，避免重複計數。
+        self.blank_glyphs = blank_glyphs;
+        self.raster.meter.sample();
+        let window = self.build(&build)?;
+        self.raster.render(window, &mut self.runs)
+    }
+
+    fn build(&mut self, build: &impl Fn(&mut Self) -> Result<Window>) -> Result<Window> {
+        self.raster.clear();
+        self.runs.truncate(0);
+        build(self)
+    }
+
+    /// 建立填色層與裁切層，將交集存入 `runs`。
     fn cover(
         &mut self,
         clip: Clip,
         rule: FillRule,
-        build: impl FnOnce(&mut Raster<'_>) -> Result<()>,
+        build: impl Fn(&mut Raster<'_>) -> Result<()>,
     ) -> Result<()> {
-        self.raster.meter.next();
-        self.raster.clear();
-        self.raster.layer(rule)?;
-        build(&mut self.raster)?;
-        let window = self.clip(clip)?;
-        self.raster.render(window, &mut self.runs)
+        self.compose(|replay| {
+            replay.raster.layer(rule)?;
+            build(&mut replay.raster)?;
+            replay.clip(clip)
+        })
     }
 
     /// 拼接圖片的繪製範圍。裁切若恰好落在共用邊上，也跟著對齊。
     fn cover_tile(&mut self, clip: Clip, [own, snapped]: [Window; 2]) -> Result<()> {
-        self.raster.meter.next();
-        self.raster.clear();
-        let mut window = self.clip(clip)?;
-        for ((edge, own), snapped) in window.iter_mut().zip(own).zip(snapped) {
-            if (*edge - own).abs() <= SEAM {
-                *edge = snapped;
+        self.compose(|replay| {
+            let mut window = replay.clip(clip)?;
+            for ((edge, own), snapped) in window.iter_mut().zip(own).zip(snapped) {
+                if (*edge - own).abs() <= SEAM {
+                    *edge = snapped;
+                }
             }
-        }
-        // 比一個像素還薄的圖片對齊後可能沒有面積，由相鄰的圖片補滿。
-        self.runs.truncate(0);
-        let [left, top, right, bottom] = snapped;
-        if !(left < right && top < bottom) {
-            return Ok(());
-        }
-        let corners = [[left, top], [right, top], [right, bottom], [left, bottom]];
-        self.raster.layer(FillRule::NonZero)?;
-        let [first, rest @ ..] = corners;
-        let mut segments = [PathSegment::Close; 5];
-        segments[0] = PathSegment::Move(first);
-        for (segment, corner) in segments[1..].iter_mut().zip(rest) {
-            *segment = PathSegment::Line(corner);
-        }
-        self.raster.path(&segments, Ok)?;
-        self.raster.render(window, &mut self.runs)
+            // 比一個像素還薄的圖片對齊後可能沒有面積，由相鄰的圖片補滿。
+            let [left, top, right, bottom] = snapped;
+            if !(left < right && top < bottom) {
+                return Ok([0.; 4]);
+            }
+            let corners = [[left, top], [right, top], [right, bottom], [left, bottom]];
+            replay.raster.layer(FillRule::NonZero)?;
+            let [first, rest @ ..] = corners;
+            let mut segments = [PathSegment::Close; 5];
+            segments[0] = PathSegment::Move(first);
+            for (segment, corner) in segments[1..].iter_mut().zip(rest) {
+                *segment = PathSegment::Line(corner);
+            }
+            replay.raster.path(&segments, Ok)?;
+            Ok(window)
+        })
     }
 
     /// 以單一顏色疊到畫布。
@@ -638,7 +671,7 @@ impl Replay<'_> {
         clip: Clip,
         rule: FillRule,
         paint: Paint,
-        build: impl FnOnce(&mut Raster<'_>) -> Result<()>,
+        build: impl Fn(&mut Raster<'_>) -> Result<()>,
     ) -> Result<()> {
         self.cover(clip, rule, build)?;
         for run in self.runs.iter() {
